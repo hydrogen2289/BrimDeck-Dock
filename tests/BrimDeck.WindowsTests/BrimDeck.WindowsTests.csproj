@@ -1,0 +1,80 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\BrimDeck.Core\BrimDeck.Core.csproj" />
+    <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
+    <PackageReference Include="System.IO.Ports" Version="10.0.0" />
+    <Compile Include="..\..\src\BrimDeck\Native\PdhQuery.cs" Link="PdhQuery.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\CpuProvider.cs" Link="CpuProvider.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\MonitorLog.cs" Link="MonitorLog.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\TemperatureSensors.cs" Link="TemperatureSensors.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\PowerSensors.cs" Link="PowerSensors.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\StorageReader.cs" Link="StorageReader.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\SensorGuard.cs" Link="SensorGuard.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\SettingsChrome.cs" Link="SettingsChrome.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\WindowsHost.cs" Link="WindowsHost.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\PasteInput.cs" Link="PasteInput.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\RightFileDrag.cs" Link="RightFileDrag.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\DropRelay.cs" Link="DropRelay.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\PointerPressObserver.cs" Link="PointerPressObserver.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\PanelKeyboard.cs" Link="PanelKeyboard.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\DisplayPower.cs" Link="DisplayPower.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\FrameRates.cs" Link="FrameRates.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\ProcessSnapshot.cs" Link="ProcessSnapshot.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\Displays.cs" Link="Displays.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\GpuProvider.cs" Link="GpuProvider.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\GpuDrivers.cs" Link="GpuDrivers.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\Why.cs" Link="Why.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\Hid.cs" Link="Hid.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\HidBatteries.cs" Link="HidBatteries.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\UsbSerial.cs" Link="UsbSerial.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\DeviceReadStore.cs" Link="DeviceReadStore.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\HidppEvents.cs" Link="HidppEvents.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\PushEvents.cs" Link="PushEvents.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\CorsairReader.cs" Link="CorsairReader.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\BluetoothBatteries.cs" Link="BluetoothBatteries.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\GamingBatteries.cs" Link="GamingBatteries.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\AppleBatteries.cs" Link="AppleBatteries.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\DeviceBatteries.cs" Link="DeviceBatteries.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\EncoDeckBatteries.cs" Link="EncoDeckBatteries.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\PhoneLinkBatteries.cs" Link="PhoneLinkBatteries.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\AppIdentity.cs" Link="AppIdentity.cs" />
+    <Compile Include="..\..\src\BrimDeck\MainWindow.Shadow.cs" Link="MainWindow.Shadow.cs" />
+    <Compile Include="..\..\src\BrimDeck\LayoutRetry.cs" Link="LayoutRetry.cs" />
+    <Compile Include="..\..\src\BrimDeck\InkCentredLabel.cs" Link="InkCentredLabel.cs" />
+    <Compile Include="..\..\src\BrimDeck\InkCentredText.cs" Link="InkCentredText.cs" />
+    <Compile Include="..\..\src\BrimDeck\MainWindow.PageSwitch.cs" Link="MainWindow.PageSwitch.cs" />
+    <Compile Include="..\..\src\BrimDeck\PageHandover.cs" Link="PageHandover.cs" />
+    <Compile Include="..\..\src\BrimDeck\RadioGroups.cs" Link="RadioGroups.cs" />
+    <Compile Include="..\..\src\BrimDeck\RowFocus.cs" Link="RowFocus.cs" />
+    <Compile Include="..\..\src\BrimDeck\FieldBox.cs" Link="FieldBox.cs" />
+    <Compile Include="..\..\src\BrimDeck\EmptyClickFocus.cs" Link="EmptyClickFocus.cs" />
+    <Compile Include="..\..\src\BrimDeck\DrawnAutomation.cs" Link="DrawnAutomation.cs" />
+    <Compile Include="..\..\src\BrimDeck\Soft.cs" Link="Soft.cs" />
+    <Compile Include="..\..\src\BrimDeck\PopupMotion.cs" Link="PopupMotion.cs" />
+    <Compile Include="..\..\src\BrimDeck\RingLetter.cs" Link="RingLetter.cs" />
+    <!-- The font entry itself: a change of the user's font is checked on real windows (FontFollowTests). -->
+    <Compile Include="..\..\src\BrimDeck\Fonts.cs" Link="Fonts.cs" />
+    <!-- The island itself: the shadow observes its properties, and the settled clip is checked on its drawing. -->
+    <Compile Include="..\..\src\BrimDeck\IslandBorder.cs" Link="IslandBorder.cs" />
+    <Compile Include="..\..\src\BrimDeck\IslandDecor.cs" Link="IslandDecor.cs" />
+    <Compile Include="..\..\src\BrimDeck\CompactStylePreview.cs" Link="CompactStylePreview.cs" />
+    <Compile Include="..\..\src\BrimDeck\UI.cs" Link="UI.cs" />
+    <Compile Include="..\..\src\BrimDeck\PanelTheme.cs" Link="PanelTheme.cs" />
+    <Compile Include="..\..\src\BrimDeck\SettingsPalette.cs" Link="SettingsPalette.cs" />
+    <Compile Include="..\..\src\BrimDeck\PageToolTips.cs" Link="PageToolTips.cs" />
+    <!-- Which controls show their own hover, so a theme's hover mark leaves them alone (HoverOwnerChecks), with the music
+         controls and their own style. -->
+    <Compile Include="..\..\src\BrimDeck\HoverOwners.cs" Link="HoverOwners.cs" />
+    <Compile Include="..\..\src\BrimDeck\Feedback.cs" Link="Feedback.cs" />
+    <Compile Include="..\..\src\BrimDeck\MusicControls.cs" Link="MusicControls.cs" />
+    <Page Include="..\..\src\BrimDeck\MusicResources.xaml" Link="MusicResources.xaml" />
+  </ItemGroup>
+</Project>
