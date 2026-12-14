@@ -1,0 +1,198 @@
+namespace BrimDeck.Core;
+
+// The dock: a second, coexisting strip of pinned and running applications along the bottom of the primary display.
+// It never replaces the Windows taskbar: Explorer's taskbar, tray and work area are left exactly as they are, and
+// the dock simply floats over the desktop (or over the taskbar) like the notch does at the top. The behaviour is
+// reimplemented here and in DockWindow/DockWindows; the shape language is BrimDeck's own (the notch, flipped to the
+// bottom edge, or a floating island pill).
+//
+// Everything in this file is platform-neutral: the native layer describes windows and pinned applications as plain
+// records, and this file decides what the dock shows and in which order, so the rules can be tested without Windows.
+
+// The dock's outline. Notch hangs flush from the bottom edge with shoulders, as the collapsed notch hangs from the
+// top; Island is a floating pill with a gap below it. Saved as numbers, so new members go at the end.
+public enum DockShape { Notch, Island }
+
+// When the dock tucks itself away to a thin strip at the bottom edge, to be revealed by pushing the pointer into
+// that strip. Maximized tucks only while the foreground window is maximized (the case where the dock would cover
+// the window's own bottom edge); Always tucks whenever the pointer leaves. Saved as numbers; append only.
+public enum DockAutoHide { Off, Maximized, Always }
+
+// The dock's fixed measures, in DIPs. Thickness is the one the user chooses (DeckSettings.DockThickness); the cell
+// and icon follow it so the proportions of the default (48 thick, a 36 cell, a 23 icon) hold at every size.
+public static class DockMetrics
+{
+    public const double ThicknessDefault = 48, ThicknessMin = 32, ThicknessMax = 72;
+    // The island's distance from the bottom edge; the notch has none, it is flush.
+    public const double IslandGap = 8;
+    public const double CornerRadius = 14, ShoulderRadius = 10;
+    // Clear room at each end of the row, inside the surface.
+    public const double EndPadding = 6;
+    // The running indicator under an icon: a short pill, longer and in the accent color for the foreground app.
+    public const double IndicatorWidth = 6, IndicatorForegroundWidth = 16, IndicatorHeight = 3;
+    // How much the icon under the pointer grows, and over how many cells the growth falls away (DockModel.Magnify).
+    public const double MagnifyPeak = 0.35, MagnifyReachCells = 2;
+    // The strip a tucked dock leaves at the edge, and how long the pointer must push into it to reveal the dock.
+    public const double TuckedStrip = 2;
+    public const int RevealPushMilliseconds = 120;
+    public const int MaximumPinned = 64;
+
+    public static double Cell(double thickness) => Math.Clamp(thickness - 12, 24, 60);
+    public static double Icon(double cell) => Math.Round(cell * 0.64);
+    public static double FitThickness(double thickness) =>
+        double.IsFinite(thickness) ? Math.Clamp(Math.Round(thickness), ThicknessMin, ThicknessMax) : ThicknessDefault;
+}
+
+// One pinned application as the native layer resolved it. Target is what settings keep and what launching uses: an
+// executable's path, a shortcut (.lnk) path, or "shell:AppsFolder\<AppUserModelID>" for a packaged application.
+// ExePath and AppId are what the target resolved to (a shortcut's own target, the id stored in it), either of which
+// may be empty when resolution failed; they are how a running window is recognised as this pinned application.
+// Name is the display name; empty lets the caller fall back to a running window's process name.
+public sealed record DockPinnedApp(string Target, string ExePath = "", string AppId = "", string Name = "");
+
+// One top-level window the dock may show, as the native layer found it, in Z-order (most recently used first).
+// AppId is the AppUserModelID Windows groups the window by (the window's own, else its process's), "" when unknown;
+// ExePath is the process's executable, "" when it could not be read.
+public sealed record DockWindowInfo(nint Handle, string Title, string ProcessName, string ExePath, string AppId,
+    bool IsForeground, bool IsMinimized);
+
+// One cell of the dock: a pinned application (running or not), or a running application that is not pinned.
+// Windows are the application's windows in Z-order; an application with none is a pinned one that is not running.
+public sealed record DockItem(string Key, string Target, string Name, string ExePath, string AppId, bool IsPinned,
+    IReadOnlyList<DockWindowInfo> Windows)
+{
+    public bool IsRunning => Windows.Count > 0;
+    public bool IsForeground => Windows.Any(window => window.IsForeground);
+}
+
+public static class DockModel
+{
+    public const string AppsFolderPrefix = @"shell:AppsFolder\";
+
+    // The pinned targets as settings keep them: trimmed, non-empty, each once (the first spelling wins), at most
+    // DockMetrics.MaximumPinned. A target too long to be a path or an id is dropped rather than kept broken.
+    public static List<string> NormalizePinned(IEnumerable<string>? targets) =>
+        [.. (targets ?? []).Select(target => (target ?? "").Trim())
+            .Where(target => target.Length is > 0 and <= 1024)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(DockMetrics.MaximumPinned)];
+
+    // What pinning a running application stores: its executable when one is known (it launches and draws its icon
+    // directly), otherwise its AppUserModelID through the shell's applications folder. "" when neither is known,
+    // which is an application that cannot be pinned.
+    public static string PinTargetFor(DockItem item) =>
+        item.ExePath.Length > 0 ? item.ExePath
+        : item.AppId.Length > 0 ? AppsFolderPrefix + item.AppId
+        : "";
+
+    // The dock's cells: the pinned applications first, in their saved order, each with its running windows; then
+    // the running applications that are not pinned, grouped as Windows groups them. previousKeys is the order the
+    // unpinned cells had last time: a running application keeps its place while it runs instead of jumping to the
+    // front whenever it is activated (the enumeration is in Z-order, which changes on every activation), and one
+    // that just appeared joins at the end.
+    public static IReadOnlyList<DockItem> Build(IReadOnlyList<DockPinnedApp> pinned, IReadOnlyList<DockWindowInfo> windows,
+        IReadOnlyList<string>? previousKeys = null)
+    {
+        // Running windows grouped by application, groups and windows each in first-seen (Z) order.
+        var groups = new List<(string Key, List<DockWindowInfo> Windows)>();
+        var byKey = new Dictionary<string, List<DockWindowInfo>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var window in windows)
+        {
+            string key = GroupKey(window);
+            if (!byKey.TryGetValue(key, out var group)) { group = []; byKey[key] = group; groups.Add((key, group)); }
+            group.Add(window);
+        }
+
+        var items = new List<DockItem>();
+        var claimed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var pin in pinned)
+        {
+            // A pinned application may claim more than one group: its windows can carry different ids (a packaged
+            // frame and its content process), and the shortcut's executable matches one while its id matches another.
+            var own = new List<DockWindowInfo>();
+            var seen = new HashSet<nint>();
+            string exePath = pin.ExePath, appId = pin.AppId;
+            foreach (var (key, group) in groups)
+            {
+                if (claimed.Contains(key) || !group.Any(window => Matches(pin, window))) continue;
+                claimed.Add(key);
+                foreach (var window in group) if (seen.Add(window.Handle)) own.Add(window);
+            }
+            if (exePath.Length == 0) exePath = own.FirstOrDefault(window => window.ExePath.Length > 0)?.ExePath ?? "";
+            if (appId.Length == 0) appId = own.FirstOrDefault(window => window.AppId.Length > 0)?.AppId ?? "";
+            string name = pin.Name.Length > 0 ? pin.Name : own.FirstOrDefault()?.ProcessName ?? "";
+            items.Add(new DockItem("pin:" + pin.Target.ToLowerInvariant(), pin.Target, name, exePath, appId, true, own));
+        }
+
+        var rest = groups.Where(group => !claimed.Contains(group.Key)).ToList();
+        if (previousKeys is { Count: > 0 })
+        {
+            var place = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < previousKeys.Count; i++) place.TryAdd(previousKeys[i], i);
+            // OrderBy is stable, so applications with no previous place keep their Z-order after the placed ones.
+            rest = [.. rest.OrderBy(group => place.TryGetValue("run:" + group.Key, out var at) ? at : int.MaxValue)];
+        }
+        foreach (var (key, group) in rest)
+        {
+            var first = group[0];
+            items.Add(new DockItem("run:" + key, "", first.ProcessName,
+                group.FirstOrDefault(window => window.ExePath.Length > 0)?.ExePath ?? "",
+                group.FirstOrDefault(window => window.AppId.Length > 0)?.AppId ?? "", false, group));
+        }
+        return items;
+    }
+
+    // How Windows groups a window: by its AppUserModelID when it has one, else by its executable, else by process
+    // name. The prefix keeps an id and a path that happen to read alike from grouping together.
+    private static string GroupKey(DockWindowInfo window) =>
+        window.AppId.Length > 0 ? "id:" + window.AppId.ToLowerInvariant()
+        : window.ExePath.Length > 0 ? "exe:" + window.ExePath.ToLowerInvariant()
+        : "name:" + window.ProcessName.ToLowerInvariant();
+
+    // Whether a running window is the pinned application: the same AppUserModelID, or the same executable. A
+    // target that is itself an executable path or an applications-folder id matches even when the native layer
+    // could not resolve the pin further (a shortcut whose target is gone still names its application by its id).
+    private static bool Matches(DockPinnedApp pin, DockWindowInfo window)
+    {
+        if (window.AppId.Length > 0)
+        {
+            if (pin.AppId.Length > 0 && string.Equals(pin.AppId, window.AppId, StringComparison.OrdinalIgnoreCase)) return true;
+            if (pin.Target.StartsWith(AppsFolderPrefix, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(pin.Target[AppsFolderPrefix.Length..], window.AppId, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        if (window.ExePath.Length == 0) return false;
+        if (pin.ExePath.Length > 0 && string.Equals(pin.ExePath, window.ExePath, StringComparison.OrdinalIgnoreCase)) return true;
+        return pin.Target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(pin.Target, window.ExePath, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // The icon scale for a cell whose centre is distanceCells cells from the pointer: the peak under the pointer,
+    // falling away as the square of a cosine to nothing at MagnifyReachCells cells. Cells do not spread; icons
+    // grow in place, so the row never moves under the pointer.
+    public static double Magnify(double distanceCells)
+    {
+        double distance = Math.Abs(distanceCells);
+        if (!double.IsFinite(distance) || distance >= DockMetrics.MagnifyReachCells) return 1;
+        double falloff = Math.Cos(Math.PI / 2 * distance / DockMetrics.MagnifyReachCells);
+        return 1 + DockMetrics.MagnifyPeak * falloff * falloff;
+    }
+
+    // The surface's width for cells of the given widths, with the end padding at both ends. Separators between
+    // groups are cells of their own width, so the caller lists them too.
+    public static double Width(IEnumerable<double> cellWidths) =>
+        2 * DockMetrics.EndPadding + cellWidths.Sum(width => Math.Max(0, width));
+
+    // The pinned list with the entry at from moved to to (a drag reorder), clamped to the list. The list itself
+    // is left alone; an unchanged order comes back as a copy of it.
+    public static List<string> Reorder(IReadOnlyList<string> pinned, int from, int to)
+    {
+        var next = pinned.ToList();
+        if (from < 0 || from >= next.Count) return next;
+        to = Math.Clamp(to, 0, next.Count - 1);
+        if (from == to) return next;
+        string moved = next[from];
+        next.RemoveAt(from);
+        next.Insert(to, moved);
+        return next;
+    }
+}
