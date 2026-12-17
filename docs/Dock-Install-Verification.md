@@ -241,3 +241,7 @@ ISCC.exe -dAppVersion=1.4.3 "-dSourceDir=<pub>" "-o<out>" installer/BrimDeck.iss
 ## 1.7.6：图标上移，给状态点留位（2026-12-18）
 - 用户要求图标往上放一点、把下面的状态点留出来：纯图标模式（_iconOnly）下 Frame 中图标 holder、悬停高亮 Back、点击闪光 Flash 统一上移 5 DIP（Lift 组合 ScaleTransform + TranslateTransform，缩放中心保持）；运行指示点仍在 host 底部 PillInset 位置。窗口高度不变（84px），图标仍 28 DIP。
 - 构建 0 警告 0 错误，2446 项测试全过；发布安装 1.7.6。
+
+## 1.7.7：运行状态点下沉 4 DIP（2026-12-18）
+- 用户要求底部运行状态点下沉 4 DIP：Frame 中 Indicator 的底部 Margin 改为 PillInset(Thickness, width) - (_iconOnly ? 4 : 0)，纯图标模式下从 0.5 DIP 变为 -3.5 DIP（向下移 4 DIP），仍在窗口底部 8 DIP Gap 内。窗口高度 84px、图标 28 DIP 不变。
+- 构建 0 警告 0 错误，2446 项测试全过；发布安装 1.7.7。

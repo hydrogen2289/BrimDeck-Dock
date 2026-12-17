@@ -466,7 +466,7 @@ internal sealed class DockWindow : Window
             Width = DockMetrics.IndicatorWidth, Height = DockMetrics.IndicatorHeight,
             CornerRadius = new CornerRadius(DockMetrics.IndicatorHeight / 2),
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(0, 0, 0, Math.Max(0, DockMetrics.PillInset(Thickness, width))),
+            Margin = new Thickness(0, 0, 0, DockMetrics.PillInset(Thickness, width) - (_iconOnly ? 4 : 0)),
             Visibility = Visibility.Hidden, IsHitTestVisible = false
         };
         // The notice badge: a red #E5394B pill, 13 DIP high with 9 DIP bold white count, its right edge 5 DIP past
