@@ -425,7 +425,7 @@ internal sealed class DockWindow : Window
         // for the clock and the language so both of their lines sit inside it.
         bool square = kind is "app" or "start" or "search";
         double backHeight = kind is "clock" or "lang" ? DockMetrics.TwoLineHighlight : DockMetrics.HighlightSize;
-        backHeight = Math.Min(backHeight, Math.Max(0, Thickness - 2 * 3));
+        if (!_iconOnly) backHeight = Math.Min(backHeight, Math.Max(0, Thickness - 2 * 3));
         double backWidth = square ? Math.Min(backHeight, Math.Max(0, width - 4)) : Math.Max(0, width - 6);
         cell.Back = new Border
         {

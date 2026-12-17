@@ -233,3 +233,7 @@ ISCC.exe -dAppVersion=1.4.3 "-dSourceDir=<pub>" "-o<out>" installer/BrimDeck.iss
 ## 1.7.4：Dock 高度 129px → 112px（2026-12-18）
 - 用户要求 Dock 高度降到 112px、图标尺寸不变：所有 profile 的 DockThickness 60→49；DockWindow 的 _heightDip 按整数设备像素向下取整（75 DIP × 1.5 = 112.5 → 112px）。应用图标仍为 28 DIP。
 - 构建 0 警告 0 错误，2446 项测试全过；发布安装 1.7.4，实测窗口高度 112px。
+
+## 1.7.5：Dock 高度再降 1/4 → 84px（2026-12-18）
+- 用户要求高度再降 1/4：厚度 49→30 DIP（6 个 profile 均已改），150% 下 (30+8+18)×1.5=84px；图标保持 28 DIP。ThicknessMin 32→24；纯图标模式取消高亮高度受 Thickness 限制（backHeight 不再 min(Thickness-6)），保证高亮 36 DIP 仍完整框住图标。
+- 构建 0 警告 0 错误，2446 项测试全过；发布安装 1.7.5，实测窗口高度 84px。

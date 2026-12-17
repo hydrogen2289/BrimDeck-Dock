@@ -23,7 +23,7 @@ public enum DockAutoHide { Off, Maximized, Always }
 // taller and the air around them larger.
 public static class DockMetrics
 {
-    public const double ThicknessDefault = 48, ThicknessMin = 32, ThicknessMax = 72;
+    public const double ThicknessDefault = 48, ThicknessMin = 24, ThicknessMax = 72;
     // The island's distance from the bottom edge; the notch has none, it is flush.
     public const double IslandGap = 8;
     public const double CornerRadius = 14, ShoulderRadius = 10;
