@@ -45,6 +45,10 @@ public sealed record DoubaoDevice(string Id, string Name, bool Current);
 public sealed class DoubaoSyncClient(DoubaoIdentity identity) : IClipboardSyncClient
 {
     private readonly HttpClient _http = SyncTransport.CreateHttp();
+    private readonly string _cookieHeader = BuildCookieHeader(identity);
+    // Static query params matching official Windows client 1.0.0.23 (device_name & device_id prepended once).
+    private const string StaticQuerySuffix = "x_device_type=3&aid=685343&device_platform=windows&device_type=windows&os=windows&channel=release&version_name=1.0.0&version_code=1000023&update_version_code=1000023";
+    private readonly string _baseQuery = "device_name=" + Uri.EscapeDataString(identity.DeviceName) + "&device_id=" + Uri.EscapeDataString(identity.DeviceId) + "&" + StaticQuerySuffix;
     // The official client's limit for one picture.
     public const int MaxImageBytes = 10 * 1024 * 1024;
     // The picture hosts the official client sends the account's cookies to.
@@ -61,11 +65,11 @@ public sealed class DoubaoSyncClient(DoubaoIdentity identity) : IClipboardSyncCl
         string type = image.AsSpan().StartsWith((ReadOnlySpan<byte>)[0x89, 0x50, 0x4E, 0x47]) ? "image/png"
             : image.AsSpan().StartsWith((ReadOnlySpan<byte>)[0xFF, 0xD8, 0xFF]) ? "image/jpeg" : throw new InvalidDataException("A PNG or JPEG picture is required.");
         if (image.Length > MaxImageBytes) throw new SyncImageTooLargeException();
-        var token = await RequestAsync("/api/v2/clipboard/image/token", null, "{}"u8.ToArray(), cancellation, "application/json", false);
+        var token = await RequestAsync("/api/v2/clipboard/image/token", null, "{}"u8.ToArray(), cancellation, "application/json", false).ConfigureAwait(false);
         long threshold = token.ValueKind == JsonValueKind.Object && token.TryGetProperty("upload_threshold", out var value) ? Number(value) : 0;
         Trace?.Invoke("doubao image token: upload_threshold=" + threshold + " image=" + image.Length);
         if (image.Length > threshold) throw new SyncImageTooLargeException(threshold);
-        var data = await RequestAsync("/api/v2/stream/clipboard/rich/copy", null, ImageMessage(image, type, width, height), cancellation, "application/json", true);
+        var data = await RequestAsync("/api/v2/stream/clipboard/rich/copy", null, ImageMessage(image, type, width, height), cancellation, "application/json", true).ConfigureAwait(false);
         if (data.ValueKind != JsonValueKind.Object || !data.TryGetProperty("version_seq", out var version) || Number(version) <= 0) throw new InvalidDataException("Missing send receipt.");
     }
     private static long Number(JsonElement value) =>
@@ -91,13 +95,13 @@ public sealed class DoubaoSyncClient(DoubaoIdentity identity) : IClipboardSyncCl
     }
     public async Task ConnectAsync(CancellationToken cancellation)
     {
-        var state = await ReadCurrentDeviceAsync(cancellation);
+        var state = await ReadCurrentDeviceAsync(cancellation).ConfigureAwait(false);
         if (!state.CanSync) throw new DoubaoDeviceUnavailableException(state.SyncState, state.SupportsCopy);
     }
     public async Task<DoubaoDeviceState> ReadCurrentDeviceAsync(CancellationToken cancellation)
     {
         if (identity.DeviceId.Length == 0 || !identity.Cookies.ContainsKey("sessionid")) throw new InvalidDataException("Sign in to Doubao first.");
-        var data = await RequestAsync("/api/v2/clipboard/config", null, null, cancellation);
+        var data = await RequestAsync("/api/v2/clipboard/config", null, null, cancellation).ConfigureAwait(false);
         return DoubaoDeviceState.ParseCurrent(data);
     }
     // Turns this device's own switch on or off among the account's devices (the request's form checked against doubridge,
@@ -105,7 +109,7 @@ public sealed class DoubaoSyncClient(DoubaoIdentity identity) : IClipboardSyncCl
     public Task<DoubaoDeviceState> EnableAsync(CancellationToken cancellation) => SwitchAsync(true, cancellation);
     public async Task<DoubaoDeviceState> SwitchAsync(bool on, CancellationToken cancellation)
     {
-        var devices = await RequestAsync("/api/v2/clipboard/config", null, null, cancellation);
+        var devices = await RequestAsync("/api/v2/clipboard/config", null, null, cancellation).ConfigureAwait(false);
         DoubaoDeviceState.ParseCurrent(devices);
         var own = devices.EnumerateArray().Single(d => d.ValueKind == JsonValueKind.Object && d.TryGetProperty("is_current_device", out var current) && current.ValueKind == JsonValueKind.True);
         if (!own.TryGetProperty("device_id", out var id) || !own.TryGetProperty("device_type", out var kind)) throw new InvalidDataException("Missing current Doubao device.");
@@ -124,8 +128,8 @@ public sealed class DoubaoSyncClient(DoubaoIdentity identity) : IClipboardSyncCl
             json.WriteNumber("client_modify_timestamp", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             json.WriteEndObject();
         }
-        await RequestAsync("/api/v2/clipboard/switch", null, output.ToArray(), cancellation, "application/json", false);
-        return await ReadCurrentDeviceAsync(cancellation);
+        await RequestAsync("/api/v2/clipboard/switch", null, output.ToArray(), cancellation, "application/json", false).ConfigureAwait(false);
+        return await ReadCurrentDeviceAsync(cancellation).ConfigureAwait(false);
     }
     // Tells the service whether this device is signed in to the account (1) or has signed out (SignedOut): signed out, the
     // account's other devices stop listing it.
@@ -133,7 +137,7 @@ public sealed class DoubaoSyncClient(DoubaoIdentity identity) : IClipboardSyncCl
         RequestAsync("/api/v2/auth/sync", new() { ["status"] = signedIn ? "1" : SignedOut }, [], cancellation, "", false);
     public async Task<IReadOnlyList<DoubaoDevice>> ListDevicesAsync(CancellationToken cancellation)
     {
-        var data = await RequestAsync("/api/v2/clipboard/config", null, null, cancellation);
+        var data = await RequestAsync("/api/v2/clipboard/config", null, null, cancellation).ConfigureAwait(false);
         if (data.ValueKind != JsonValueKind.Array) throw new InvalidDataException("Invalid device list.");
         return [.. data.EnumerateArray().Where(d => d.ValueKind == JsonValueKind.Object && d.TryGetProperty("device_id", out _))
             .Select(d => new DoubaoDevice(d.GetProperty("device_id").ToString(),
@@ -161,28 +165,28 @@ public sealed class DoubaoSyncClient(DoubaoIdentity identity) : IClipboardSyncCl
             json.WriteStartArray("images"); json.WriteEndArray();
             json.WriteEndObject(); json.WriteEndObject();
         }
-        var data = await RequestAsync("/api/v2/stream/clipboard/rich/copy", null, output.ToArray(), cancellation, "application/json", true);
+        var data = await RequestAsync("/api/v2/stream/clipboard/rich/copy", null, output.ToArray(), cancellation, "application/json", true).ConfigureAwait(false);
         if (data.ValueKind != JsonValueKind.Object || !data.TryGetProperty("version_seq", out var version) || Number(version) <= 0) throw new InvalidDataException("Missing send receipt.");
     }
     public async Task SendAsync(string text, CancellationToken cancellation)
     {
         var bytes = SyncTransport.TextBytes(text);
         using var compressor = new Compressor(3);
-        var data = await RequestAsync("/api/v2/stream/clipboard/text/copy", new() { ["text_length"] = text.EnumerateRunes().Count().ToString() }, compressor.Wrap(bytes).ToArray(), cancellation);
+        var data = await RequestAsync("/api/v2/stream/clipboard/text/copy", new() { ["text_length"] = text.EnumerateRunes().Count().ToString() }, compressor.Wrap(bytes).ToArray(), cancellation).ConfigureAwait(false);
         if (data.ValueKind != JsonValueKind.Object || !data.TryGetProperty("version_seq", out var version) || Number(version) <= 0) throw new InvalidDataException("Missing send receipt.");
     }
     // The latest content another device sent, as the server describes it; null when there is none.
     private async Task<JsonElement?> LatestAsync(CancellationToken cancellation)
     {
-        var data = await RequestAsync("/api/v2/clipboard/pull", new() { ["start_version_seq"] = "0" }, null, cancellation);
+        var data = await RequestAsync("/api/v2/clipboard/pull", new() { ["start_version_seq"] = "0" }, null, cancellation).ConfigureAwait(false);
         if (!data.TryGetProperty("has_content", out var has) || has.ValueKind != JsonValueKind.True) return null;
         if (!data.TryGetProperty("from_device_id", out var sender) || sender.ToString() == identity.DeviceId) return null;
         return data.TryGetProperty("version_seq", out _) ? data : null;
     }
-    public async Task<string?> PeekAsync(CancellationToken cancellation) => (await LatestAsync(cancellation))?.GetProperty("version_seq").ToString();
+    public async Task<string?> PeekAsync(CancellationToken cancellation) => (await LatestAsync(cancellation).ConfigureAwait(false))?.GetProperty("version_seq").ToString();
     public async Task<RemoteClip?> ReceiveAsync(string? known, CancellationToken cancellation)
     {
-        if (await LatestAsync(cancellation) is not { } data) return null;
+        if (await LatestAsync(cancellation).ConfigureAwait(false) is not { } data) return null;
         string id = data.GetProperty("version_seq").ToString();
         if (id == known) return null;
         if (Trace is { } trace)
@@ -199,7 +203,7 @@ public sealed class DoubaoSyncClient(DoubaoIdentity identity) : IClipboardSyncCl
         }
         if (ReadImage(data) is { } picture)
         {
-            var bytes = picture.Inline ?? await DownloadAsync(picture.Url!, cancellation);
+            var bytes = picture.Inline ?? await DownloadAsync(picture.Url!, cancellation).ConfigureAwait(false);
             return bytes.Length is 0 or > MaxImageBytes ? null : new RemoteClip(id, "", bytes);
         }
         return ReadText(data) is { } text ? new RemoteClip(id, text, null, ReadHtml(data)) : null;
@@ -230,11 +234,12 @@ public sealed class DoubaoSyncClient(DoubaoIdentity identity) : IClipboardSyncCl
     private async Task<byte[]> DownloadAsync(Uri url, CancellationToken ct)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        if (url.Port == 443 && CookieHosts.Contains(url.Host, StringComparer.OrdinalIgnoreCase)) request.Headers.Add("Cookie", CookieHeader);
-        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-        return await SyncTransport.ReadAsync(response, ct, MaxImageBytes);
+        if (url.Port == 443 && CookieHosts.Contains(url.Host, StringComparer.OrdinalIgnoreCase)) request.Headers.Add("Cookie", _cookieHeader);
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        return await SyncTransport.ReadAsync(response, ct, MaxImageBytes).ConfigureAwait(false);
     }
-    private string CookieHeader => string.Join("; ", identity.Cookies.Where(p => p.Key is "sessionid" or "sessionid_ss" or "passport_csrf_token" or "passport_csrf_token_default").Select(p => p.Key + "=" + p.Value));
+    private static string BuildCookieHeader(DoubaoIdentity identity) =>
+        string.Join("; ", identity.Cookies.Where(p => p.Key is "sessionid" or "sessionid_ss" or "passport_csrf_token" or "passport_csrf_token_default").Select(p => p.Key + "=" + p.Value));
     // Plain text is Base64 of Zstandard of UTF-8. A phone's copy usually comes as rich text, whose plain form is the text itself;
     // its formatted form and the pictures inside it are left out.
     public static string? ReadText(JsonElement data)
@@ -268,14 +273,35 @@ public sealed class DoubaoSyncClient(DoubaoIdentity identity) : IClipboardSyncCl
     private async Task<JsonElement> RequestAsync(string path, Dictionary<string, string>? extra, byte[]? body, CancellationToken ct,
         string contentType = "application/octet-stream", bool stamped = true)
     {
-        var query = new Dictionary<string, string> { ["device_name"] = identity.DeviceName, ["device_id"] = identity.DeviceId, ["x_device_type"] = "3", ["aid"] = "685343", ["device_platform"] = "windows", ["device_type"] = "windows", 
-            // What the official Windows client 1.0.0.23 reports. A device reporting an older version code is told to update
-            // on the account's other devices and cannot be turned on there.
-            ["os"] = "windows", ["channel"] = "release", ["version_name"] = "1.0.0", ["version_code"] = "1000023", ["update_version_code"] = "1000023" };
-        if (extra is not null) foreach (var pair in extra) query[pair.Key] = pair.Value;
-        string url = "https://ime.doubao.com" + path + "?" + string.Join("&", query.Select(p => Uri.EscapeDataString(p.Key) + "=" + Uri.EscapeDataString(p.Value)));
+        string url;
+        if (extra is null || extra.Count == 0)
+        {
+            url = "https://ime.doubao.com" + path + "?" + _baseQuery;
+        }
+        else if (!extra.ContainsKey("device_id") && !extra.ContainsKey("device_name"))
+        {
+            var sb = new StringBuilder(64 + path.Length + _baseQuery.Length);
+            sb.Append("https://ime.doubao.com").Append(path).Append('?').Append(_baseQuery);
+            foreach (var pair in extra)
+                sb.Append('&').Append(Uri.EscapeDataString(pair.Key)).Append('=').Append(Uri.EscapeDataString(pair.Value));
+            url = sb.ToString();
+        }
+        else
+        {
+            string name = extra.TryGetValue("device_name", out var dn) ? dn : identity.DeviceName;
+            string id = extra.TryGetValue("device_id", out var di) ? di : identity.DeviceId;
+            var sb = new StringBuilder(128 + path.Length);
+            sb.Append("https://ime.doubao.com").Append(path)
+              .Append("?device_name=").Append(Uri.EscapeDataString(name))
+              .Append("&device_id=").Append(Uri.EscapeDataString(id))
+              .Append('&').Append(StaticQuerySuffix);
+            foreach (var pair in extra)
+                if (pair.Key is not ("device_name" or "device_id"))
+                    sb.Append('&').Append(Uri.EscapeDataString(pair.Key)).Append('=').Append(Uri.EscapeDataString(pair.Value));
+            url = sb.ToString();
+        }
         using var request = new HttpRequestMessage(body is null ? HttpMethod.Get : HttpMethod.Post, url);
-        request.Headers.Add("Cookie", CookieHeader);
+        request.Headers.Add("Cookie", _cookieHeader);
         request.Headers.Add("X-Device-Type", "3");
         if (body is not null)
         {
@@ -286,9 +312,9 @@ public sealed class DoubaoSyncClient(DoubaoIdentity identity) : IClipboardSyncCl
                 request.Headers.Add("copy-clipboard-updated-time", now); request.Headers.Add("client-copy-req-time", now);
             }
         }
-        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         // A pulled picture may come inside the answer itself.
-        var raw = await SyncTransport.ReadAsync(response, ct, 24 * 1024 * 1024);
+        var raw = await SyncTransport.ReadAsync(response, ct, 24 * 1024 * 1024).ConfigureAwait(false);
         using var document = JsonDocument.Parse(raw);
         if (!document.RootElement.TryGetProperty("code", out var code) || code.ValueKind != JsonValueKind.Number || !code.TryGetInt32(out int value))
             throw new InvalidDataException("Missing Doubao response code.");

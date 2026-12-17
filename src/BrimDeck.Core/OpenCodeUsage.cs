@@ -1,7 +1,103 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.Json;
 
 namespace BrimDeck.Core;
+
+// Shared DB/WAL/file stamp cache for SQLite-backed usage readers (OpenCode, MiMo, QwenWork, Qoder, Hermes, ZCode).
+// Real SQLite files are at least one page (>= 512 bytes); files under 100 bytes bypass the cache so 0-byte test fixtures never false-hit.
+internal sealed class SqliteUsageCache
+{
+    internal readonly record struct FileStamp(long Length, long WriteTicks);
+    internal readonly record struct DbStamp(long DbLength, long DbWriteTicks, bool HasWal, long WalLength, long WalWriteTicks);
+    private sealed record Entry(ProviderId Provider, object Key, object Value);
+
+    private readonly ConcurrentDictionary<string, Entry> _entries = new(StringComparer.OrdinalIgnoreCase);
+
+    internal static FileStamp? ReadFileStamp(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            return info.Exists ? new FileStamp(info.Length, info.LastWriteTimeUtc.Ticks) : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    internal static DbStamp? ReadDbStamp(string database)
+    {
+        var db = ReadFileStamp(database);
+        if (db is null || db.Value.Length < 100) return null;
+        var wal = ReadFileStamp(database + "-wal");
+        return wal is { } w
+            ? new DbStamp(db.Value.Length, db.Value.WriteTicks, true, w.Length, w.WriteTicks)
+            : new DbStamp(db.Value.Length, db.Value.WriteTicks, false, 0, 0);
+    }
+
+    internal bool TryGet<TKey, TValue>(string slot, TKey key, out TValue value) where TKey : notnull
+    {
+        if (_entries.TryGetValue(slot, out var entry) && Equals(entry.Key, key) && entry.Value is TValue typed)
+        {
+            value = typed;
+            return true;
+        }
+        value = default!;
+        return false;
+    }
+
+    internal void Set<TKey, TValue>(ProviderId provider, string slot, TKey key, TValue value) where TKey : notnull where TValue : notnull
+        => _entries[slot] = new Entry(provider, key, value);
+
+    internal void Remove(ProviderId provider)
+    {
+        foreach (var pair in _entries)
+            if (pair.Value.Provider == provider) _entries.TryRemove(pair.Key, out _);
+    }
+
+    internal void Clear() => _entries.Clear();
+}
+
+// Shared SQLite query & row-parsing helpers for OpenCode and its forks (MiMo Code, QwenWork).
+internal static class OpenCodeSqliteReader
+{
+    internal sealed record CachedRows(List<TokenEntry> Entries, int Sessions, bool Complete, DateTimeOffset? NextFuture);
+
+    internal static long ParseCount(string? text) =>
+        double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) && double.IsFinite(value)
+            ? (long)Math.Clamp(value, 0, 1e15) : 0;
+
+    internal static decimal? ParseCost(string? text, bool requirePositive = false) =>
+        decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var amount) && (requirePositive ? amount > 0 : amount >= 0)
+            ? amount : null;
+
+    internal static bool TryParseMillis(string? text, out DateTimeOffset time)
+    {
+        if (long.TryParse(text, out var millis))
+        {
+            try { time = DateTimeOffset.FromUnixTimeMilliseconds(millis).ToLocalTime(); return true; }
+            catch (ArgumentOutOfRangeException) { }
+        }
+        time = default;
+        return false;
+    }
+
+    internal static CachedRows BuildResult(IEnumerable<TokenEntry> parsed, IEnumerable<string?[]> rows, DateTimeOffset start, DateTimeOffset now, bool complete)
+    {
+        var entries = new List<TokenEntry>();
+        DateTimeOffset? nextFuture = null;
+        foreach (var e in parsed)
+        {
+            if (e.Total <= 0) continue;
+            if (e.Time > now) { if (nextFuture is null || e.Time < nextFuture) nextFuture = e.Time; continue; }
+            if (e.Time >= start) entries.Add(e);
+        }
+        entries.Sort((a, b) => a.Time.CompareTo(b.Time));
+        var sessions = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var row in rows)
+            if (row.Length > 1 && row[1] is { } sid) sessions.Add(sid);
+        return new CachedRows(entries, sessions.Count, complete, nextFuture);
+    }
+}
 
 // The OpenCode sign-in that reads the Go allowance: an OAuth access token from signing in to OpenCode Console, or an API key;
 // when the token expires; and the Console workspace (orgID) and address it signed in to. Held in memory only and never shown.
@@ -36,22 +132,39 @@ public static class OpenCodeUsage
     // The active OpenCode Console connection, an OAuth sign-in before an API key; otherwise an OpenCode Go or OpenCode API key
     // that 1.x keeps in auth.json. Null when there is none.
     public static OpenCodeCredential? ReadCredential(IDesktopSources desktop, string database, string data)
+        => ReadCredential(desktop, database, data, null);
+
+    internal static OpenCodeCredential? ReadCredential(IDesktopSources desktop, string database, string data, SqliteUsageCache? cache)
     {
+        var authPath = Path.Combine(data, "auth.json");
+        var dbStamp = cache is not null ? SqliteUsageCache.ReadDbStamp(database) : null;
+        var authStamp = cache is not null ? SqliteUsageCache.ReadFileStamp(authPath) : null;
+        var cacheSlot = "opencode:cred:" + database;
+        if (cache is not null && (dbStamp is not null || authStamp is not null)
+            && cache.TryGet(cacheSlot, (dbStamp, authStamp), out CachedCredential cachedCred))
+            return cachedCred.Value;
+
         var rows = desktop.QueryDatabase(database, "SELECT value FROM credential WHERE active = 1 AND integration_id = 'opencode' ORDER BY time_updated DESC") ?? [];
         var found = rows.Select(row => Parse(row.FirstOrDefault())).Where(c => c is not null).OrderByDescending(c => c!.ExpiresAt is not null).FirstOrDefault();
-        if (found is not null) return found;
-        try
+        if (found is null)
         {
-            using var auth = SharedFile.ReadJson(Path.Combine(data, "auth.json"));
-            foreach (var name in new[] { "opencode-go", "opencode" })
+            try
             {
-                var entry = auth?.RootElement.Get(name) ?? default;
-                if (entry.Get("type").Text() == "api" && entry.Get("key").Text().Trim() is { Length: > 0 } key) return new(key, null, "", DefaultServer);
+                using var auth = SharedFile.ReadJson(authPath);
+                foreach (var name in new[] { "opencode-go", "opencode" })
+                {
+                    var entry = auth?.RootElement.Get(name) ?? default;
+                    if (entry.Get("type").Text() == "api" && entry.Get("key").Text().Trim() is { Length: > 0 } key) { found = new(key, null, "", DefaultServer); break; }
+                }
             }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
-        return null;
+        if (cache is not null && (dbStamp is not null || authStamp is not null))
+            cache.Set(ProviderId.OpenCode, cacheSlot, (dbStamp, authStamp), new CachedCredential(found));
+        return found;
     }
+
+    private sealed record CachedCredential(OpenCodeCredential? Value);
 
     public static OpenCodeCredential? Parse(string? value)
     {
@@ -99,9 +212,20 @@ public static class OpenCodeUsage
     }
 
     public static void Read(ProviderSnapshot snapshot, IDesktopSources desktop, string database, DateTimeOffset start, DateTimeOffset now)
+        => Read(snapshot, desktop, database, start, now, null);
+
+    internal static void Read(ProviderSnapshot snapshot, IDesktopSources desktop, string database, DateTimeOffset start, DateTimeOffset now, SqliteUsageCache? cache)
     {
         snapshot.UsageAvailable = File.Exists(database);
         if (!snapshot.UsageAvailable) { snapshot.UsageNote = Loc.T("未找到本机 OpenCode 记录。", "No local OpenCode records were found."); return; }
+        var stamp = cache is not null ? SqliteUsageCache.ReadDbStamp(database) : null;
+        var slot = "opencode:tokens:" + database;
+        if (cache is not null && stamp is { } s && cache.TryGet(slot, (s, start), out OpenCodeSqliteReader.CachedRows cached)
+            && (cached.NextFuture is null || now < cached.NextFuture))
+        {
+            Apply(snapshot, cached, start);
+            return;
+        }
         var tables = desktop.QueryDatabase(database, "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session_message', 'message')")?
             .Select(row => row[0]).ToHashSet();
         if (tables is null) { snapshot.UsageComplete = false; snapshot.UsageNote = Loc.T("OpenCode 记录暂时无法读取。", "The OpenCode records cannot be read right now."); return; }
@@ -118,12 +242,18 @@ public static class OpenCodeUsage
         }
         Query("session_message", "type = 'assistant'");
         Query("message", "json_extract(data, '$.role') = 'assistant'");
-        snapshot.Entries = Parse(rows).Where(e => e.Time >= start && e.Time <= now && e.Total > 0).OrderBy(e => e.Time).ToList();
-        snapshot.UsageComplete = complete;
-        int sessions = rows.Where(row => row.Length > 1 && row[1] is not null).Select(row => row[1]).Distinct().Count();
-        snapshot.UsageNote = Loc.T($"本机 OpenCode {start.LocalDateTime:yyyy-MM-dd} 起 · {sessions} 个会话 · {snapshot.Entries.Count} 次模型请求",
-            $"Local OpenCode since {start.LocalDateTime:yyyy-MM-dd} · " + Loc.Count(sessions, "session", "sessions") + " · " + Loc.Count(snapshot.Entries.Count, "model request", "model requests"));
-        if (!complete) snapshot.UsageNote += Loc.T(" · 部分记录未能读取", " · Some records could not be read");
+        var built = OpenCodeSqliteReader.BuildResult(Parse(rows), rows, start, now, complete);
+        if (cache is not null && stamp is { } st && complete) cache.Set(ProviderId.OpenCode, slot, (st, start), built);
+        Apply(snapshot, built, start);
+    }
+
+    private static void Apply(ProviderSnapshot snapshot, OpenCodeSqliteReader.CachedRows result, DateTimeOffset start)
+    {
+        snapshot.Entries = result.Entries;
+        snapshot.UsageComplete = result.Complete;
+        snapshot.UsageNote = Loc.T($"本机 OpenCode {start.LocalDateTime:yyyy-MM-dd} 起 · {result.Sessions} 个会话 · {result.Entries.Count} 次模型请求",
+            $"Local OpenCode since {start.LocalDateTime:yyyy-MM-dd} · " + Loc.Count(result.Sessions, "session", "sessions") + " · " + Loc.Count(result.Entries.Count, "model request", "model requests"));
+        if (!result.Complete) snapshot.UsageNote += Loc.T(" · 部分记录未能读取", " · Some records could not be read");
     }
 
     // Rows of: id, session, time (ms), model (2.x), model (1.x), input, cache read, cache write, output, reasoning, cost.
@@ -131,14 +261,11 @@ public static class OpenCodeUsage
     {
         foreach (var row in rows)
         {
-            if (row.Length < 11 || string.IsNullOrEmpty(row[0]) || !long.TryParse(row[2], out var millis)) continue;
-            long Count(int i) => double.TryParse(row[i], NumberStyles.Float, CultureInfo.InvariantCulture, out var value) && double.IsFinite(value) ? (long)Math.Clamp(value, 0, 1e15) : 0;
-            DateTimeOffset time;
-            try { time = DateTimeOffset.FromUnixTimeMilliseconds(millis).ToLocalTime(); }
-            catch (ArgumentOutOfRangeException) { continue; }
-            decimal? cost = decimal.TryParse(row[10], NumberStyles.Float, CultureInfo.InvariantCulture, out var amount) && amount >= 0 ? amount : null;
+            if (row.Length < 11 || string.IsNullOrEmpty(row[0]) || !OpenCodeSqliteReader.TryParseMillis(row[2], out var time)) continue;
             var model = row[3] is { Length: > 0 } current ? current : row[4] ?? "";
-            yield return new TokenEntry("opencode:" + row[0], time, model, Count(5), Count(6), Count(7), 0, Count(8) + Count(9), cost);
+            yield return new TokenEntry("opencode:" + row[0], time, model,
+                OpenCodeSqliteReader.ParseCount(row[5]), OpenCodeSqliteReader.ParseCount(row[6]), OpenCodeSqliteReader.ParseCount(row[7]),
+                0, OpenCodeSqliteReader.ParseCount(row[8]) + OpenCodeSqliteReader.ParseCount(row[9]), OpenCodeSqliteReader.ParseCost(row[10]));
         }
     }
 }

@@ -1,13 +1,9 @@
 using BrimDeck.Core;
 
-// The first load of the collapsed row's later parts: the drives, and the temperatures shown with CPU, GPU and the drives. Before
-// their first figures the row leaves them out and does not change; when the figures arrive the row is built once more and they
-// come in; a machine without the sensor never shows them, and nothing is built again for it.
+// The collapsed row's deferred admission (StripAdmission) for drives, ring temperatures, drive letters/activity, and easing presence.
 static class StripAdmissionTests
 {
     private const CompactMonitorItems Cpu = CompactMonitorItems.Cpu, Gpu = CompactMonitorItems.Gpu, Storage_ = CompactMonitorItems.Storage,
-        // The machine's power and battery and the frame rate join by their own sensors (PowerTests, FrameRateTests), the devices'
-        // battery by the devices, not by the system readings (DevicesPageTests); these runs leave them aside.
         Later = StripAdmission.Later & ~CompactMonitorItems.Power & ~CompactMonitorItems.Charge & ~CompactMonitorItems.Battery & ~CompactMonitorItems.Frames;
     private const CompactMonitorItems EveryReading = CompactMonitor.Every & ~CompactMonitorItems.Power & ~CompactMonitorItems.Charge & ~CompactMonitorItems.Frames & ~CompactMonitor.Traffic;
     private const SensorState Unknown = SensorState.Unknown, Found = SensorState.Found, None = SensorState.None;
@@ -15,22 +11,22 @@ static class StripAdmissionTests
 
     public static void Run(Action<string, bool> check)
     {
-        FirstLoad(check);
-        Missing(check);
+        FirstLoadAndMissing(check);
         OnlyDrives(check);
         Temperatures_(check);
         Letters(check);
+        Activity(check);
         Presence(check);
     }
 
-    // The table as saved by default with only these readings shown; heat: CPU, GPU and the drives show their temperatures too.
     private static List<CompactReading> Readings(CompactMonitorItems shown, bool heat = false)
     {
         var readings = CompactMonitor.Normalize(null);
         foreach (var reading in readings)
         {
             reading.Visible = (shown & reading.Item) != 0;
-            if (heat && CompactFigures.Has(reading.Item)) reading.Figures = [CompactFigures.Usage, CompactFigures.Temperature];
+            if (heat && CompactFigures.Has(reading.Item) && reading.Item != Storage_) reading.Figures = [CompactFigures.Usage, CompactFigures.Temperature];
+            else if (reading.Item == Storage_) reading.Figures = [CompactFigures.Space];
         }
         return readings;
     }
@@ -43,7 +39,6 @@ static class StripAdmissionTests
         Storage = drive ? [new StorageDrive(0, "SSD", [new StorageVolume(Windows, "", 100UL << 30, 40UL << 30)])] : []
     };
 
-    // Counts the times the row would be built again (the hidden readings or the parts showing changing) and what arrives each time.
     private static (int Rebuilds, List<CompactMonitorItems> Arrivals, CompactMonitorItems Hidden) Run(IReadOnlyList<CompactReading> readings,
         IEnumerable<(MonitorSnapshot? Snapshot, SensorStates States)> ticks)
     {
@@ -60,69 +55,62 @@ static class StripAdmissionTests
         return (rebuilds, arrivals, built);
     }
 
-    private static void FirstLoad(Action<string, bool> check)
+    private static void FirstLoadAndMissing(Action<string, bool> check)
     {
-        check("Strip admission: the drives are left out before any figure", (new StripAdmission().Hidden & Later) == Later);
         var readings = Readings(EveryReading);
         var (rebuilds, arrivals, hidden) = Run(readings, [(null, States(Unknown, Unknown, Unknown)), (Snapshot(null, false), States(Unknown, Unknown, Unknown)),
             (Snapshot(null, false), States(None, Found, Unknown)), (Snapshot(null, true), States(None, Found, Found)), (Snapshot(null, true), States(None, Found, Found))]);
-        check("Strip admission: the row stays as it is until the drives' first figure, then they join once", rebuilds == 1 && arrivals.Single() == Storage_ && hidden == CompactMonitorItems.None);
         var flicker = Run(readings, [(Snapshot(null, true), States(None, Found, Found)), (Snapshot(null, false), States(None, Found, Found)), (Snapshot(null, true), States(None, Found, Found))]);
-        check("Strip admission: a figure missing for a moment does not take the drives out again", flicker.Rebuilds == 1 && (flicker.Hidden & Later) == CompactMonitorItems.None);
+        check("Strip admission: drives stay hidden until first figure, join once, and survive transient gaps",
+            (new StripAdmission().Hidden & Later) == Later && rebuilds == 1 && arrivals.Single() == Storage_ && hidden == CompactMonitorItems.None
+            && flicker.Rebuilds == 1 && (flicker.Hidden & Later) == CompactMonitorItems.None);
+
+        var heated = Readings(EveryReading, heat: true);
+        var none = Run(heated, [(null, States(Unknown, Unknown, Unknown)), (Snapshot(null, false), States(None, Unknown, None)), (Snapshot(null, false), States(None, None, None, None))]);
+        var lost = Run(heated, [(Snapshot(48, true), States(None, Found, Found)), (Snapshot(null, true), States(None, None, Found))]);
+        check("Strip admission: missing sensors never trigger rebuilds and temperatures leave only when confirmed None",
+            none.Rebuilds == 0 && (none.Hidden & Later) == Later && lost.Rebuilds == 2 && (lost.Hidden & Later) == CompactMonitorItems.None);
     }
 
-    private static void Missing(Action<string, bool> check)
-    {
-        var readings = Readings(EveryReading, heat: true);
-        var none = Run(readings, [(null, States(Unknown, Unknown, Unknown)), (Snapshot(null, false), States(None, Unknown, None)), (Snapshot(null, false), States(None, None, None, None))]);
-        check("Strip admission: without sensors nothing joins, and the row is never built again for them", none.Rebuilds == 0 && (none.Hidden & Later) == Later);
-        var lost = Run(readings, [(Snapshot(48, true), States(None, Found, Found)), (Snapshot(null, true), States(None, None, Found))]);
-        check("Strip admission: a temperature leaves only once its sensor is known to be missing", lost.Rebuilds == 2 && (lost.Hidden & Later) == CompactMonitorItems.None);
-    }
-
-    // After a restart with only the drives chosen for the row: before their first figures the row shows nothing and has no width,
-    // yet the system must be read for it (Awaits), or the first figure would never come. Once it has come the drives join; on a
-    // machine without them the row stops asking.
     private static void OnlyDrives(Action<string, bool> check)
     {
         var readings = Readings(Storage_);
         var admission = new StripAdmission();
-        check("Strip admission (drives only, after a restart): the row shows nothing yet", (Storage_ & ~admission.Hidden) == CompactMonitorItems.None);
-        check("Strip admission (drives only): the system is still read for them", admission.Awaits(readings, null, States(Unknown, Unknown, Unknown)));
+        bool waitsBefore = (Storage_ & ~admission.Hidden) == CompactMonitorItems.None && admission.Awaits(readings, null, States(Unknown, Unknown, Unknown));
         var (hidden, arriving) = admission.Update(Snapshot(null, true), readings, States(None, None, Found));
-        check("Strip admission (drives only): the first figure arrives and they join", (hidden & Later) == CompactMonitorItems.None && arriving == Storage_
-            && !admission.Awaits(readings, Snapshot(null, true), States(None, None, Found)));
         var bare = new StripAdmission();
         bare.Update(Snapshot(null, false), readings, States(None, None, None));
-        check("Strip admission: without drives the row stops asking for readings", !bare.Awaits(readings, null, States(None, None, None)));
-        check("Strip admission: other readings do not wait", !new StripAdmission().Awaits(Readings(Cpu | CompactMonitorItems.Memory, heat: true), null, States(Unknown, Unknown, Unknown)));
+        check("Strip admission (drives only): awaits until first figure or None, joins on arrival, and non-deferred items do not wait",
+            waitsBefore && (hidden & Later) == CompactMonitorItems.None && arriving == Storage_
+            && !admission.Awaits(readings, Snapshot(null, true), States(None, None, Found))
+            && !bare.Awaits(readings, null, States(None, None, None))
+            && !new StripAdmission().Awaits(Readings(Cpu | CompactMonitorItems.Memory, heat: true), null, States(Unknown, Unknown, Unknown)));
     }
 
-    // A ring's temperature shows once it gives its first figure, only when chosen and with the ring's figure on, and the row is
-    // built again when it joins or leaves.
     private static void Temperatures_(Action<string, bool> check)
     {
         var readings = Readings(Cpu | Gpu, heat: true);
         var admission = new StripAdmission();
         admission.Update(Snapshot(null, false), readings, States(Unknown, Unknown, Unknown));
         string before = admission.Layout;
-        check("Ring temperatures: none before their first figures", !admission.Shows(Cpu, Heat) && !admission.Shows(Gpu, Heat));
+        bool hiddenFirst = !admission.Shows(Cpu, Heat) && !admission.Shows(Gpu, Heat);
         admission.Update(Snapshot(48, false), readings, States(None, Found, Unknown));
-        check("Ring temperatures: the GPU's joins, the CPU's never does without a sensor", admission.Shows(Gpu, Heat) && !admission.Shows(Cpu, Heat) && admission.Layout != before);
         string joined = admission.Layout;
+        bool gpuJoined = admission.Shows(Gpu, Heat) && !admission.Shows(Cpu, Heat) && joined != before;
         admission.Update(Snapshot(null, false), readings, States(None, Found, Unknown));
-        check("Ring temperatures: a figure missing for a moment keeps its place", admission.Shows(Gpu, Heat) && admission.Layout == joined);
+        check("Ring temperatures: wait for first figure, join on GPU only, and hold place across transient misses",
+            hiddenFirst && gpuJoined && admission.Shows(Gpu, Heat) && admission.Layout == joined);
+
         var usageOnly = Readings(Cpu | Gpu);
         var plain = new StripAdmission();
         plain.Update(Snapshot(48, false), usageOnly, States(None, Found, Unknown));
-        check("Ring temperatures: not shown unless chosen", !plain.Shows(Gpu, Heat));
+        bool hiddenWhenUnchosen = !plain.Shows(Gpu, Heat);
         usageOnly.Single(r => r.Item == Gpu).Figures = [CompactFigures.Temperature];
         usageOnly.Single(r => r.Item == Gpu).ShowValue = false;
         plain.Update(Snapshot(48, false), usageOnly, States(None, Found, Unknown));
-        check("Ring temperatures: not shown while the ring shows no figure", !plain.Shows(Gpu, Heat));
+        check("Ring temperatures: omitted when not chosen or when ShowValue is off", hiddenWhenUnchosen && !plain.Shows(Gpu, Heat));
     }
 
-    // Two drives: C: (40% used) and D: (90% used) on a solid-state drive at 41 °C, E: on a hard disk.
     private static MonitorSnapshot Drives() => MonitorSnapshot.Empty(4, "test") with
     {
         Storage =
@@ -133,79 +121,120 @@ static class StripAdmissionTests
         ]
     };
 
-    // The drive letters: chosen in the table, each with its space and, when chosen, its drive's temperature, shown once they give
-    // a figure.
     private static void Letters(Action<string, bool> check)
     {
-        check("Letters: the volume holding Windows by default", CompactSources.Of(new CompactReading { Item = Storage_ }).SequenceEqual([Windows]));
-        check("Letters: a saved choice is kept in order, each once, without what is not a letter",
-            CompactSources.Normalize(Storage_, ["e:", "CPU", "C:", "e:", null, "x"])!.SequenceEqual(["C:", "E:"]) && CompactSources.Normalize(Storage_, ["GPU"]) is null
-            && CompactSources.Normalize(Cpu, ["C:"]) is null);
         var saved = CompactMonitor.Normalize([new CompactReading { Item = Storage_, Sources = ["e:", "c:"] }]);
-        check("Letters: the table keeps the choice", saved.Single(r => r.Item == Storage_).Sources!.SequenceEqual(["C:", "E:"]));
         var copied = saved.Single(r => r.Item == Storage_).Copy();
         copied.Sources!.Add("F:");
-        check("Letters: a copied reading has its own choice", saved.Single(r => r.Item == Storage_).Sources!.Count == 2);
-        check("Letters: the tag is the letter", CompactSources.Tag("D:") == "D");
+        check("Letters: default Windows volume, normalization, table persistence, deep copy, and tag",
+            CompactSources.Of(new CompactReading { Item = Storage_ }).SequenceEqual([Windows])
+            && CompactSources.Normalize(Storage_, ["e:", "CPU", "C:", "e:", null, "x"])!.SequenceEqual(["C:", "E:"])
+            && CompactSources.Normalize(Storage_, ["GPU"]) is null && CompactSources.Normalize(Cpu, ["C:"]) is null
+            && saved.Single(r => r.Item == Storage_).Sources!.SequenceEqual(["C:", "E:"]) && CompactSources.Tag("D:") == "D");
 
         var snapshot = Drives();
-        check("Letters: each volume's own share and level", CompactSources.Share("D:", snapshot) is { Share: .9, Level: MemoryLevel.Elevated }
-            && CompactSources.Share("C:", snapshot) is { Share: .4 } && CompactSources.Share("F:", snapshot) is null && CompactSources.Share("C:", null) is null);
-        check("Letters: the space free keeps the level of the space in use", CompactSources.Share("D:", snapshot, free: true) is { Share: var left, Level: MemoryLevel.Elevated }
-            && Math.Abs(left - .1) < 1e-9 && CompactSources.Share("F:", snapshot, free: true) is null);
-        check("Letters: the temperature of the drive holding the volume", CompactSources.Heat("D:", snapshot) is { Celsius: 41 } && CompactSources.Heat("E:", snapshot) is null);
         var states = States(Found, Found, Found, Found);
-        check("Letters: a letter not found and a hard disk's temperature are missing once the drives are read",
-            CompactSources.Missing("F:", snapshot, states) && !CompactSources.Missing("E:", snapshot, states) && CompactSources.HeatMissing("E:", snapshot, states)
-            && !CompactSources.HeatMissing("C:", snapshot, states) && !CompactSources.Missing("F:", snapshot, States(Found, Found, Unknown))
-            && CompactSources.HeatMissing("C:", snapshot, States(Found, Found, Found, None)));
+        check("Letters: share/free level, space vs activity gauge, DriveOf, and missing-state checks",
+            CompactSources.Share("D:", snapshot) is { Share: .9, Level: MemoryLevel.Elevated }
+            && CompactSources.Share("D:", snapshot, free: true) is { Share: var left, Level: MemoryLevel.Elevated } && Math.Abs(left - .1) < 1e-9
+            && CompactSources.Share("F:", snapshot) is null && CompactSources.Gauge("D:", snapshot, DriveGauge.Space) is { Share: .9 }
+            && CompactSources.Gauge("D:", snapshot, DriveGauge.Activity) is null
+            && CompactSources.DriveOf("C:", snapshot) == 0 && CompactSources.DriveOf("E:", snapshot) == 1 && CompactSources.DriveOf("F:", snapshot) is null
+            && CompactSources.Missing("F:", snapshot, states) && !CompactSources.Missing("E:", snapshot, states)
+            && !CompactSources.Missing("F:", snapshot, States(Found, Found, Unknown))
+            && CompactSources.GaugeMissing("C:", snapshot, states with { DiskActivity = None }, DriveGauge.Activity)
+            && !CompactSources.GaugeMissing("C:", snapshot, states with { DiskActivity = None }, DriveGauge.Space));
 
-        var readings = Readings(Storage_, heat: true);
+        var readings = Readings(Storage_);
         var drives = readings.Single(r => r.Item == Storage_);
-        drives.Sources = ["C:", "E:", "F:"];
+        drives.Sources = ["C:", "E:", "D:", "F:"];
         var admission = new StripAdmission();
         admission.Update(snapshot, readings, states);
-        check("Letters: only the letters with a figure show, in order", admission.Letters(drives).SequenceEqual(["C:", "E:"])
-            && admission.Shows(Storage_, "C:" + Heat) && !admission.Shows(Storage_, "E:" + Heat));
+        bool grouped = admission.Letters(drives).SequenceEqual(["C:", "D:", "E:"]) && admission.DriveOf("D:") == 0 && admission.DriveOf("F:") is null;
         string layout = admission.Layout;
-        drives.Figures = [CompactFigures.Temperature];
-        check("Letters: with only the temperature chosen, a hard disk's letter does not show", admission.Letters(drives).SequenceEqual(["C:"]));
+        drives.Gauge = DriveGauge.Activity;
+        bool waitsBusy = admission.Letters(drives).Count == 0;
         admission.Update(snapshot, readings, states);
-        check("Letters: a change of the figures builds the row again", admission.Layout != layout);
-        drives.Sources = ["D:"];
-        check("Letters: a letter taken out of the choice no longer shows", admission.Letters(drives).Count == 0);
+        bool rebuilt = admission.Layout != layout;
+        drives.Gauge = DriveGauge.Space;
+        drives.Sources = ["F:"];
+        check("Letters: groups letters by drive, waits/rebuilds on gauge change, and drops removed letters",
+            grouped && waitsBusy && rebuilt && admission.Letters(drives).Count == 0);
     }
 
-    // The row's presence: a reading that arrives comes in from nothing and eases to its place; one the settings choose shows at once;
-    // with the animations off it is in place at once.
+    private static void Activity(Action<string, bool> check)
+    {
+        static MonitorSnapshot Busy(bool read) => Drives() with
+        {
+            Storage = [.. Drives().Storage.Select(drive => drive with { Activity = read ? new DiskActivity(.3, 2_000_000, 1_000_000) : null }),
+                new StorageDrive(-1, "", [new StorageVolume("G:", "", 100UL << 30, 50UL << 30)])]
+        };
+        var readings = Readings(Storage_);
+        var drives = readings.Single(r => r.Item == Storage_);
+        drives.Figures = null;
+        drives.Sources = ["C:", "D:", "E:", "G:"];
+        var found = States(Found, Found, Found, Found) with { DiskActivity = Found };
+        var admission = new StripAdmission();
+        admission.Update(Busy(false), readings, found);
+        bool spaceFirst = !admission.Shows(Storage_, "C:" + StripAdmission.Rates) && admission.Letters(drives).SequenceEqual(["C:", "D:", "E:", "G:"]);
+        admission.Update(Busy(true), readings, found);
+        check("Drive rates: space boxes show immediately; rates join once per physical drive and never for spanned volumes",
+            spaceFirst && admission.Shows(Storage_, "C:" + StripAdmission.Rates) && !admission.Shows(Storage_, "D:" + StripAdmission.Rates)
+            && admission.Shows(Storage_, "E:" + StripAdmission.Rates) && !admission.Shows(Storage_, "G:" + StripAdmission.Rates)
+            && CompactSources.Activity("D:", Busy(true)) is { Busy: .3 } && CompactSources.Activity("G:", Busy(true)) is null);
+
+        // Regressions: interleaved letters on same disk stay grouped; losing disk identity clears old mapping without harming other disks.
+        var volumes = Busy(true).Storage.SelectMany(drive => drive.Volumes).ToDictionary(volume => volume.Letter);
+        var interleaved = Busy(true) with { Storage = [new(0, "SSD", [volumes["C:"], volumes["E:"]]), new(1, "HDD", [volumes["D:"]]), new(-1, "", [volumes["G:"]])] };
+        admission.Update(interleaved, readings, found);
+        bool interleavedOk = admission.LetterGroups(drives).Select(group => string.Join(",", group)).SequenceEqual(["C:,E:", "D:", "G:"]);
+        var spanning = Busy(true) with { Storage = [new(-1, "", [volumes["C:"], volumes["G:"]]), new(0, "SSD", [volumes["D:"]]) { Activity = new(.3, 2_000_000, 1_000_000) }] };
+        admission.Update(spanning, readings, found);
+        check("Drive groups: interleaved disk letters group by first letter and losing disk identity leaves other disks intact",
+            interleavedOk && admission.DriveOf("C:") is null && admission.Shows(Storage_, "D:" + StripAdmission.Rates)
+            && admission.LetterGroups(drives).Select(group => string.Join(",", group)).SequenceEqual(["C:", "D:", "G:"]));
+
+        drives.Gauge = DriveGauge.Activity;
+        var busy = new StripAdmission();
+        busy.Update(Busy(false), readings, found);
+        bool awaitsBusy = busy.Letters(drives).Count == 0 && busy.Awaits(readings, Busy(false), found);
+        busy.Update(Busy(true), readings, found);
+        bool busyShown = busy.Shows(Storage_, "C:" + StripAdmission.Busy) && busy.Shows(Storage_, "D:" + StripAdmission.Busy) && !busy.Shows(Storage_, "D:")
+            && busy.Letters(drives).SequenceEqual(["C:", "D:", "E:"]);
+        var missing = States(Found, Found, Found, Found) with { DiskActivity = None };
+        var none = new StripAdmission();
+        none.Update(Busy(false), readings, missing);
+        bool noneStopped = none.Letters(drives).Count == 0 && !none.Awaits(readings, Busy(false), missing);
+        drives.Gauge = DriveGauge.Space;
+        var spaces = new StripAdmission();
+        spaces.Update(Busy(false), readings, missing);
+        check("Busy boxes: wait for counters, show per non-spanned letter, stop awaiting when None, while space boxes still show",
+            awaitsBusy && busyShown && noneStopped
+            && spaces.Letters(drives).Count == 4 && !spaces.Shows(Storage_, "C:" + StripAdmission.Rates));
+    }
+
     private static void Presence(Action<string, bool> check)
     {
         var shown = Cpu | CompactMonitorItems.Memory;
         var presence = new StripPresence();
         presence.Set(shown, shown, motion: true);
         double now = Eased.Now;
-        check("Strip presence: readings in place before anything arrives", presence.At(Cpu, now) == 1 && !presence.Moving(now) && presence.At(Storage_, now) == 0);
+        bool initial = presence.At(Cpu, now) == 1 && !presence.Moving(now) && presence.At(Storage_, now) == 0;
         presence.Arrive(Storage_);
         bool moving = presence.Set(shown | Storage_, shown | Storage_, motion: true);
         now = Eased.Now;
-        check("Strip presence: an arriving reading eases in from nothing, the others stay", moving && presence.At(Storage_, now) < .5 && presence.Moving(now)
-            && presence.At(Cpu, now) == 1);
-        check("Strip presence: it reaches its place", presence.At(Storage_, now + Eased.Seconds * 2) == 1);
+        bool easing = moving && presence.At(Storage_, now) < .5 && presence.Moving(now) && presence.At(Cpu, now) == 1
+            && presence.At(Storage_, now + Eased.Seconds * 2) == 1;
         presence.Set(shown | Storage_, shown | Storage_, motion: true);
-        check("Strip presence: a later arrange does not start it again", presence.At(Storage_, Eased.Now + Eased.Seconds * 2) == 1);
-        var chosen = new StripPresence();
-        chosen.Set(shown, shown, motion: true);
-        chosen.Set(shown | Storage_, shown | Storage_, motion: true);
-        check("Strip presence: a reading the settings choose shows at once", chosen.At(Storage_, Eased.Now) == 1 && !chosen.Moving(Eased.Now));
-        var still = new StripPresence();
-        still.Set(shown, shown, motion: false);
-        still.Arrive(Storage_);
-        still.Set(shown | Storage_, shown | Storage_, motion: false);
-        check("Strip presence: with animations off an arrival is in place at once", still.At(Storage_, Eased.Now) == 1 && !still.Moving(Eased.Now));
-        var crowded = new StripPresence();
-        crowded.Set(shown, shown, motion: true);
-        crowded.Arrive(Storage_);
-        crowded.Set(shown | Storage_, shown, motion: true);
-        check("Strip presence: an arrival with no room stays out", crowded.At(Storage_, Eased.Now + Eased.Seconds * 2) == 0);
+        check("Strip presence: arriving reading eases in once and reaches 1 without restarting on later arranges",
+            initial && easing && presence.At(Storage_, Eased.Now + Eased.Seconds * 2) == 1);
+
+        var chosen = new StripPresence(); chosen.Set(shown, shown, motion: true); chosen.Set(shown | Storage_, shown | Storage_, motion: true);
+        var still = new StripPresence(); still.Set(shown, shown, motion: false); still.Arrive(Storage_); still.Set(shown | Storage_, shown | Storage_, motion: false);
+        var crowded = new StripPresence(); crowded.Set(shown, shown, motion: true); crowded.Arrive(Storage_); crowded.Set(shown | Storage_, shown, motion: true);
+        check("Strip presence: settings-chosen or motion-off items appear immediately, and crowded arrivals stay hidden",
+            chosen.At(Storage_, Eased.Now) == 1 && !chosen.Moving(Eased.Now)
+            && still.At(Storage_, Eased.Now) == 1 && !still.Moving(Eased.Now)
+            && crowded.At(Storage_, Eased.Now + Eased.Seconds * 2) == 0);
     }
 }

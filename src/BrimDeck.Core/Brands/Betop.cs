@@ -1,8 +1,6 @@
 namespace BrimDeck.Core;
 
-// BETOP (北通) controllers on their 2.4 GHz receivers and cables, vendor 0x20BC (BETOP's own: every 20BC receiver is asked the
-// status read rather than a list of models) and 0x20DD, the second vendor id BETOP's client registers each model under (only
-// the products its scripts list are taken there). The receiver has four collections, told apart by their usage: 3 the vendor
+// BETOP (北通) controllers on their 2.4 GHz receivers and cables. The Kunpeng receiver has four collections: 3 the vendor
 // one, 2 the mouse, 6 the keyboard and 5 the gamepad the controller is to Windows. Only the vendor one is asked; its page is
 // written 0xFF00 in the HID specification's order, but Windows reports it as 0x00FF (both sources measured that), so either
 // is taken. It takes output report 0x02 with command 0x15, zeros after (the report's own length); the answer is input report
@@ -26,6 +24,9 @@ namespace BrimDeck.Core;
 // that does not scramble, so it is asked scrambled first and plain after. Only reads are sent: the client's other commands
 // set modes and profiles (0x11, 0x31), write or save the configuration (0x22, 0x62, 0xA2, 0xE2, 0x13, 0x23), vibrate (0x16),
 // reset (0x36), enter a test mode (0x17), pair (0x27, 0x37) or update the firmware, and none of them is ever sent.
+//
+// The Kunpeng 20 Elite's receiver (20BC:5191, "BTP-KP20EB XINPUT DONGLE") is not asked: its 0x00FF / 3 collection has no known
+// battery report, command or layout (myfinder-device-battery's research/batch4-protocols.md, AGPL; facts only).
 [BrandFamilies]
 public static class Betop
 {
@@ -50,6 +51,7 @@ public static class Betop
     }
 
     public static bool Scrambles(int product) => ScrambledProducts.Contains(product);
+    public const int Kunpeng20Elite = 0x5191;
 
     public static byte[] Request() => BrandFamilies.Frame(2, 0x02, 0x15);
     public static BatteryRead? Battery(byte[] r)
@@ -66,11 +68,88 @@ public static class Betop
     private static readonly BrandWay Plain = new("betop.status", WayTransport.Output, Request(), Battery) { TimeoutMs = 800 };
     private static readonly BrandWay Scrambled = new("betop.status.scrambled", WayTransport.Output, ScrambledRequest(), ScrambledBattery) { TimeoutMs = 800 };
 
+    // BETOP PC client 2.6.2, joyconn.js and the sbd2 / axl2 / a2s scripts. RegisterDev supplies
+    // report ID 2. The payload is a little-endian request ID (zero for getBaseInfo) and command 10.
+    // The two layouts reply to the same request. One has an extra firmware byte before the level.
+    private static BrandWay BaseInfo(string layout, int levelIndex, bool receiver = false)
+    {
+        byte[] request = receiver ? [2, 0x90, 0, 0, 0x10] : [2, 0, 0, 0x10];
+        return new("betop.base." + layout, WayTransport.Output, request, report =>
+        {
+            if (report.Length < 9 || !report.AsSpan().StartsWith(request)) return null;
+            // On unlisted models a byte can be firmware in one layout and battery in the other.
+            int level;
+            if (levelIndex != 0) level = report[levelIndex];
+            else if (report[6] == report[7] || report[7] > 100) level = report[6];
+            else if (report[6] > 100) level = report[7];
+            else return null;
+            return level is > 0 and <= 100 ? new BatteryRead(level) : null;
+        }) { TimeoutMs = 800 };
+    }
+
+    private static readonly BrandWay Sparta = BaseInfo("sparta", 7);
+    private static readonly BrandWay AsuraNs = BaseInfo("asura-ns", 6);
+    private static readonly BrandWay AsuraReceiver = BaseInfo("receiver", 7, receiver: true);
+    private static readonly BrandWay UnknownBase = BaseInfo("common", 0);
+
+    // pgv1 and hh30 use the same status command but different battery fields, on distinct usage pages.
+    private static readonly BrandWay Pangu = new("betop.pangu", WayTransport.Output, Request(), r =>
+        r.Length >= 5 && r[0] == 2 && r[1] == 0x15 && r[2] is > 0 and <= 100
+            ? new BatteryRead(r[2], (r[4] & 15) != 0) : null);
+    private static readonly BrandWay Honghu = new("betop.honghu", WayTransport.Output, Request(), r =>
+        r.Length >= 6 && r[0] == 2 && r[1] == 0x15 && r[5] is > 0 and <= 100 ? new BatteryRead(r[5]) : null);
+
+    // t6p2a, t9, t9v2 and t9_yjwj: the extended input report has 23 payload bytes.
+    // On a receiver the client checks both link bits before treating the controller as connected.
+    private static bool ZeusReceiver(int product) => product is 0x500B or 0x5073 or 0x5074 or 0x5085 or 0x5106 or 0x5107;
+    private static bool ZeusProduct(int product) => ZeusReceiver(product) || product is 0x502F or 0x5076 or 0x5077 or 0x5084 or 0x5104 or 0x5105;
+    private static BrandWay Zeus(int product) => new("betop.zeus.input", WayTransport.Listen, [], r =>
+    {
+        if (r.Length != 24 || r[0] != 4) return null;
+        if (product is not (0x500B or 0x502F or 0x5084 or 0x5085) && (r[23] & 0x80) != 0) return null;
+        if (ZeusReceiver(product) && (r[23] & 0x48) != 0x48) return null;
+        int level = r[1] & 7;
+        if (level > 4 || (level == 0 && r.AsSpan(1).IndexOfAnyExcept((byte)0) < 0)) return null;
+        return new BatteryRead(level switch { 0 => 0, 1 => 50, 2 => 80, _ => 100 }, Accuracy: BatteryAccuracy.Steps);
+    });
+
+    private static bool Takes(HidShape shape)
+    {
+        bool primary = shape.Vendor == Vendor;
+        if (!primary && shape.Vendor != SecondVendor) return false;
+        if (UsagePages.Is(shape.UsagePage, 0xFF80) && shape.Usage == 1 && shape.InputLength >= 5)
+            return primary || shape.Product == 0x5162;
+        if (UsagePages.Is(shape.UsagePage, 0xFF7A) && shape.Usage == 1 && shape.InputLength >= 6) return primary;
+        if (!UsagePages.Is(shape.UsagePage, 0xFF00)) return false;
+        if (ZeusProduct(shape.Product) && primary)
+            return shape.Usage == 2 && shape.InputLength == 24 && shape.InputIds.Contains(4);
+        return shape.Usage == 3 && shape.InputLength >= 5 && shape.Product != Kunpeng20Elite
+            && (primary || ScrambledProducts.Contains(shape.Product) || PlainProducts.Contains(shape.Product)
+                || shape.Name.Contains("BETOP", StringComparison.OrdinalIgnoreCase)
+                || shape.Name.Contains("BEITONG", StringComparison.OrdinalIgnoreCase) || shape.Name.Contains("北通"));
+    }
+
+    private static IReadOnlyList<BrandWay> Ways(HidShape shape)
+    {
+        if (UsagePages.Is(shape.UsagePage, 0xFF80)) return [Pangu];
+        if (UsagePages.Is(shape.UsagePage, 0xFF7A)) return [Honghu];
+        if (shape.Usage == 2) return [Zeus(shape.Product)];
+        if (BothProducts.Contains(shape.Product)) return [Scrambled, Plain];
+        if (Scrambles(shape.Product)) return [Scrambled];
+        if (PlainProducts.Contains(shape.Product)) return [Plain];
+        return shape.Product switch
+        {
+            0x501B or 0x503B or 0x504C or 0x505B or 0x5064 or 0x5066 or 0x506C => [Sparta, Plain, Scrambled],
+            0x505C or 0x5063 or 0x507E or 0x511B or 0x511C or 0x0719 => [AsuraNs, Plain, Scrambled],
+            0x507F => [AsuraReceiver],
+            _ when shape.InputLength >= 9 && shape.OutputLength >= 4 => [Plain, Scrambled, UnknownBase],
+            _ => [Plain, Scrambled]
+        };
+    }
+
     public static IEnumerable<BrandFamily> Families =>
     [
-        new("BETOP", shape => (shape.Vendor == Vendor || shape.Vendor == SecondVendor && (ScrambledProducts.Contains(shape.Product) || PlainProducts.Contains(shape.Product)))
-                && shape.UsagePage is 0x00FF or 0xFF00 && shape.Usage == 0x0003 && shape.InputLength >= 5,
-            shape => BothProducts.Contains(shape.Product) ? [Scrambled, Plain] : Scrambles(shape.Product) ? [Scrambled] : [Plain])
+        new("BETOP", Takes, Ways)
         { Kind = _ => DeviceKind.Controller, Prefix = "betop" },
     ];
 }

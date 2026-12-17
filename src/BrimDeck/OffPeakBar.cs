@@ -9,13 +9,18 @@ namespace BrimDeck;
 // handles. Dragging moves the nearer handle in 15-minute steps; with the bar focused, Left and Right move the active
 // handle and Up and Down switch handles. Positions are minutes after noon, 0 to 1440; Start and End are minutes after
 // midnight, as OffPeakPeriod keeps them.
-internal sealed class OffPeakBar : FrameworkElement
+internal sealed class OffPeakBar : RasterTextElement
 {
     public const int Step = 15;
     private const int Day = 24 * 60;
     private const double Knob = 14, Line = 4, Middle = 9;
+    private static readonly (int Position, string Label)[] ScaleTicks = [(0, "12:00"), (Day / 4, "18:00"), (Day / 2, "00:00"), (Day * 3 / 4, "06:00"), (Day, "12:00")];
     private int _start, _end, _active;
     private bool _dragging;
+    private Pen? _outlinePen, _focusPen;
+    private double _cachedDip = -1;
+    private FontFamily? _cachedFont;
+    private FormattedText[]? _cachedTicks;
     public Brush Track { get; init; } = Brushes.Gray;
     public Brush Range { get; init; } = Brushes.Teal;
     public Brush Knobs { get; init; } = Brushes.White;
@@ -49,11 +54,13 @@ internal sealed class OffPeakBar : FrameworkElement
     // A handle stays at least one step from the other, so a period never shrinks to nothing.
     private void Move(int handle, int position)
     {
+        int oldStart = _start, oldEnd = _end;
         if (handle == 0) position = Math.Clamp(position, 0, (Wrapped ? Day : _end) - Step);
         else position = Math.Clamp(position, Wrapped ? Step : _start + Step, Day);
         if (handle == 0 && Wrapped) _end = Day;
         if (handle == 1 && Wrapped) _start = 0;
         if (handle == 0) _start = position; else _end = position;
+        if (_start == oldStart && _end == oldEnd) return;
         InvalidateVisual(); Moved?.Invoke();
     }
 
@@ -111,22 +118,33 @@ internal sealed class OffPeakBar : FrameworkElement
         if (Wrapped) { Piece(0, _end); Piece(_start, Day); } else Piece(_start, _end);
 
         double dip = VisualTreeHelper.GetDpi(this).PixelsPerDip;
-        var typeface = new Typeface((Window.GetWindow(this) as SettingsWindow)?.SettingsFont(BrimDeck.Core.UiFontRole.Label) ?? Fonts.PlainOf(BrimDeck.Core.UiFontRole.Label), FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
-        foreach (var (position, label) in new[] { (0, "12:00"), (Day / 4, "18:00"), (Day / 2, "00:00"), (Day * 3 / 4, "06:00"), (Day, "12:00") })
+        var font = (Window.GetWindow(this) as SettingsWindow)?.SettingsFont(BrimDeck.Core.UiFontRole.Label) ?? Fonts.PlainOf(BrimDeck.Core.UiFontRole.Label);
+        if (_cachedTicks is null || _cachedDip != dip || !Equals(_cachedFont, font))
         {
-            var text = new FormattedText(label, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, typeface, 10.5, Scale, dip);
+            _cachedDip = dip;
+            _cachedFont = font;
+            var typeface = new Typeface(font, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
+            _cachedTicks = new FormattedText[ScaleTicks.Length];
+            for (int i = 0; i < ScaleTicks.Length; i++)
+                _cachedTicks[i] = new FormattedText(ScaleTicks[i].Label, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, typeface, 10.5, Scale, dip);
+        }
+        for (int i = 0; i < ScaleTicks.Length; i++)
+        {
+            int position = ScaleTicks[i].Position;
+            var text = _cachedTicks[i];
             double x = position == 0 ? 0 : position == Day ? width - text.Width : X(position) - text.Width / 2;
-            dc.DrawText(text, new Point(x, Middle + Knob / 2 + 1));
+            GlyphPaint.Draw(dc, text, new Point(x, Middle + Knob / 2 + 1), this);
         }
         // Midnight is marked on the track, where the day changes.
         dc.DrawRectangle(Scale, null, new Rect(X(Day / 2) - .5, Middle - Line / 2 - 3, 1, Line + 6));
 
-        var pen = new Pen(Outline, 1);
+        if (_outlinePen is null) { _outlinePen = new Pen(Outline, 1); _outlinePen.Freeze(); }
+        if (_focusPen is null) { _focusPen = new Pen(FocusRing, 2); _focusPen.Freeze(); }
         for (int handle = 0; handle < 2; handle++)
         {
             var center = new Point(X(handle == 0 ? _start : _end), Middle);
-            if (IsKeyboardFocused && handle == _active) dc.DrawEllipse(null, new Pen(FocusRing, 2), center, Knob / 2 + 2, Knob / 2 + 2);
-            dc.DrawEllipse(Knobs, pen, center, Knob / 2 - .5, Knob / 2 - .5);
+            if (IsKeyboardFocused && handle == _active) dc.DrawEllipse(null, _focusPen, center, Knob / 2 + 2, Knob / 2 + 2);
+            dc.DrawEllipse(Knobs, _outlinePen, center, Knob / 2 - .5, Knob / 2 - .5);
         }
     }
 }

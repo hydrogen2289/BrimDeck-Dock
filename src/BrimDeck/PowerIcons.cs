@@ -44,6 +44,7 @@ internal static class PowerIcons
 
     // Pens by color, thickness (on the 16 unit grid), treatment and dash.
     private static readonly Dictionary<(string Color, double Thickness, Treatment Kind, bool Dashed), Pen> Pens = [];
+    internal static void ClearStaticCaches() => Pens.Clear();
     private static Pen Stroke(string color, double thickness, Treatment kind, bool dashed)
     {
         if (Pens.TryGetValue((color, thickness, kind, dashed), out var known)) return known;
@@ -70,7 +71,7 @@ internal static class PowerIcons
         double scale = size / 16;
         // The stroke in DIP: a little heavier for the island.
         double dip = kind switch { Treatment.Round => 1.55, Treatment.Angular => 1.25, _ => 1.35 };
-        drawing.PushTransform(new MatrixTransform(scale, 0, 0, scale, x, y));
+        drawing.PushTransform(MonitorDraw.Placed(new Matrix(scale, 0, 0, scale, x, y)));
         var geometry = kind == Treatment.Angular ? Angular(icon) : Lines[icon];
         if (Solid(icon)) drawing.DrawGeometry(UI.Brush(color), null, geometry);
         else drawing.DrawGeometry(null, Stroke(color, dip / scale, kind, dashed), geometry);

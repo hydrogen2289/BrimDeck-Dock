@@ -16,14 +16,14 @@ internal static class CaptureChecks
         {
             window.Show();
             var handle = new WindowInteropHelper(window).Handle;
-            check("overlay delivers mouse clicks without activation", SendMessage(handle, 0x21, IntPtr.Zero, new IntPtr(0x02010001)) == new IntPtr(3));
-            check("overlay keeps the no-activate style by default", (GetWindowLongPtrW(handle, -20).ToInt64() & 0x08000000) != 0);
+            bool defaultOverlay = SendMessage(handle, 0x21, IntPtr.Zero, new IntPtr(0x02010001)) == new IntPtr(3)
+                && (GetWindowLongPtrW(handle, -20).ToInt64() & 0x08000000) != 0;
             WindowsHost.SetCapturable(window, true);
-            check("capturable overlay drops the no-activate style", (GetWindowLongPtrW(handle, -20).ToInt64() & 0x08000000) == 0);
-            check("capturable transparent overlay supports WGC", CreateItem(handle) == 0);
+            bool capturable = (GetWindowLongPtrW(handle, -20).ToInt64() & 0x08000000) == 0 && CreateItem(handle) == 0;
             CheckForegroundDuringClick(handle, check);
             WindowsHost.SetCapturable(window, false);
-            check("overlay takes the no-activate style back", (GetWindowLongPtrW(handle, -20).ToInt64() & 0x08000000) != 0);
+            check("overlay configures no-activate, toggles capturable for WGC, and restores no-activate",
+                defaultOverlay && capturable && (GetWindowLongPtrW(handle, -20).ToInt64() & 0x08000000) != 0);
         }
         finally { window.Close(); }
     }
@@ -40,18 +40,23 @@ internal static class CaptureChecks
             original.Show(); next.Show();
             var first = new WindowInteropHelper(original).Handle;
             var second = new WindowInteropHelper(next).Handle;
-            check("no foreground before the first reading stays unknown", host.ForegroundForRules(IntPtr.Zero) == IntPtr.Zero);
-            check("capture click keeps the previous window across repeated empty readings and panel activation",
-                host.ForegroundForRules(first) == first && host.ForegroundForRules(IntPtr.Zero) == first
-                && host.ForegroundForRules(panel) == first && host.ForegroundForRules(IntPtr.Zero) == first);
-            check("a real foreground switch takes effect immediately", host.ForegroundForRules(second) == second && host.ForegroundForRules(panel) == second);
+            bool unknownInitially = host.ForegroundForRules(IntPtr.Zero) == IntPtr.Zero;
+            bool keptDuringClick = host.ForegroundForRules(first) == first && host.ForegroundForRules(IntPtr.Zero) == first
+                && host.ForegroundForRules(panel) == first && host.ForegroundForRules(IntPtr.Zero) == first;
+            bool switched = host.ForegroundForRules(second) == second && host.ForegroundForRules(panel) == second;
             next.Hide();
-            check("a hidden window cannot stand in for the foreground", host.ForegroundForRules(IntPtr.Zero) == IntPtr.Zero);
+            check("capture click retains previous foreground across empty/panel readings, follows real switches, and drops hidden windows",
+                unknownInitially && keptDuringClick && switched && host.ForegroundForRules(IntPtr.Zero) == IntPtr.Zero);
+
             host.ForegroundForRules(first);
             interacting = false;
-            check("outside the capturable open panel normal detection resumes", host.ForegroundForRules(panel) == panel);
+            // Issue 326: panel taking foreground for typing keeps the previous window, while an empty reading outside interaction discards it.
+            bool keptForTyping = host.ForegroundForRules(panel) == first;
+            bool releasedOnEmpty = host.ForegroundForRules(IntPtr.Zero) == IntPtr.Zero;
+            bool panelAlone = host.ForegroundForRules(panel) == panel;
             interacting = true;
-            check("a later interaction cannot reuse the discarded window", host.ForegroundForRules(IntPtr.Zero) == IntPtr.Zero);
+            check("outside capture interaction, panel keeps prior window for typing, empty reading discards it, and discarded window is not reused",
+                keptForTyping && releasedOnEmpty && panelAlone && host.ForegroundForRules(IntPtr.Zero) == IntPtr.Zero);
         }
         finally { next.Close(); original.Close(); }
     }

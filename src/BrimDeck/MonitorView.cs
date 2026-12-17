@@ -14,11 +14,29 @@ namespace BrimDeck;
 // panel theme's.
 internal static class MonitorThemeColors
 {
-    // look: the look of the panel the colors are drawn on; the main look by default (the settings window's previews).
-    public static MonitorColors For(DeckSettings settings, PanelLook? look = null) => For(settings.MonitorPalette, settings.MonitorCustomColors, look) with
+    private static readonly Dictionary<(MonitorPalette Palette, string CustomKey, PanelLook Look, int Generation), MonitorColors> BaseCache = [];
+    private static readonly Dictionary<(MonitorPalette Palette, string CustomKey, string Warning, string Critical, PanelLook Look, int Generation), MonitorColors> SettingsCache = [];
+
+    internal static void ClearStaticCaches()
     {
-        Warning = Warning(settings, look), Critical = Critical(settings, look)
-    };
+        BaseCache.Clear();
+        SettingsCache.Clear();
+    }
+
+    // look: the look of the panel the colors are drawn on; the main look by default (the settings window's previews).
+    public static MonitorColors For(DeckSettings settings, PanelLook? look = null)
+    {
+        var Look = look ?? PanelTheme.Main;
+        var palette = settings.MonitorPalette;
+        var key = (palette, palette == MonitorPalette.Custom ? settings.MonitorCustomColors.Key : "",
+            settings.CompactWarningColor ?? "", settings.CompactCriticalColor ?? "", Look, Look.Generation);
+        if (SettingsCache.TryGetValue(key, out var cached)) return cached;
+        if (SettingsCache.Count >= 32) SettingsCache.Clear();
+        return SettingsCache[key] = For(palette, settings.MonitorCustomColors, Look) with
+        {
+            Warning = Warning(settings, Look), Critical = Critical(settings, Look)
+        };
+    }
     // They color the readings' values too, so they are held to the text minimum (PanelThemes.LevelContrast).
     public static string Warning(DeckSettings settings, PanelLook? look = null)
     { var Look = look ?? PanelTheme.Main; return Drawn(Look, settings.CompactWarningColor ?? Look.WarningDefault, PanelThemes.LevelContrast); }
@@ -28,15 +46,23 @@ internal static class MonitorThemeColors
     public static MonitorColors For(MonitorPalette palette, MonitorCustomColors custom, PanelLook? look = null)
     {
         var Look = look ?? PanelTheme.Main;
+        var key = (palette, palette == MonitorPalette.Custom ? custom.Key : "", Look, Look.Generation);
+        if (BaseCache.TryGetValue(key, out var cached)) return cached;
+        if (BaseCache.Count >= 32) BaseCache.Clear();
         string Shown(string color) => Drawn(Look, color, PanelThemes.GraphicContrast);
+        MonitorColors result;
         if (palette == MonitorPalette.Custom)
-            return custom.Over(For(custom.Base == MonitorPalette.Custom ? MonitorPalette.Theme : custom.Base, custom, Look), Shown);
-        var theme = Look.Current;
-        if (palette == MonitorPalette.Theme)
-            return MonitorColors.FromTheme(Shown(theme["accent"].ToString()),
-                [.. new[] { ClockColor.Cyan, ClockColor.Pink, ClockColor.Lime, ClockColor.Amber }.Select(color => Shown(theme.ClockPreset(color).ToString()))],
-                Shown(Look.WarningDefault), Shown(Look.CriticalDefault));
-        return MonitorColors.For(palette, theme.IsDark).Map(Shown);
+            result = custom.Over(For(custom.Base == MonitorPalette.Custom ? MonitorPalette.Theme : custom.Base, custom, Look), Shown);
+        else
+        {
+            var theme = Look.Current;
+            result = palette == MonitorPalette.Theme
+                ? MonitorColors.FromTheme(Shown(theme["accent"].ToString()),
+                    [.. new[] { ClockColor.Cyan, ClockColor.Pink, ClockColor.Lime, ClockColor.Amber }.Select(color => Shown(theme.ClockPreset(color).ToString()))],
+                    Shown(Look.WarningDefault), Shown(Look.CriticalDefault))
+                : MonitorColors.For(palette, theme.IsDark).Map(Shown);
+        }
+        return BaseCache[key] = result;
     }
     // Opaque "#RRGGBB" as drawn on the theme, which ColorMath needs for the core groups' shades and for telling colors apart.
     private static string Drawn(PanelLook look, string color, double minimum) => ThemeColor.Opaque(look.Readable(ThemeColor.Opaque(color), minimum));
@@ -81,13 +107,27 @@ internal sealed partial class MonitorView : Grid
     private bool _motion;
     // The adapter a click on the large GPU gauge shows next; null with one adapter.
     private GpuSample? _nextGpu;
+    private readonly Dictionary<(int Group, int Groups), string> _coreBaseColors = [];
+    private readonly Dictionary<(int Group, int Groups, MemoryLevel Level), string> _coreHotColors = [];
+    private string CoreBaseColor(int group, int groups)
+    {
+        if (!_coreBaseColors.TryGetValue((group, groups), out var color))
+            _coreBaseColors[(group, groups)] = color = _colors.Core(group, groups);
+        return color;
+    }
+    private string CoreHotColor(int group, int groups, MemoryLevel level)
+    {
+        if (!_coreHotColors.TryGetValue((group, groups, level), out var color))
+            _coreHotColors[(group, groups, level)] = color = _colors.Level(level, CoreBaseColor(group, groups));
+        return color;
+    }
 
     // plan: the layout of what the page shows (ExpandedLayout): only the readings it has a place for are built, so what is not chosen
     // costs nothing here. The bands (the gauges with their columns, memory and network, the frame rate, the drives, power) stack in the
     // plan's order. temperatures: the gauges carry the processor's and the graphics adapter's temperatures after their figures, and
     // the drives' entries theirs (the layout's StorageLines and StorageColumns are the places kept for the volumes under memory and
     // network); smallTemperature: the gauge shown small may have a temperature, so its line is widened for one.
-    public MonitorView(ExpandedPlan plan, MonitorColors colors, MonitorMain main, ProcessSort sort, MonitorProcessView processView,
+    public MonitorView(ExpandedPlan plan, MonitorColors colors, MonitorMain main, ProcessSort sort,
         Action<MonitorMain> mainChanged, Action<ProcessSort> sortChanged, Action<bool> hold, Action<GpuSample> gpuChanged, bool temperatures, bool smallTemperature,
         PowerOptions power, FrameworkElement? message = null, CoreDisplay coreDisplay = CoreDisplay.Auto, bool free = false, int matrixColumns = 0)
     {
@@ -196,7 +236,7 @@ internal sealed partial class MonitorView : Grid
                     reading = _frames = new FramesBlock(colors[MonitorRole.Frames], layout.Body, layout.Caption, line);
                 else if (card.Letter is { } letter)
                 {
-                    var drive = new StorageBlock(colors, layout.Body, layout.Caption, line, 1, 1, temperatures, free, alignCardBaseline: true);
+                    var drive = new StorageBlock(colors, layout.Body, layout.Caption, line, 1, 1, free, alignCardBaseline: true, temperatures: _temperatures);
                     _driveCards.Add((letter, drive));
                     reading = drive;
                 }
@@ -215,7 +255,7 @@ internal sealed partial class MonitorView : Grid
             }
             if (custom.AwaitingDrives)
             {
-                var waiting = new TextBlock { Text = Loc.T("正在读取硬盘", "Reading drives"), FontSize = layout.Caption, Margin = new Thickness(5, 2, 0, 2) };
+                var waiting = new BrowserLabel { Text = Loc.T("正在读取硬盘", "Reading drives"), FontSize = layout.Caption, Margin = new Thickness(5, 2, 0, 2) };
                 waiting.SetResourceReference(TextBlock.ForegroundProperty, "PanelSecondary");
                 SetRow(waiting, cards.RowDefinitions.Count); SetColumnSpan(waiting, 2);
                 cards.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -272,7 +312,7 @@ internal sealed partial class MonitorView : Grid
         if (plan.Part(ExpandedItem.Storage) is not null && layout.StorageLines > 0)
         {
             // Its lines are tighter than the list's rows.
-            _storage = new StorageBlock(colors, layout.Body, layout.Caption, layout.StorageRow, layout.StorageLines, layout.StorageColumns, temperatures, free);
+            _storage = new StorageBlock(colors, layout.Body, layout.Caption, layout.StorageRow, layout.StorageLines, layout.StorageColumns, free, temperatures: _temperatures);
             bands.Add((ExpandedItem.Storage, _storage));
         }
         if (plan.Part(ExpandedItem.Power) is not null && layout.PowerLines > 0)
@@ -309,13 +349,13 @@ internal sealed partial class MonitorView : Grid
         if (plan.List == ExpandedList.Full)
         {
             // The list alone: it fills the page.
-            _list = new ProcessListView(layout, sort, processView, sortChanged, hold, Open);
+            _list = new ProcessListView(layout, sort, sortChanged, hold, Open);
             Children.Add(_list);
         }
         else if (layout.List == ListPlacement.None) { if (bands.Count > 0) Children.Add(readings); }
         else
         {
-            _list = new ProcessListView(layout, sort, processView, sortChanged, hold, Open);
+            _list = new ProcessListView(layout, sort, sortChanged, hold, Open);
             if (layout.List == ListPlacement.Side)
             {
                 // The list keeps its share of the width within its bounds; the readings keep at least 260 DIP.
@@ -434,13 +474,26 @@ internal sealed partial class MonitorView : Grid
             string frequency = cpu.FrequencyMhz.TryGet(out var mhz) ? MonitorFormat.Gigahertz(mhz) + " GHz" : "";
             // The zone is the firmware's, which may be the board near the processor rather than the processor itself.
             double? heat = _temperatures ? cpu.Temperature : null;
-            string temperature = heat is { } celsius ? Temperatures.Format(celsius) + " °C" : "";
+            string temperature = heat is { } celsius ? Temperatures.Format(celsius) + "°C" : "";
             _cpuGauge.Set(cpu.Usage, MonitorFormat.Percent(cpu.Usage), "%", temperature,
                 "CPU " + MonitorFormat.Percent(cpu.Usage) + "%" + (frequency.Length > 0 ? " · " + frequency : "") + Loc.T($" · {cpu.Cores.Count} 个逻辑处理器", $" · {cpu.Cores.Count} logical processors")
                 + (temperature.Length > 0 ? "\n" + TemperatureLine(cpu, temperature) : ""),
                 motion, heat is { } c ? Hot(Temperatures.OfCpu(c)) : null);
-            int groups = Math.Max(1, cpu.GroupCount);
-            _cpuGraph?.Set(cpu.Cores.Select(core => new GraphColumn(core.Usage, cpuMain || _gridMode ? core.FrequencyFraction : null, _colors.Core(core.Group, groups), core.Group, core.Describe(), Hot: _colors.Level(ReadingLevels.OfShare(core.Usage), _colors.Core(core.Group, groups)))).ToList(), motion);
+            if (_cpuGraph is not null)
+            {
+                int groups = Math.Max(1, cpu.GroupCount);
+                int count = cpu.Cores.Count;
+                var columns = new GraphColumn[count];
+                bool showClock = cpuMain || _gridMode;
+                for (int i = 0; i < count; i++)
+                {
+                    var core = cpu.Cores[i];
+                    var baseColor = CoreBaseColor(core.Group, groups);
+                    var hotColor = CoreHotColor(core.Group, groups, ReadingLevels.OfShare(core.Usage));
+                    columns[i] = new GraphColumn(core.Usage, showClock ? core.FrequencyFraction : null, baseColor, core.Group, "", Hot: hotColor, Describe: () => core.Describe());
+                }
+                _cpuGraph.Set(columns, motion);
+            }
         }
         else { _cpuGauge.Set(null, "—", "", "", Loc.T("暂无读数：", "No reading: ") + snapshot.Cpu.Reason, motion); _cpuGraph?.Set([], motion); }
 
@@ -453,7 +506,7 @@ internal sealed partial class MonitorView : Grid
             bool several = snapshot.Gpus.Count > 1;
             _nextGpu = several && (!cpuMain || _gridMode) ? GpuChoice.Next(snapshot.Gpus, gpu) : null;
             double? heat = _temperatures ? gpu.Temperature : null;
-            string temperature = heat is { } celsius ? Temperatures.Format(celsius) + " °C" : "";
+            string temperature = heat is { } celsius ? Temperatures.Format(celsius) + "°C" : "";
             // An adapter without engine readings at the moment (NoReadings) shows a dash and says so; it can still be switched from.
             bool idle = gpu.NoReadings;
             // The usage says where it was read when its driver gave it; the engines' columns are always Windows' own.
@@ -476,14 +529,24 @@ internal sealed partial class MonitorView : Grid
             _gpuGauge.Set(idle ? null : gpu.Usage, idle ? "—" : MonitorFormat.Percent(gpu.Usage), idle ? "" : "%", detail, switchTo.Length > 0 ? tip + "\n" + switchTo : tip, motion,
                 heat is { } c ? Hot(Temperatures.OfGpu(c)) : null, memoryText, memoryShare is { } level ? Hot(ReadingLevels.OfShare(level)) : null);
             _gpuBlock?.Set(idle ? null : gpu.Usage, idle ? null : gpu.DedicatedFraction, tip, motion);
-            _gpuGraph?.Set(gpu.Engines.Select(engine => new GraphColumn(engine.Usage, null, _colors.Gpu, 0,
-                GpuEngines.Label(engine.Kind) + " · " + MonitorFormat.Percent(engine.Usage) + "%", GpuEngines.Short(engine.Kind))).ToList(), motion);
+            if (_gpuGraph is not null)
+            {
+                int count = gpu.Engines.Count;
+                var columns = new GraphColumn[count];
+                for (int i = 0; i < count; i++)
+                {
+                    var engine = gpu.Engines[i];
+                    columns[i] = new GraphColumn(engine.Usage, null, _colors.Gpu, 0, "", GpuEngines.Short(engine.Kind),
+                        Describe: () => GpuEngines.Label(engine.Kind) + " · " + MonitorFormat.Percent(engine.Usage) + "%");
+                }
+                _gpuGraph.Set(columns, motion);
+            }
         }
         else
         {
             string reason = Loc.T("暂无读数：", "No reading: ") + snapshot.Gpu.Reason;
             _nextGpu = null;
-            if (!cpuMain) _gpuGauge.Button = null;
+            if (!cpuMain || _gridMode) _gpuGauge.Button = null;
             _gpuGauge.Set(null, "—", "", "", reason, motion);
             _gpuBlock?.Set(null, null, reason, motion);
             _gpuGraph?.Set([], motion);
@@ -515,8 +578,8 @@ internal sealed partial class MonitorView : Grid
         // An open card follows its app's readings; it closes when the app has left the list.
         if (_card is not null)
         {
-            var sample = _processes?.Top.Concat(_processes.ByMemory).FirstOrDefault(s => s.Id == _card.Id);
-            if (sample is null) CloseCard(animate: true); else _card.Show(sample, _cores, _layout.Body, _layout.Caption);
+            var sample = _processes?.For(_card.Id, _list?.Sort ?? ProcessSort.Cpu);
+            if (sample is null) CloseCard(animate: true); else _card.Show(sample, _cores, _layout.Body, _layout.Caption, _processes!.GpuReadable);
         }
     }
 
@@ -528,8 +591,8 @@ internal sealed partial class MonitorView : Grid
     private static string TemperatureLine(CpuSample cpu, string temperature)
     {
         string cores = cpu.CoreTemperatures.Count == 0 ? ""
-            : cpu.CoreTemperaturesAreCcds ? " · CCD " + string.Join(" / ", cpu.CoreTemperatures.Select(Temperatures.Format)) + " °C"
-            : Loc.T(" · 各核心 ", " · cores ") + Temperatures.Format(cpu.CoreTemperatures.Min()) + "–" + Temperatures.Format(cpu.CoreTemperatures.Max()) + " °C";
+            : cpu.CoreTemperaturesAreCcds ? " · CCD " + string.Join(" / ", cpu.CoreTemperatures.Select(Temperatures.Format)) + "°C"
+            : Loc.T(" · 各核心 ", " · cores ") + Temperatures.Format(cpu.CoreTemperatures.Min()) + "–" + Temperatures.Format(cpu.CoreTemperatures.Max()) + "°C";
         return cpu.TemperatureSource switch
         {
             CpuTemperatureSource.Processor => Loc.T($"温度 {temperature}（处理器传感器）", $"Temperature {temperature} (processor sensors)") + cores,
@@ -546,7 +609,7 @@ internal sealed partial class MonitorView : Grid
         if (_card?.Id == sample.Id) { CloseCard(animate: true); return; }
         CloseCard(animate: true);
         var card = new ProcessCard(_layout.Body, _layout.Caption, Look);
-        card.Show(sample, _cores, _layout.Body, _layout.Caption);
+        card.Show(sample, _cores, _layout.Body, _layout.Caption, _processes?.GpuReadable ?? true);
         card.MouseLeftButtonUp += (_, e) => { e.Handled = true; CloseCard(animate: true); };
         card.Switched += () => CloseCard(animate: true);
         card.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));

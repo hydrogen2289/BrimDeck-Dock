@@ -22,8 +22,8 @@ public partial class SettingsWindow
     private void ShelfSizeControls()
     {
         var dimensions = new Grid { Margin = new Thickness(0, 8, 0, 0) }; dimensions.ColumnDefinitions.Add(new()); dimensions.ColumnDefinitions.Add(new());
-        var width = Dimension(Loc.T("宽度", "Width"), S.ClipboardWidth, 440, 1200, value => Resize(s => s.ClipboardWidth = value, DeckPage.Clipboard)); width.Margin = new Thickness(0, 0, 20, 0); dimensions.Children.Add(width);
-        var height = Dimension(Loc.T("高度", "Height"), S.ClipboardHeight, 140, 400, value => Resize(s => s.ClipboardHeight = value, DeckPage.Clipboard)); height.Margin = new Thickness(20, 0, 0, 0); Grid.SetColumn(height, 1); dimensions.Children.Add(height);
+        var width = Dimension(Loc.T("宽度", "Width"), S.ClipboardWidth, 440, 1200, value => Resize(s => s.ClipboardWidth = value, DeckPage.Clipboard), out var showWidth); width.Margin = new Thickness(0, 0, 20, 0); dimensions.Children.Add(width);
+        var height = Dimension(Loc.T("高度", "Height"), S.ClipboardHeight, 140, 400, value => Resize(s => s.ClipboardHeight = value, DeckPage.Clipboard), out var showHeight); height.Margin = new Thickness(20, 0, 0, 0); Grid.SetColumn(height, 1); dimensions.Children.Add(height);
         Target.Children.Add(dimensions);
         var sizes = KeepPreview(new UniformGrid { Columns = 3, Width = 292 });
         foreach (var size in Enum.GetValues<PanelSize>())
@@ -31,7 +31,7 @@ public partial class SettingsWindow
             var (w, h) = ShelfSizes.For(size);
             var choice = new RadioButton { Style = (Style)FindResource("SettingsSegment"), Content = PanelSizes.Name(size), GroupName = "ShelfSize", IsChecked = (S.ClipboardWidth, S.ClipboardHeight) == (w, h) };
             AutomationProperties.SetName(choice, Loc.T("剪贴板与文件中转快捷尺寸 ", "Clipboard and file transfer quick size ") + PanelSizes.Name(size));
-            choice.Checked += (_, _) => { Resize(s => { s.ClipboardWidth = w; s.ClipboardHeight = h; }, DeckPage.Clipboard); ShowPage(2); };
+            choice.Checked += (_, _) => { Resize(s => { s.ClipboardWidth = w; s.ClipboardHeight = h; }, DeckPage.Clipboard); showWidth(S.ClipboardWidth); showHeight(S.ClipboardHeight); };
             sizes.Children.Add(choice);
         }
         QuickSizeRow(sizes);
@@ -41,24 +41,28 @@ public partial class SettingsWindow
     private void ClipboardSettings()
     {
         WatchShelf();
-        var record = Toggle(Loc.T("记录剪贴板", "Record the clipboard"), S.ClipboardRecord, value => { Change(s => s.ClipboardRecord = value); ShowPage(_page); },
+        var notice = Toggle(Loc.T("复制时在岛上提示", "Notify on the island when copying"), S.ClipboardCopyNotice, value => Change(s => s.ClipboardCopyNotice = value, DeckRefresh.None),
+            help: Loc.T("复制文字或图片后，以通知形式在岛上短暂显示内容摘要，不进入通知记录。需要开启记录剪贴板，通知未开启时不提示。",
+                "Briefly shows a summary on the island as a notice after copying text or an image; not kept in notice history. Requires clipboard recording; nothing shows while notices are off."));
+        notice.IsEnabled = S.ClipboardRecord;
+        var length = MusicChoice(Loc.T("保存时长", "Keep for"), S.ClipboardKeepFor, [.. Enum.GetValues<HistoryLength>().Select(value => (value, LengthName(value)))],
+            value => { Change(s => s.ClipboardKeepFor = value, DeckRefresh.None); RefreshCategories(); }, width: 216,
+            help: Loc.T("从最后一次复制起计算。", "Counted from the last copy."));
+        var record = Toggle(Loc.T("记录剪贴板", "Record the clipboard"), S.ClipboardRecord, value => { Change(s => s.ClipboardRecord = value, DeckRefresh.Clipboard); notice.IsEnabled = value; RefreshExcludedApps(); },
             help: Loc.T("记录复制的文字和图片，只保存在本机。", "Keeps the text and pictures you copy, only on this computer."));
         // Whether the history outlives BrimDeck, and for how long; the categories set to keep are not affected (KeepSwitch).
-        var keep = Toggle(Loc.T("退出后保留历史", "Keep history after exit"), S.ClipboardKeepHistory, value => { Change(s => s.ClipboardKeepHistory = value); ShowPage(_page); },
+        var keep = Toggle(Loc.T("退出后保留历史", "Keep history after exit"), S.ClipboardKeepHistory, value => { Change(s => s.ClipboardKeepHistory = value, DeckRefresh.None); length.IsEnabled = value; RefreshCategories(); },
             help: Loc.T("开启后，退出时不清除历史，超过保存时长的自动删除。记录越多，占用的内存越多。",
                 "On, the history stays after exit and entries older than the chosen length are deleted. More entries use more memory."));
-        var length = MusicChoice(Loc.T("保存时长", "Keep for"), S.ClipboardKeepFor, [.. Enum.GetValues<HistoryLength>().Select(value => (value, LengthName(value)))],
-            value => { Change(s => s.ClipboardKeepFor = value); ShowPage(_page); }, enabled: S.ClipboardKeepHistory, width: 216,
-            help: Loc.T("从最后一次复制起计算。", "Counted from the last copy."));
+        length.IsEnabled = S.ClipboardKeepHistory;
         Group(record, _excludedHost = new Border { Child = ExcludedAppsContent() }, keep, length);
-        Group(Toggle(Loc.T("单击只复制，不粘贴", "Click copies only"), S.ClipboardClickCopyOnly, value => Change(s => s.ClipboardClickCopyOnly = value),
+        Group(notice);
+        Group(Toggle(Loc.T("单击只复制，不粘贴", "Click copies only"), S.ClipboardClickCopyOnly, value => Change(s => s.ClipboardClickCopyOnly = value, DeckRefresh.None),
             help: Loc.T("开启后，单击一条记录只复制，不粘贴到当前窗口。右键菜单仍可粘贴。",
                 "On, clicking an entry only copies it, without pasting it into the current window. Its right-click menu can still paste.")));
         SectionTitle(Loc.T("分类", "Categories"), help: () => Loc.T("一条内容可以放进多个分类。关闭“一直保留”的分类，其中的内容与普通历史一样清除。单击筛选按钮设置自动放入的规则。拖动调整顺序。",
             "An entry can be in several categories. What is in a category with Keep off is cleared with the rest of the history. The filter button sets what goes in by itself. Drag to reorder."));
-        CategoryList(ShelfSide.Clipboard);
-        SectionTitle(Loc.T("常用", "Favorites"));
-        FavoritesList();
+        ShowShelfLists(ShelfSide.Clipboard);
     }
 
     private static string LengthName(HistoryLength length) => length switch
@@ -90,7 +94,7 @@ public partial class SettingsWindow
         string name = AppName(process, path);
         return AppLine(name, FileName(process, path), path, path, () =>
         {
-            Change(s => s.ClipboardExcluded.RemoveAll(other => string.Equals(ClipboardExclusions.ProcessName(other), process, StringComparison.OrdinalIgnoreCase)));
+            Change(s => s.ClipboardExcluded.RemoveAll(other => string.Equals(ClipboardExclusions.ProcessName(other), process, StringComparison.OrdinalIgnoreCase)), DeckRefresh.None);
             RefreshExcludedApps();
         });
     }
@@ -113,7 +117,7 @@ public partial class SettingsWindow
     private void AddExcludedApp(string entry)
     {
         if (ClipboardExclusions.Excludes(S.ClipboardExcluded, ClipboardExclusions.ProcessName(entry))) return;
-        Change(s => s.ClipboardExcluded.Add(entry));
+        Change(s => s.ClipboardExcluded.Add(entry), DeckRefresh.None);
         RefreshExcludedApps();
     }
 
@@ -124,16 +128,31 @@ public partial class SettingsWindow
         // One choice for both buttons: the right button always does what the left does not.
         Group(MusicChoice(Loc.T("拖出文件", "Drag files out"), S.TransferDragOut,
                 [(TransferDragOut.Copy, Loc.T("左键复制，右键移动", "Left copies, right moves")), (TransferDragOut.Move, Loc.T("左键移动，右键复制", "Left moves, right copies"))],
-                value => Change(s => s.TransferDragOut = value), width: Loc.IsEnglish ? 344 : 292,
+                value => Change(s => s.TransferDragOut = value, DeckRefresh.None), width: Loc.IsEnglish ? 344 : 292,
                 // The last Chinese sentence is two characters wider than the description's width and would leave them alone on a
                 // line, so it breaks at its comma.
                 help: Loc.T("复制：原文件不动，复制一份到新位置，中转站里同样保留。\n移动：原文件移到新位置，并从中转站里移除。\n聊天软件、浏览器不支持移动，\n拖到这些地方时一律按复制处理。",
                     "Copy: the original stays where it is, a copy goes to the new place, and the file stays in the file transfer.\nMove: the original goes to the new place and leaves the file transfer.\nChat apps and browsers cannot take a move; files dragged there are always copied.")),
             Toggle(Loc.T("移动到不支持移动的目标后，从中转站移除", "Remove from transfer after a move to a copy-only target"),
-                S.TransferRemoveAfterCopyDrop, value => Change(s => s.TransferRemoveAfterCopyDrop = value)));
+                S.TransferRemoveAfterCopyDrop, value => Change(s => s.TransferRemoveAfterCopyDrop = value, DeckRefresh.None)));
         SectionTitle(Loc.T("分类", "Categories"), help: () => Loc.T("一个文件可以放进多个分类。单击筛选按钮设置自动放入的规则。拖动调整顺序。原文件不受影响。",
             "A file can be in several categories. The filter button sets what goes in by itself. Drag to reorder. The original files are not touched."));
-        CategoryList(ShelfSide.Files);
+        ShowShelfLists(ShelfSide.Files);
+    }
+
+    private Border? _categories, _favorites;
+    private void ShowShelfLists(ShelfSide side)
+    {
+        Target.Children.Add(_categories = new Border { Child = Collect(() => CategoryList(side)) });
+        if (side == ShelfSide.Files) return;
+        SectionTitle(Loc.T("常用", "Favorites"));
+        Target.Children.Add(_favorites = new Border { Child = Collect(FavoritesList) });
+    }
+
+    private void RefreshCategories()
+    {
+        if (_categories is null) return;
+        using (OwnFonts()) _categories.Child = Collect(() => CategoryList(_page == ClipboardSettingsPage ? ShelfSide.Clipboard : ShelfSide.Files));
     }
 
     // ---- Categories and phrases ----
@@ -155,7 +174,12 @@ public partial class SettingsWindow
     private void ShelfDataChanged()
     {
         if (_page is not (ClipboardSettingsPage or TransferSettingsPage) || _shelfOwnEdit || _phraseEdit is not null || _appDrag is not null || Keyboard.FocusedElement is TextBox) return;
-        ShowPage(_page);
+        RefreshShelfLists();
+    }
+    private void RefreshShelfLists()
+    {
+        RefreshCategories();
+        if (_favorites is not null) { using (OwnFonts()) _favorites.Child = Collect(FavoritesList); }
     }
     // A change made here: saved, and the panels told, without this page rebuilding under the user.
     private void ShelfEdited()
@@ -187,10 +211,19 @@ public partial class SettingsWindow
         AutomationProperties.SetName(add, side == ShelfSide.Clipboard ? Loc.T("新建剪贴板分类", "New clipboard category") : Loc.T("新建文件中转分类", "New file transfer category"));
         Target.Children.Add(add);
     }
-    private string CountText(ShelfSide side, Guid id)
+    // A category's count in its row. Up to 999 it is the number; above, "999+" and the number in the tooltip. The cell also lays
+    // out, hidden, the widest it can be ("999+"), so it is as wide in every row and the labels before it stay in one column.
+    private const int CountShown = 999;
+    private Grid CountCell(ShelfSide side, Guid id)
     {
         int count = side == ShelfSide.Clipboard ? ShelfData.Clips.Count(clip => clip.Categories.Contains(id)) : ShelfData.Files.Count(file => file.Categories.Contains(id));
-        return side == ShelfSide.Clipboard ? Loc.T($"{count} 条", count == 1 ? "1 entry" : $"{count} entries") : Loc.T($"{count} 个", count == 1 ? "1 file" : $"{count} files");
+        string Words(string number, bool one) => side == ShelfSide.Clipboard ? Loc.T($"{number} 条", one ? "1 entry" : $"{number} entries") : Loc.T($"{number} 个", one ? "1 file" : $"{number} files");
+        string most = CountShown.ToString(CultureInfo.InvariantCulture) + "+";
+        var shown = TextLine(count > CountShown ? Words(most, false) : Words(count.ToString(CultureInfo.InvariantCulture), count == 1), 12, TextTertiary);
+        shown.HorizontalAlignment = HorizontalAlignment.Right;
+        if (count > CountShown) shown.ToolTip = Words(count.ToString("N0", CultureInfo.CurrentCulture), false);
+        var widest = TextLine(Words(most, false), 12, TextTertiary); widest.Visibility = Visibility.Hidden;
+        return new Grid { Children = { widest, shown }, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) };
     }
     // "常用": no handle, no color and no delete; it is always first.
     private Grid FavoritesRow()
@@ -203,7 +236,7 @@ public partial class SettingsWindow
         Grid.SetColumn(name, 2); Grid.SetColumnSpan(name, 2); row.Children.Add(name);
         var always = AlwaysKept();
         Grid.SetColumn(always, 4); row.Children.Add(always);
-        var count = TextLine(CountText(ShelfSide.Clipboard, ShelfData.Favorites), 12, TextTertiary); count.VerticalAlignment = VerticalAlignment.Center; count.Margin = new Thickness(12, 0, 0, 0);
+        var count = CountCell(ShelfSide.Clipboard, ShelfData.Favorites);
         Grid.SetColumn(count, 5); row.Children.Add(count);
         return row;
     }
@@ -228,7 +261,7 @@ public partial class SettingsWindow
         popup.Child = ColorPicker(category.Color, true, value =>
         {
             popup.IsOpen = false;
-            PopupMotion.AfterClose(() => { if (value.Length == 0) return; category.Color = value; ShelfEdited(); ShowPage(_page); });
+            PopupMotion.AfterClose(() => { if (value.Length == 0) return; category.Color = value; ShelfEdited(); RefreshCategories(); });
         });
         TogglePopup(color, popup);
         Grid.SetColumn(color, 1); row.Children.Add(color);
@@ -260,7 +293,7 @@ public partial class SettingsWindow
             var keep = KeepSwitch(category);
             Grid.SetColumn(keep, 4); row.Children.Add(keep);
         }
-        var count = TextLine(CountText(side, category.Id), 12, TextTertiary); count.VerticalAlignment = VerticalAlignment.Center; count.Margin = new Thickness(12, 0, 0, 0);
+        var count = CountCell(side, category.Id);
         Grid.SetColumn(count, 5); row.Children.Add(count);
         bool open = _openCategory == category.Id;
         var options = CategoryOptionsButton(side, category, open);
@@ -276,7 +309,7 @@ public partial class SettingsWindow
                 : Loc.T($"将删除分类“{category.Name}”。只在这个分类中的 {alone} 个文件回到“全部”，原文件不受影响。", $"This deletes {category.Name}. The {alone} files only in it go back to All; the original files are not touched.");
             if (alone > 0 && !Confirm(Loc.T("删除分类", "Delete category"), what, Loc.T("删除", "Delete"))) return;
             Shelf.DeleteCategory(ShelfData, side, category.Id);
-            ShelfEdited(); ShowPage(_page);
+            ShelfEdited(); RefreshCategories();
         });
         remove.ToolTip = null;
         remove.Width = 24; remove.Height = 26; remove.HorizontalAlignment = HorizontalAlignment.Right;
@@ -298,7 +331,7 @@ public partial class SettingsWindow
         for (int n = 2; ShelfData.Categories(side).Any(category => category.Name == name); n++) name = baseName + " " + n.ToString(CultureInfo.InvariantCulture);
         var colors = PanelTheme.Current.Swatches.Take(8).Select(swatch => swatch.WithAlpha(255).ToString()).ToList();
         _namingCategory = Shelf.AddCategory(ShelfData, side, name, colors).Id;
-        ShelfEdited(); ShowPage(_page);
+        ShelfEdited(); RefreshCategories();
     }
 
     // Everything in "常用", newest first: what was added from the panel and the phrases written here. Text can be changed in place;
@@ -321,7 +354,7 @@ public partial class SettingsWindow
             list.Children.Add(empty);
         }
         Target.Children.Add(new Border { Child = list, BorderBrush = UI.Brush(Divider), BorderThickness = new Thickness(0, 1, 0, 0) });
-        var add = AddLink(Loc.T("新建常用语", "New phrase"), () => { _phraseEdit = Guid.Empty; ShowPage(_page); });
+        var add = AddLink(Loc.T("新建常用语", "New phrase"), () => { _phraseEdit = Guid.Empty; RefreshShelfLists(); });
         add.Margin = new Thickness(0, 6, 0, 26); add.IsEnabled = _phraseEdit is null;
         Target.Children.Add(add);
     }
@@ -356,7 +389,7 @@ public partial class SettingsWindow
         Grid.SetColumn(from, 2); row.Children.Add(from);
         if (entry.Kind != ClipKind.Image)
         {
-            var edit = GlyphButton("M 10.5,2.5 L 13.5,5.5 L 6,13 H 3 V 10 Z", 12, 12, Loc.T("编辑", "Edit"), () => { _phraseEdit = entry.Id; ShowPage(_page); });
+            var edit = GlyphButton("M 10.5,2.5 L 13.5,5.5 L 6,13 H 3 V 10 Z", 12, 12, Loc.T("编辑", "Edit"), () => { _phraseEdit = entry.Id; RefreshShelfLists(); });
             edit.ToolTip = null; edit.Width = 28; edit.Height = 28; edit.IsEnabled = _phraseEdit is null; edit.HorizontalAlignment = HorizontalAlignment.Center;
             Grid.SetColumn(edit, 3); row.Children.Add(edit);
         }
@@ -369,7 +402,7 @@ public partial class SettingsWindow
                 try { _app.Shelf.Remove([entry]); } finally { _shelfOwnEdit = false; }
             }
             else { entry.Categories.Remove(ShelfData.Favorites); ShelfEdited(); }
-            ShowPage(_page);
+            RefreshShelfLists();
         });
         remove.ToolTip = null; remove.Width = 24; remove.Height = 26; remove.HorizontalAlignment = HorizontalAlignment.Right;
         Grid.SetColumn(remove, 4); row.Children.Add(remove);
@@ -385,7 +418,7 @@ public partial class SettingsWindow
         AutomationProperties.SetName(box, Loc.T("常用语内容", "Phrase text"));
         panel.Children.Add(box);
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 8, 0, 0) };
-        void Close() { _phraseEdit = null; ShowPage(_page); }
+        void Close() { _phraseEdit = null; RefreshShelfLists(); }
         void Save()
         {
             string text = box.Text;

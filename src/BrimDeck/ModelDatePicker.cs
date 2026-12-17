@@ -20,8 +20,6 @@ namespace BrimDeck;
 // do (Feedback).
 internal sealed class ModelDatePicker : Border
 {
-    // The look of the panel this element is drawn in (PanelLook.Of); the main look outside a panel.
-    private PanelLook Look => PanelLook.Of(this);
     private const double Inner = 228, FieldGap = 6, CellHeight = 24, Radius = 8, MessageGap = 5, MessageRise = 4, Faint = .3, Unavailable = .4;
     private static ResourceDictionary? _styles;
 
@@ -34,7 +32,7 @@ internal sealed class ModelDatePicker : Border
     internal UsageDateRange? SelectedRange => _start <= _end ? new(_start, _end) : null;
 
     private readonly StackPanel _body = new();
-    private readonly TextBlock[] _fieldValues = new TextBlock[2];
+    private readonly TextBlock[] _fieldValues = new BrowserLabel[2];
     private readonly Border _fieldMark;
     private readonly TranslateTransform _fieldShift = new();
     private readonly Button _previous, _next, _apply;
@@ -46,7 +44,7 @@ internal sealed class ModelDatePicker : Border
     private readonly Image _leaving = new() { Stretch = Stretch.None, IsHitTestVisible = false, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top };
     private readonly TranslateTransform _leavingShift = new();
     private readonly Button[] _days = new Button[DatePickerMotion.Cells];
-    private readonly TextBlock[] _dayText = new TextBlock[DatePickerMotion.Cells];
+    private readonly TextBlock[] _dayText = new BrowserLabel[DatePickerMotion.Cells];
     private readonly Ellipse[] _todayDots = new Ellipse[DatePickerMotion.Cells];
     private readonly Rectangle[] _band = new Rectangle[DatePickerMotion.Cells * 2];
     private readonly Marker[] _markers = new Marker[2];
@@ -67,6 +65,8 @@ internal sealed class ModelDatePicker : Border
     private int _slideDirection;
     private bool _hooked;
     private int _stillFrames;
+    private DpiScale _dpi = new(1, 1);
+    private bool _hasDpi;
 
     // A selected day's marker: an accent face under the day buttons and, above them, the grid's figures in the accent's text
     // color clipped to the face, so the day under it reads as selected wherever the marker is on its way.
@@ -76,7 +76,7 @@ internal sealed class ModelDatePicker : Border
         public required Grid Ink;
         public readonly TranslateTransform Shift = new();
         public readonly RectangleGeometry Clip = new() { RadiusX = Radius, RadiusY = Radius };
-        public readonly TextBlock[] Figures = new TextBlock[DatePickerMotion.Cells];
+        public readonly TextBlock[] Figures = new BrowserLabel[DatePickerMotion.Cells];
         public readonly Ellipse[] Dots = new Ellipse[DatePickerMotion.Cells];
         public Eased Column, Row, Presence;
         public int Cell = -1;
@@ -438,22 +438,36 @@ internal sealed class ModelDatePicker : Border
                 Canvas.SetLeft(rect, x + side * half - side * .5); Canvas.SetTop(rect, y);
             }
         }
-        double faceWidth = OnPixels(width, VisualTreeHelper.GetDpi(this).DpiScaleX);
+        _dpi = VisualTreeHelper.GetDpi(this);
+        _hasDpi = true;
+        double faceWidth = OnPixels(width, _dpi.DpiScaleX);
         foreach (var marker in _markers) marker.Face.Width = faceWidth;
         _fieldMark.Width = Math.Max(0, (_body.ActualWidth > 0 ? _body.ActualWidth : Inner) - FieldGap) / 2;
         Apply(Clock());
     }
 
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        _dpi = newDpi;
+        _hasDpi = true;
+    }
+
     // ----- Frames -----
 
     // On the panel's shared frame clock (Motion, in MonitorDraw.cs), paced to the display as the monitor's moves are (q-P1.2);
-    // the step lets go once the picker sleeps.
+    // the step lets go once the picker sleeps or becomes hidden.
     private void Wake()
     {
         _stillFrames = 0;
-        if (_hooked || !Moves) return;
+        if (_hooked || !Moves || !IsVisible) return;
         _hooked = true;
-        Motion.Start(this, _ => { if (!_hooked) return false; Frame(Clock()); return _hooked; });
+        Motion.Start(this, _ =>
+        {
+            if (!_hooked || !IsVisible) { _hooked = false; return false; }
+            Frame(Clock());
+            return _hooked;
+        });
     }
 
     private void Sleep() => _hooked = false;
@@ -461,6 +475,7 @@ internal sealed class ModelDatePicker : Border
     // One frame: every value is written where it is now, and the frame callback stops once nothing moves.
     internal void Frame(double now)
     {
+        if (!IsVisible) { Sleep(); return; }
         if (_slidePending) { _slidePending = false; _slideAt = now; }
         bool moving = Apply(now);
         if (moving) _stillFrames = 0; else if (++_stillFrames >= 2) Sleep();
@@ -471,27 +486,47 @@ internal sealed class ModelDatePicker : Border
     {
         bool moving = false;
         double fieldStep = _fieldMark.Width + FieldGap;
-        _fieldShift.X = _fieldAt.At(now) * fieldStep; moving |= _fieldAt.Moving(now);
-        for (int f = 0; f < 2; f++) { _fieldValues[f].Opacity = _fieldFade[f].At(now); moving |= _fieldFade[f].Moving(now); }
-        for (int i = 0; i < _band.Length; i++) { _band[i].Opacity = _bandFade[i].At(now); moving |= _bandFade[i].Moving(now); }
+        double fieldX = _fieldAt.At(now) * fieldStep;
+        if (Math.Abs(_fieldShift.X - fieldX) > 1e-4) _fieldShift.X = fieldX;
+        moving |= _fieldAt.Moving(now);
+        for (int f = 0; f < 2; f++)
+        {
+            double op = _fieldFade[f].At(now);
+            if (Math.Abs(_fieldValues[f].Opacity - op) > 1e-4) _fieldValues[f].Opacity = op;
+            moving |= _fieldFade[f].Moving(now);
+        }
+        for (int i = 0; i < _band.Length; i++)
+        {
+            double op = _bandFade[i].At(now);
+            if (Math.Abs(_band[i].Opacity - op) > 1e-4) _band[i].Opacity = op;
+            moving |= _bandFade[i].Moving(now);
+        }
         double width = CellWidth;
-        var dpi = VisualTreeHelper.GetDpi(this);
+        var dpi = _hasDpi ? _dpi : VisualTreeHelper.GetDpi(this);
         double faceWidth = OnPixels(width, dpi.DpiScaleX), faceHeight = OnPixels(CellHeight, dpi.DpiScaleY);
         foreach (var marker in _markers)
         {
             double x = Along(marker.Column.At(now), width, dpi.DpiScaleX), y = Along(marker.Row.At(now), CellHeight, dpi.DpiScaleY), presence = marker.Presence.At(now);
-            marker.Shift.X = x; marker.Shift.Y = y;
-            marker.Clip.Rect = new Rect(x, y, faceWidth, faceHeight);
-            marker.Face.Opacity = marker.Ink.Opacity = presence;
+            if (Math.Abs(marker.Shift.X - x) > 1e-4) marker.Shift.X = x;
+            if (Math.Abs(marker.Shift.Y - y) > 1e-4) marker.Shift.Y = y;
+            var rect = new Rect(x, y, faceWidth, faceHeight);
+            if (marker.Clip.Rect != rect) marker.Clip.Rect = rect;
+            if (Math.Abs(marker.Face.Opacity - presence) > 1e-4) marker.Face.Opacity = marker.Ink.Opacity = presence;
             moving |= marker.Column.Moving(now) || marker.Row.Moving(now) || marker.Presence.Moving(now);
         }
         double open = _messageOpen.At(now);
         // The slot's height is animated on purpose (motion-review F8 leaves it): the message pushes the rows below it down and
         // the face grows with it; a scale or a clip would leave them where they are and the message over them.
-        _messageSlot.Height = _messageHeight * open;
-        _message.Opacity = open; _messageShift.Y = -MessageRise * (1 - open);
+        double slotHeight = _messageHeight * open;
+        if (Math.Abs(_messageSlot.Height - slotHeight) > 1e-4) _messageSlot.Height = slotHeight;
+        if (Math.Abs(_message.Opacity - open) > 1e-4) _message.Opacity = open;
+        double msgY = -MessageRise * (1 - open);
+        if (Math.Abs(_messageShift.Y - msgY) > 1e-4) _messageShift.Y = msgY;
         moving |= _messageOpen.Moving(now);
-        _apply.Opacity = _applyFade.At(now); _previous.Opacity = _previousFade.At(now); _next.Opacity = _nextFade.At(now);
+        double applyOp = _applyFade.At(now), prevOp = _previousFade.At(now), nextOp = _nextFade.At(now);
+        if (Math.Abs(_apply.Opacity - applyOp) > 1e-4) _apply.Opacity = applyOp;
+        if (Math.Abs(_previous.Opacity - prevOp) > 1e-4) _previous.Opacity = prevOp;
+        if (Math.Abs(_next.Opacity - nextOp) > 1e-4) _next.Opacity = nextOp;
         moving |= _applyFade.Moving(now) || _previousFade.Moving(now) || _nextFade.Moving(now);
         if (_slidePending) moving = true;
         else if (!double.IsNaN(_slideAt))

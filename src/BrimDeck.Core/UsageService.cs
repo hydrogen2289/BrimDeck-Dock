@@ -8,16 +8,25 @@ namespace BrimDeck.Core;
 public sealed record LocalEndpoint(int Port, string Scheme, string Token);
 public interface IDesktopSources
 {
+    // Only a running application's data directory. This is never a hook installation target.
+    string? UserDataDirectory(string application) => null;
     ClaudeDesktopState ReadClaudeDesktop(DataLocations locations) => new(false, []);
     GrokBotSignIn ReadGrokBotDesktop(DataLocations locations) => new(false, "");
     string? ReadCursorToken(string database);
     Task<IReadOnlyList<LocalEndpoint>> FindAntigravityAsync(CancellationToken cancellation);
     Task<string?> ReadAntigravityCliAsync(CancellationToken cancellation) => Task.FromResult<string?>(null);
+    async Task<AntigravityCliResult> ReadAntigravityCliResultAsync(CancellationToken cancellation)
+    {
+        var report = await ReadAntigravityCliAsync(cancellation).ConfigureAwait(false);
+        return string.IsNullOrWhiteSpace(report) ? new(AntigravityCliStatus.Failed) : new(AntigravityCliStatus.Ok, report);
+    }
     // Whether the last FindAntigravityAsync found Antigravity's language server without endpoints because its command line
     // could not be read (Antigravity runs as administrator) and it wrote no service file.
     bool AntigravityUnreadable => false;
     // Runs a read-only query against a local SQLite database; null means the database could not be opened or queried.
     IReadOnlyList<string?[]>? QueryDatabase(string database, string sql) => null;
+    // Visit one binary column while each SQLite row is valid. Discard partial results on failure.
+    bool ReadBlobs(string database, string sql, Action<ReadOnlySpan<byte>> visit) => false;
     // Decrypts the base64 of a Windows DPAPI blob of the current user (CodeAgent's sign-in); null when it cannot.
     string? UnprotectUserData(string base64) => null;
     // Runs CodeAgent CLI's `auth status` to renew an expired CodeAgent sign-in kept in home (CodeAgentUsage); true when the file
@@ -33,7 +42,7 @@ public interface IDesktopSources
     // The sign-in a QwenWork desktop app (either edition) keeps in its data folder (QwenWorkUsage.SignInFile, encrypted the same way), decrypted;
     // null when there is none or it cannot be decrypted.
     string? ReadQwenWorkSignIn(string folder) => null;
-    // Runs a read-only query against an encrypted local Trae database (TraeUsage.DecryptDatabase) in memory without writing plaintext to disk;
+    // Runs a read-only query against an encrypted local Trae database (TraeUsage.Database) in memory without writing plaintext to disk;
     // null when the database cannot be decrypted or queried.
     IReadOnlyList<string?[]>? QueryTraeDatabase(string database, string sql) => null;
     // The Doubao (ProviderId.Doubao) or Dola (ProviderId.Dola) browser sign-in kept in BrimDeck (DoubaoQuotaUsage.Session, serialized);
@@ -77,10 +86,31 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
     private (DateTimeOffset Time, IReadOnlyList<WslHome> Homes)? _wsl;
     private bool _includeWsl;
     private readonly AntigravityUsage _antigravity = new();
-    // Whether any enabled Antigravity row reads via the CLI (AppEntry.AntigravityCli); turning it off forgets the CLI reading.
-    private bool _antigravityCli;
-    private DateTimeOffset? _antigravityCliAttempt;
-    private (DateTimeOffset Time, List<Quota> Quotas)? _antigravityCliReading;
+    private readonly SqliteUsageCache _sqliteCache = new();
+    private HttpClient? _antigravityHttp;
+    private volatile HashSet<int> _antigravityPorts = [];
+    private readonly object _antigravityHttpGate = new();
+    private readonly CancellationTokenSource _disposed = new();
+    private int _isDisposed;
+    private sealed record AntigravityReading(DateTimeOffset Time, List<UsageMetric> Metrics, string Plan, string PlanSource, string Source, bool FromCli, bool Restored = false);
+    private sealed class AntigravityState
+    {
+        public AntigravityReading? Reading;
+        public Task? PendingCli;
+        public CancellationTokenSource? CliCancel;
+        public bool CliRunning;
+        public bool Unshown;
+        public DateTimeOffset? LastAttempt;
+        public AntigravityCliStatus? LastFailure;
+
+    }
+    private bool _backgroundCompletion;
+    private readonly AntigravityState _antigravityState = new();
+    // Whether any enabled Antigravity row reads via the CLI (AppEntry.AntigravityCli); turning it off forgets CLI-only readings.
+    private volatile bool _antigravityCli;
+    public TimeSpan AntigravityCliWait { get; init; } = TimeSpan.FromSeconds(3);
+    public TimeSpan AntigravityCliTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
     private readonly DshSessions _dsh = new();
     private readonly KimiSessions _kimi = new();
     // The Kimi Code membership level, read from /me at most every few hours, for the hash of the token it was read with.
@@ -100,6 +130,9 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
     private readonly CursorPrices _cursorPrices = new(cursorPriceCache);
     private readonly SemaphoreSlim _gate = new(1);
     private ClaudeQuotaSnapshot? _grokBotRetained;
+    private string? _grokBotProfile;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<ProviderId, string> _quotaProfiles = new();
+
     // The last Claude quota read online for each organization the account reads (by organization id, "" when the sign-in does
     // not name one); until this run reads its own, the previous run's (ClaudeQuotaCache), which is read on the first refresh
     // that needs it, off the UI thread, rather than while BrimDeck starts.
@@ -183,12 +216,13 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
     // progress, when given, receives the snapshots that have been read so far (a growing list) while the first round of this
     // service is still running, at most once per ProgressInterval, from any thread; the returned list is always the whole result.
     public async Task<List<ProviderSnapshot>> RefreshAsync(DeckSettings settings, CancellationToken cancellation = default, DateTime? usageStart = null,
-        Action<IReadOnlyList<ProviderSnapshot>>? progress = null)
+        Action<IReadOnlyList<ProviderSnapshot>>? progress = null, bool backgroundCompletion = false)
     {
         await _gate.WaitAsync(cancellation);
         try
         {
             // Each underlying source is read once, even when several columns reuse it.
+            _backgroundCompletion = backgroundCompletion;
             var required = settings.RequiredProviders;
             _includeWsl = settings.IncludeWsl;
             // The Claude and Grok Bot account APIs are asked only for rows that read online; rows that do not share one local snapshot.
@@ -196,8 +230,24 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
             bool claudeLocal = settings.EnabledApps.Any(app => app.QuotaSource == ProviderId.Claude && ProviderCatalog.ReadsLocalQuota(app));
             bool grokBotOnline = settings.EnabledApps.Any(app => app.QuotaSource == ProviderId.GrokBot && app.QuotaOnline);
             bool grokBotLocal = settings.EnabledApps.Any(app => app.QuotaSource == ProviderId.GrokBot && ProviderCatalog.ReadsLocalQuota(app));
-            _antigravityCli = settings.EnabledApps.Any(app => app.QuotaSource == ProviderId.Antigravity && app.AntigravityCli);
-            if (!_antigravityCli) { _antigravityCliAttempt = null; _antigravityCliReading = null; }
+            var antigravityCli = settings.EnabledApps.Any(app => app.QuotaSource == ProviderId.Antigravity && app.AntigravityCli);
+            CancellationTokenSource? cancelAntigravityCli = null;
+            lock (_antigravityState)
+            {
+                _antigravityCli = antigravityCli;
+
+                if (!antigravityCli)
+                {
+                    cancelAntigravityCli = _antigravityState.CliCancel;
+                    _antigravityState.CliCancel = null;
+                    _antigravityState.CliRunning = false;
+                    _antigravityState.Unshown = false;
+                    if (_antigravityState.Reading is { FromCli: true }) _antigravityState.Reading = null;
+                    _antigravityState.LastAttempt = null;
+                    _antigravityState.LastFailure = null;
+                }
+            }
+            try { cancelAntigravityCli?.Cancel(); } catch (ObjectDisposedException) { }
             // A stalled source ends with a timeout status instead of holding every later refresh behind this gate.
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             deadline.CancelAfter(Deadline);
@@ -344,19 +394,32 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
                 now, start.LocalDateTime) : new ProviderSnapshot(id) { UsageStart = start.LocalDateTime.Date };
         var claudeAccount = id == ProviderId.Claude ? ReadClaudeProfile(snapshot) : ("", "");
         var wslRead = _includeWsl && id is ProviderId.Claude or ProviderId.Codex ? StartWsl(snapshot, now, start.LocalDateTime) : null;
-        if (id == ProviderId.ZCode) ZCodeUsage.Read(snapshot, desktop, _locations.ZCodeHome, start, now);
+        if (id == ProviderId.ZCode) ZCodeUsage.Read(snapshot, desktop, _locations.ZCodeHome, start, now, _sqliteCache, _locations.ZCodeSessionDatabase);
         if (id == ProviderId.Antigravity) _antigravity.Read(snapshot, desktop, _locations.AntigravityConversations, start, now);
         if (id == ProviderId.Dsh) _dsh.Read(snapshot, _locations.DshHome, start, now);
         if (id == ProviderId.Kimi) _kimi.Read(snapshot, _locations.KimiHome, start, now);
-        if (id == ProviderId.OpenCode) OpenCodeUsage.Read(snapshot, desktop, _locations.OpenCodeDatabase, start, now);
-        if (id == ProviderId.MiMo) MiMoUsage.Read(snapshot, desktop, _locations.MiMoDatabase, start, now);
+        if (id == ProviderId.OpenCode) OpenCodeUsage.Read(snapshot, desktop, _locations.OpenCodeDatabase, start, now, _sqliteCache);
+        if (id == ProviderId.MiMo) MiMoUsage.Read(snapshot, desktop, _locations.MiMoDatabase, start, now, _sqliteCache);
+        if (id == ProviderId.Hermes) HermesUsage.Read(snapshot, desktop, _locations.HermesRoot, start, now, _sqliteCache);
         if (id is ProviderId.Qoder or ProviderId.QoderCn)
             QoderUsage.ReadTokens(snapshot, desktop, _locations.Roaming, id == ProviderId.QoderCn ? _locations.QoderCnHome : _locations.QoderHome, QoderUsage.For(id), start, now,
-                (QoderSwitch ?? QoderUsage.UserSwitch)(QoderUsage.For(id)));
+                (QoderSwitch ?? QoderUsage.UserSwitch)(QoderUsage.For(id)), _sqliteCache);
+        string? qwenFolder = null;
         if (id is ProviderId.QwenWorkCn or ProviderId.QwenWork)
-            QwenWorkUsage.ReadTokens(snapshot, desktop, id == ProviderId.QwenWork ? _locations.QwenWorkHome : _locations.QwenWorkCnHome, _locations.Roaming, QwenWorkUsage.For(id), start, now);
+        {
+            var edition = QwenWorkUsage.For(id);
+            qwenFolder = desktop.UserDataDirectory(edition.Folder) ?? QwenWorkUsage.DataFolder(_locations.Roaming, edition);
+            UseQuotaProfile(id, qwenFolder);
+            QwenWorkUsage.ReadTokens(snapshot, desktop, id == ProviderId.QwenWork ? _locations.QwenWorkHome : _locations.QwenWorkCnHome, qwenFolder, edition, start, now, _sqliteCache);
+        }
+        IReadOnlyList<string>? traeFolders = null;
         if (id is ProviderId.Trae or ProviderId.TraeCn)
-            TraeUsage.ReadTokens(snapshot, desktop, _locations.Roaming, TraeUsage.For(id), start, now);
+        {
+            var edition = TraeUsage.For(id);
+            traeFolders = TraeUsage.DataFolders(_locations, desktop, edition);
+            UseQuotaProfile(id, string.Join('\0', traeFolders));
+            TraeUsage.ReadTokens(snapshot, desktop, traeFolders, edition, start, now);
+        }
         // Whether reading the quota failed, and whether trying again later can mend it (unlike a refused sign-in).
         bool failed = false, retrying = true;
         try
@@ -377,6 +440,11 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
                     snapshot.StatusLabel = Loc.T("仅本地统计", "Local usage only");
                     snapshot.Status = Loc.T("Pi 仅统计本机会话的 Token 与费用，无在线额度", "Pi tracks local session tokens and costs; no online quota.");
                     break;
+                case ProviderId.Hermes:
+                    snapshot.UsageNote += Loc.T(" · 跨天会话的用量计入最后使用的那一天", " · A session used across days counts on its last day");
+                    snapshot.StatusLabel = Loc.T("仅本地统计", "Local usage only");
+                    snapshot.Status = Loc.T("Hermes 仅统计本机会话的 Token 与费用，无在线额度", "Hermes tracks local session tokens and costs; no online quota.");
+                    break;
                 case ProviderId.Codex:
                 {
                     using var auth = ReadJson(Path.Combine(_locations.CodexHome, "auth.json"));
@@ -388,8 +456,11 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
                     if (account.Length > 0) request.Headers.TryAddWithoutValidation("ChatGPT-Account-Id", account);
                     using var doc = await SendAsync(_http, request, ct);
                     var quotas = QuotaParser.Codex(doc.RootElement, now, true);
-                    if (quotas.Count == 0) throw new InvalidDataException();
+                    var personalLimit = QuotaParser.CodexPersonalLimit(doc.RootElement, now);
+                    if (quotas.Count == 0 && personalLimit is null) throw new InvalidDataException();
                     snapshot.Quotas = quotas;
+                    if (personalLimit is not null)
+                        snapshot.Metrics = [.. quotas.Select(UsageMetric.FromQuota), personalLimit];
                     snapshot.Plan = doc.RootElement.Get("plan_type").Text();
                     snapshot.PlanSource = Loc.T("Codex 账户", "Codex account");
                     Connected(snapshot, Loc.T("Codex 账户", "Codex account"), now);
@@ -405,7 +476,7 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
                     await ReadCursorAsync(snapshot, now, start, ct);
                     break;
                 case ProviderId.Antigravity:
-                    await ReadAntigravityAsync(snapshot, now, start, ct);
+                    await ReadAntigravityAsync(snapshot, now, start, ct, lifetime);
                     break;
                 case ProviderId.ZCode:
                     await ReadZCodeAsync(snapshot, now, ct);
@@ -435,10 +506,10 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
                     await ReadQianwenAsync(snapshot, QianwenUsage.For(id), now, ct);
                     break;
                 case ProviderId.QwenWorkCn or ProviderId.QwenWork:
-                    await ReadQwenWorkAsync(snapshot, QwenWorkUsage.For(id), now, ct);
+                    await ReadQwenWorkAsync(snapshot, QwenWorkUsage.For(id), qwenFolder!, now, ct);
                     break;
                 case ProviderId.Trae or ProviderId.TraeCn:
-                    await ReadTraeAsync(snapshot, TraeUsage.For(id), now, ct);
+                    await ReadTraeAsync(snapshot, TraeUsage.For(id), traeFolders!, now, ct);
                     break;
                 case ProviderId.Doubao or ProviderId.Dola:
                     await ReadDoubaoQuotaAsync(snapshot, DoubaoQuotaUsage.For(id), now, ct);
@@ -460,13 +531,8 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
                 _ => Loc.T("账户接口暂时不可用", "The account API is temporarily unavailable.")
             };
         }
-        catch (OperationCanceledException) when (id == ProviderId.Antigravity && ct.IsCancellationRequested
-            && !lifetime.IsCancellationRequested && _antigravityCliReading is { } reading)
-        {
-            ShowAntigravityCli(snapshot, reading, now, stale: true);
-        }
-        // The overall deadline ends here too: what was read locally stays, and only the quota part is marked as not read.
-        catch (OperationCanceledException) when (!lifetime.IsCancellationRequested)
+        // The overall deadline (or WMI timeout) ends here too: what was read locally stays, and only the quota part is marked as not read.
+        catch (Exception ex) when (ex is OperationCanceledException or TimeoutException && !lifetime.IsCancellationRequested)
         { failed = true; snapshot.StatusLabel = Loc.T("读取超时", "Timed out"); snapshot.Status = Loc.T("读取超时，稍后重试", "Reading timed out. Retrying later."); }
         catch (InvalidDataException)
         { failed = true; snapshot.StatusLabel = Loc.T("数据不可用", "Data unavailable"); snapshot.Status = Loc.T("数据格式发生变化，暂时无法读取配额", "The data format has changed, so the quota cannot be read for now."); }
@@ -475,6 +541,7 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException or FormatException)
         { failed = true; snapshot.StatusLabel = Loc.T("读取失败", "Read failed"); snapshot.Status = Loc.T("暂时无法读取数据，稍后重试", "The data cannot be read right now. Retrying later."); }
         if (failed && KeepsLastReading(id)) ShowLastReading(snapshot, now, retrying);
+        else if (failed && id == ProviderId.Antigravity) TryShowRetainedAntigravity(snapshot, now, snapshot.StatusLabel, snapshot.Status);
         if (wslRead is not null)
         {
             // This PC's statistics reach the panel before the WSL ones, which can take seconds over the network share.
@@ -820,7 +887,10 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
     private async Task ReadGrokBotAsync(ProviderSnapshot snapshot, DateTimeOffset now, CancellationToken ct)
     {
         GrokBotSignIn signIn;
-        try { signIn = desktop.ReadGrokBotDesktop(_locations); }
+        var folder = GrokBotFolder();
+        if (!string.Equals(folder, _grokBotProfile, StringComparison.OrdinalIgnoreCase)) _grokBotRetained = null;
+        _grokBotProfile = folder;
+        try { signIn = desktop.ReadGrokBotDesktop(_locations with { GrokBotDirectory = folder }); }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException or FormatException or
             ArgumentException or System.Security.Cryptography.CryptographicException)
         { signIn = new(true, "", true); }
@@ -853,24 +923,26 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
             snapshot.Status = Loc.T("请先登录 Grok Bot 桌面版，然后刷新配额", "Sign in to the Grok Bot desktop app, then refresh the quota.");
             return;
         }
-        if (GrokBotFreshest(now) is { } kept) { RetainGrokBot(snapshot, kept, failure, now); return; }
+        if (GrokBotFreshest(now, folder) is { } kept) { RetainGrokBot(snapshot, kept, failure, now); return; }
         if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
         snapshot.StatusLabel = Loc.T("读取失败", "Read failed");
         snapshot.Status = Loc.T("已发现 Grok Bot 桌面版，暂时无法读取登录信息", "The Grok Bot desktop app was found, but its sign-in cannot be read right now.");
     }
 
     // The desktop app's cached reading, ignored when it claims a time well in the future.
-    private GrokBotReading? ReadGrokBotCache(DateTimeOffset now)
-        => GrokBotUsage.ReadCache(GrokBotUsage.Folder(_locations.Roaming)) is { } reading && reading.ReadAt <= now.AddMinutes(5) ? reading : null;
+    private string GrokBotFolder() => desktop.UserDataDirectory("Grok Bot") ?? _locations.GrokBotDirectory ?? GrokBotUsage.Folder(_locations.Roaming);
+
+    private static GrokBotReading? ReadGrokBotCache(DateTimeOffset now, string folder)
+        => GrokBotUsage.ReadCache(folder) is { } reading && reading.ReadAt <= now.AddMinutes(5) ? reading : null;
     private static string PooledNote => Loc.T("；账户使用企业共享额度，没有单独的使用比例", "; the account uses a pooled enterprise allowance, which has no share of its own");
     private static string GrokBotCacheSource => Loc.T("Grok Bot 桌面版 · 本地缓存", "Grok Bot desktop app · local cache");
     private static string GrokBotCachePlanSource => Loc.T("Grok Bot 桌面版本地缓存", "Grok Bot desktop app local cache");
 
     // A cached reading newer than the last interface reading replaces it; the cache carries its own reset time.
-    private ClaudeQuotaSnapshot? GrokBotFreshest(DateTimeOffset now)
+    private ClaudeQuotaSnapshot? GrokBotFreshest(DateTimeOffset now, string folder)
     {
         var kept = _grokBotRetained;
-        if (ReadGrokBotCache(now) is { ReadAt: { } time } cached && (kept is null || time > kept.Time))
+        if (ReadGrokBotCache(now, folder) is { ReadAt: { } time } cached && (kept is null || time > kept.Time))
             _grokBotRetained = kept = new(time, cached.Plan, cached.Plan.Length > 0 ? GrokBotCachePlanSource : "", GrokBotCacheSource, cached.Quotas, true);
         return kept;
     }
@@ -902,7 +974,7 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
     {
         var now = _clock();
         var snapshot = new ProviderSnapshot(ProviderId.GrokBot) { Configurations = [ProviderCatalog.LocalQuota], UsageStart = usageStart?.Date ?? now.LocalDateTime.Date.AddDays(-29) };
-        if (ReadGrokBotCache(now) is not { ReadAt: { } readAt } reading)
+        if (ReadGrokBotCache(now, GrokBotFolder()) is not { ReadAt: { } readAt } reading)
         {
             snapshot.StatusLabel = Loc.T("无本地记录", "No local record");
             snapshot.Status = Loc.T("Grok Bot 桌面版尚未在本机记录每周额度", "The Grok Bot desktop app has not recorded a weekly allowance on this PC yet.");
@@ -924,7 +996,8 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
 
     private async Task ReadCursorAsync(ProviderSnapshot snapshot, DateTimeOffset now, DateTimeOffset start, CancellationToken ct)
     {
-        var token = desktop.ReadCursorToken(_locations.CursorDatabase);
+        var folder = desktop.UserDataDirectory("Cursor") ?? (_locations.EditorAppData is { } root ? Path.Combine(root, "Cursor") : null);
+        var token = desktop.ReadCursorToken(folder is null ? _locations.CursorDatabase : Path.Combine(folder, "User", "globalStorage", "state.vscdb"));
         snapshot.UsageNote = Loc.T("Cursor Token 明细来自账户用量接口，包含其他设备上的用量。", "Cursor token details come from the account usage API and include usage on other devices.");
         if (string.IsNullOrWhiteSpace(token))
         { snapshot.StatusLabel = Loc.T("未连接", "Not connected"); snapshot.Status = Loc.T("请打开 Cursor 并确认已登录", "Open Cursor and make sure you are signed in."); return; }
@@ -1215,87 +1288,310 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
         return new("cursor:" + identity, time, model.Length > 0 ? model : "Cursor", input, cacheRead, cacheWrite, 0, output, cost);
     }
 
-    private static void ShowAntigravityCli(ProviderSnapshot snapshot, (DateTimeOffset Time, List<Quota> Quotas) reading,
-        DateTimeOffset now, bool stale)
+    private static bool ShowAntigravityReading(ProviderSnapshot snapshot, AntigravityReading reading, DateTimeOffset now,
+        bool stale, string? statusLabel = null, string? reason = null)
     {
-        snapshot.Quotas = [.. reading.Quotas];
-        snapshot.Plan = snapshot.PlanSource = "";
-        Connected(snapshot, "Antigravity CLI", reading.Time);
+        if (stale && !Recent(reading.Time, now)) return false;
+        var metrics = reading.Metrics.Where(m => StillHolds(m, now)).ToList();
+        if (metrics.Count == 0) return false;
+        snapshot.Quotas = [.. metrics.Where(m => m.Kind == MetricKind.Percent && m.Percent is not null)
+            .Select(m => new Quota(m.Label, m.Percent!.Value, m.ResetAt, m.Window))];
+        snapshot.Metrics = metrics;
+        snapshot.Plan = reading.Plan;
+        snapshot.PlanSource = reading.PlanSource;
+        Connected(snapshot, reading.Source, reading.Time);
         if (stale)
         {
             snapshot.IsStale = true;
-            snapshot.StatusLabel = Loc.T("上次读取", "Last reading");
+            snapshot.StatusLabel = statusLabel ?? Loc.T("上次读取", "Last reading");
             var time = Clock(reading.Time, now);
-            snapshot.Status = Loc.T($"CLI 刷新失败，显示 {time} 读取的额度", $"CLI refresh failed, showing quota read at {time}");
+            var prefix = (reason ?? "").TrimEnd('。', '.', ' ');
+            snapshot.Status = prefix.Length > 0
+                ? Loc.T($"{prefix}；显示 {time} 读取的额度", $"{prefix}; showing quota read at {time}")
+                : Loc.T($"显示 {time} 读取的额度", $"Showing quota read at {time}");
+        }
+        return true;
+    }
+
+    private bool TryShowRetainedAntigravity(ProviderSnapshot snapshot, DateTimeOffset now, string statusLabel, string reason)
+    {
+        AntigravityReading? reading;
+        lock (_antigravityState) reading = _antigravityState.Reading;
+        return reading is not null && ShowAntigravityReading(snapshot, reading, now, stale: true, statusLabel, reason);
+    }
+
+    private static (string Label, string Reason) AntigravityCliFailureText(AntigravityCliStatus? failure) => failure switch
+    {
+        AntigravityCliStatus.AuthRequired => (
+            Loc.T("需要登录", "Sign in required"),
+            Loc.T("Antigravity CLI 需要重新登录，请在终端运行 agy 登录",
+                "Antigravity CLI needs sign-in. Sign in with agy in a terminal.")),
+        AntigravityCliStatus.TimedOut => (
+            Loc.T("读取超时", "Timed out"),
+            Loc.T("Antigravity CLI 响应超时，稍后重试", "Antigravity CLI timed out. Retrying later.")),
+        AntigravityCliStatus.NetworkUnavailable => (
+            Loc.T("网络不可达", "Network unavailable"),
+            Loc.T("Antigravity CLI 无法连接服务",
+                "Antigravity CLI could not reach the service.")),
+        AntigravityCliStatus.NotInstalled => (
+            Loc.T("未安装 CLI", "CLI not installed"),
+            Loc.T("未检测到 Antigravity 应用或 IDE 的本地服务，且未找到 agy CLI",
+                "No local service of the Antigravity app or IDE was found, and agy CLI was not found.")),
+        _ => (
+            Loc.T("服务未就绪", "Service not ready"),
+            Loc.T("未检测到 Antigravity 应用或 IDE 的本地服务，CLI 也未返回额度。请检查 agy 是否已安装并登录",
+                "No local service of the Antigravity app or IDE was found, and the CLI returned no quota. Check that agy is installed and signed in."))
+    };
+
+    private void CleanupAntigravityCliCancel(CancellationTokenSource cliCts)
+    {
+        lock (_antigravityState)
+        {
+            if (ReferenceEquals(_antigravityState.CliCancel, cliCts))
+            {
+                _antigravityState.CliCancel = null;
+                _antigravityState.CliRunning = false;
+                _antigravityState.Unshown = false;
+            }
+        }
+        cliCts.Dispose();
+    }
+
+    private HttpClient AntigravityClient()
+    {
+        if (_antigravityHttp is { } existing) return existing;
+        lock (_antigravityHttpGate)
+        {
+            return _antigravityHttp ??= new HttpClient(new HttpClientHandler
+            {
+                AllowAutoRedirect = false, UseProxy = false,
+                // Certificate exception is restricted to loopback ports owned by the detected Antigravity process.
+                ServerCertificateCustomValidationCallback = (request, _, _, _) =>
+                    request.RequestUri?.Host == "127.0.0.1" && _antigravityPorts.Contains(request.RequestUri.Port)
+            }) { Timeout = TimeSpan.FromSeconds(3) };
         }
     }
 
-    private async Task ReadAntigravityAsync(ProviderSnapshot snapshot, DateTimeOffset now, DateTimeOffset start, CancellationToken ct)
+    private async Task ReadAntigravityAsync(ProviderSnapshot snapshot, DateTimeOffset now, DateTimeOffset start, CancellationToken ct, CancellationToken lifetime)
     {
         var endpoints = await desktop.FindAntigravityAsync(ct);
+        if (endpoints.Count > 0)
+        {
+            var ports = new HashSet<int>();
+            foreach (var ep in endpoints) ports.Add(ep.Port);
+            _antigravityPorts = ports;
+        }
+        var local = endpoints.Count > 0 ? AntigravityClient() : null;
         foreach (var endpoint in endpoints)
         {
             ct.ThrowIfCancellationRequested();
-            // Certificate exception is restricted to a loopback port owned by the detected Antigravity process.
-            using var local = new HttpClient(new HttpClientHandler
-            {
-                AllowAutoRedirect = false, UseProxy = false,
-                ServerCertificateCustomValidationCallback = (request, _, _, errors) =>
-                    request.RequestUri?.Host == "127.0.0.1" && request.RequestUri.Port == endpoint.Port
-            }) { Timeout = TimeSpan.FromSeconds(3) };
             try
             {
-                using var status = await LocalCall(local, endpoint, "GetUserStatus", new { }, ct);
-                snapshot.Plan = PlanParser.Antigravity(status.RootElement);
-                if (snapshot.Plan.Length > 0) snapshot.PlanSource = Loc.T("Antigravity 本地账户服务", "Antigravity local account service");
-                snapshot.Quotas = QuotaParser.Antigravity(status.RootElement);
+                using var status = await LocalCall(local!, endpoint, "GetUserStatus", new { }, ct);
+                var plan = PlanParser.Antigravity(status.RootElement);
+                var planSource = plan.Length > 0 ? Loc.T("Antigravity 本地账户服务", "Antigravity local account service") : "";
+                var quotas = QuotaParser.Antigravity(status.RootElement);
                 try
                 {
-                    using var summary = await LocalCall(local, endpoint, "RetrieveUserQuotaSummary", new { }, ct);
+                    using var summary = await LocalCall(local!, endpoint, "RetrieveUserQuotaSummary", new { }, ct);
                     var authoritative = QuotaParser.Antigravity(summary.RootElement);
-                    if (authoritative.Count > 0) snapshot.Quotas = authoritative;
+                    if (authoritative.Count > 0) quotas = authoritative;
                 }
                 catch (Exception ex) when (ex is HttpRequestException or JsonException or TaskCanceledException) { }
-                if (snapshot.Quotas.Count == 0) continue;
+                if (quotas.Count == 0) continue;
+                snapshot.Plan = plan;
+                snapshot.PlanSource = planSource;
+                snapshot.Quotas = quotas;
                 Connected(snapshot, Loc.T("Antigravity 本地服务", "Antigravity local service"), now);
+                var metrics = snapshot.Metrics.ToList();
+                CancellationTokenSource? running;
+                lock (_antigravityState)
+                {
+                    running = _antigravityState.CliCancel;
+                    _antigravityState.CliCancel = null;
+                    _antigravityState.CliRunning = false;
+                    _antigravityState.Unshown = false;
+                    _antigravityState.Reading = new(now, metrics, plan, planSource, snapshot.Source, FromCli: false);
+                    _antigravityState.LastFailure = null;
+                }
+                try { running?.Cancel(); } catch (ObjectDisposedException) { }
                 return;
             }
             catch (Exception ex) when (ex is HttpRequestException or JsonException or TaskCanceledException) { }
         }
         ct.ThrowIfCancellationRequested();
-        if (!_antigravityCli)
+
+        // Only fall back to the CLI when no local Antigravity app or IDE endpoint is running.
+        // When a local endpoint exists but temporarily fails (e.g. poor network), keep the last reading instead of spawning agy.exe.
+        if (endpoints.Count > 0)
         {
-            if (endpoints.Count == 0 && !desktop.AntigravityUnreadable)
-            { snapshot.StatusLabel = Loc.T("服务未就绪", "Service not ready"); snapshot.Status = Loc.T("未检测到 Antigravity 应用或 IDE 的本地用量服务", "The local usage service of the Antigravity app or IDE was not found."); return; }
-        }
-        else if (await ReadAntigravityCliAsync(snapshot, now, ct)) return;
-        if (endpoints.Count == 0 && desktop.AntigravityUnreadable)
-        {
-            snapshot.StatusLabel = Loc.T("无法读取", "Cannot read");
-            snapshot.Status = Loc.T("Antigravity 以管理员身份运行，BrimDeck 无法读取。请以普通权限启动 Antigravity", "Antigravity runs as administrator, so BrimDeck cannot read it. Start Antigravity without administrator rights.");
+            var label = Loc.T("服务暂不可用", "Service unavailable");
+            var reason = Loc.T("检测到 Antigravity，但本地用量服务暂不可用", "Antigravity was found, but its local usage service is unavailable.");
+            if (!TryShowRetainedAntigravity(snapshot, now, label, reason))
+            { snapshot.StatusLabel = label; snapshot.Status = reason; }
             return;
         }
-        if (endpoints.Count == 0)
-        { snapshot.StatusLabel = Loc.T("服务未就绪", "Service not ready"); snapshot.Status = Loc.T("未检测到 Antigravity 应用或 IDE 的本地服务，CLI 也未返回额度。请检查 agy 是否已安装并登录", "No local service of the Antigravity app or IDE was found, and the CLI returned no quota. Check that agy is installed and signed in."); return; }
-        snapshot.StatusLabel = Loc.T("服务暂不可用", "Service unavailable"); snapshot.Status = Loc.T("检测到 Antigravity，但本地用量服务暂不可用", "Antigravity was found, but its local usage service is unavailable.");
+
+        if (_antigravityCli && await ReadAntigravityCliAsync(snapshot, now, ct, lifetime)) return;
+
+        if (desktop.AntigravityUnreadable)
+        {
+            var label = Loc.T("无法读取", "Cannot read");
+            var reason = Loc.T("Antigravity 以管理员身份运行，BrimDeck 无法读取。请以普通权限启动 Antigravity", "Antigravity runs as administrator, so BrimDeck cannot read it. Start Antigravity without administrator rights.");
+            if (!TryShowRetainedAntigravity(snapshot, now, label, reason))
+            { snapshot.StatusLabel = label; snapshot.Status = reason; }
+            return;
+        }
+
+        var missing = Loc.T("未检测到 Antigravity 应用或 IDE 的本地用量服务", "The local usage service of the Antigravity app or IDE was not found.");
+        if (!TryShowRetainedAntigravity(snapshot, now, Loc.T("上次读取", "Last reading"), missing))
+        { snapshot.StatusLabel = Loc.T("服务未就绪", "Service not ready"); snapshot.Status = missing; }
     }
 
-    // The CLI is run at most every five minutes, counting runs that failed or timed out; in between, and after a failed run,
-    // the last reading is shown with the time it was read. Returns whether a reading was shown.
-    private async Task<bool> ReadAntigravityCliAsync(ProviderSnapshot snapshot, DateTimeOffset now, CancellationToken ct)
+    // Runs `agy -p /usage` in the background (waiting at most AntigravityCliWait in this round so other sources are never
+    // stalled). The completion refresh consumes the pending result once before another poll starts.
+    private async Task<bool> ReadAntigravityCliAsync(ProviderSnapshot snapshot, DateTimeOffset now, CancellationToken ct, CancellationToken lifetime)
     {
         var attemptTime = _clock();
-        if (_antigravityCliAttempt is not { } attempted || attemptTime - attempted >= TimeSpan.FromMinutes(5))
+        Task? pending = null;
+        lock (_antigravityState)
         {
-            _antigravityCliAttempt = attemptTime;
-            var report = await desktop.ReadAntigravityCliAsync(ct);
-            ct.ThrowIfCancellationRequested();
-            var quotas = QuotaParser.AntigravityCli(report);
-            if (quotas.Count > 0) _antigravityCliReading = (attemptTime, quotas);
+            if (_antigravityState.CliRunning && _antigravityState.PendingCli is { IsCompleted: false } running)
+            {
+                pending = running;
+            }
+            else
+            {
+                if (!_backgroundCompletion)
+                {
+                    _antigravityState.LastAttempt = attemptTime;
+                    _antigravityState.CliRunning = true;
+                    _antigravityState.Unshown = false;
+                    var cliCts = CancellationTokenSource.CreateLinkedTokenSource(lifetime, _disposed.Token);
+                    cliCts.CancelAfter(AntigravityCliTimeout);
+                    _antigravityState.CliCancel = cliCts;
+                    pending = _antigravityState.PendingCli = Task.Run(
+                        () => RunAntigravityCliInBackgroundAsync(attemptTime, lifetime, cliCts), CancellationToken.None);
+                }
+            }
         }
-        if (_antigravityCliReading is not { } reading) return false;
-        ShowAntigravityCli(snapshot, reading, now, reading.Time != _antigravityCliAttempt);
+
+        if (pending is not null && !pending.IsCompleted)
+        {
+            try { await pending.WaitAsync(AntigravityCliWait, ct); }
+            catch (TimeoutException) { }
+            catch (OperationCanceledException) when (!lifetime.IsCancellationRequested) { }
+        }
+        lifetime.ThrowIfCancellationRequested();
+
+        bool inFlight;
+        AntigravityReading? reading;
+        AntigravityCliStatus? failure;
+        DateTimeOffset? lastAttempt;
+        lock (_antigravityState)
+        {
+            inFlight = _antigravityState.CliRunning;
+            if (inFlight) _antigravityState.Unshown = true;
+            reading = _antigravityState.Reading;
+            failure = _antigravityState.LastFailure;
+            lastAttempt = _antigravityState.LastAttempt;
+        }
+
+        if (inFlight)
+        {
+            var reason = Loc.T("正在通过 Antigravity CLI 刷新额度", "Refreshing quota via Antigravity CLI");
+            if (reading is not null && ShowAntigravityReading(snapshot, reading, now, stale: true, Loc.T("上次读取", "Last reading"), reason))
+                return true;
+            snapshot.StatusLabel = Loc.T("等待更新", "Waiting for update");
+            snapshot.Status = Loc.T("正在通过 Antigravity CLI 读取额度", "Reading quota via Antigravity CLI");
+            return true;
+        }
+
+        now = _clock();
+        if (reading is { FromCli: true, Restored: false } && failure is null && lastAttempt == reading.Time && Recent(reading.Time, now))
+        {
+            if (ShowAntigravityReading(snapshot, reading, now, stale: false)) return true;
+        }
+
+        var (failLabel, failReason) = AntigravityCliFailureText(failure);
+        var retainedLabel = failure is AntigravityCliStatus.AuthRequired or AntigravityCliStatus.TimedOut or AntigravityCliStatus.NetworkUnavailable
+            ? failLabel : Loc.T("上次读取", "Last reading");
+        if (reading is not null && ShowAntigravityReading(snapshot, reading, now, stale: true, retainedLabel, failReason))
+            return true;
+
+        if (desktop.AntigravityUnreadable && failure is null or AntigravityCliStatus.NotInstalled or AntigravityCliStatus.Failed)
+            return false;
+
+        snapshot.StatusLabel = failLabel;
+        snapshot.Status = failReason;
         return true;
+    }
+
+    private async Task RunAntigravityCliInBackgroundAsync(DateTimeOffset attemptTime, CancellationToken lifetime, CancellationTokenSource cliCts)
+    {
+        AntigravityCliResult result;
+        try
+        {
+            bool first;
+            lock (_antigravityState)
+            {
+                if (!ReferenceEquals(_antigravityState.CliCancel, cliCts) || cliCts.IsCancellationRequested) return;
+                first = _antigravityState.Reading is null || _antigravityState.Reading.Restored;
+            }
+            try
+            {
+                result = await desktop.ReadAntigravityCliResultAsync(cliCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!lifetime.IsCancellationRequested && Volatile.Read(ref _isDisposed) == 0)
+            {
+                bool stillWanted;
+                lock (_antigravityState) stillWanted = _antigravityCli && ReferenceEquals(_antigravityState.CliCancel, cliCts);
+                if (!stillWanted) return;
+                result = new(AntigravityCliStatus.TimedOut);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception or InvalidOperationException or AggregateException or HttpRequestException)
+            {
+                result = new(AntigravityCliStatus.Failed);
+            }
+
+            bool notify = false, succeeded = false;
+            lock (_antigravityState)
+            {
+                if (!ReferenceEquals(_antigravityState.CliCancel, cliCts)) return;
+                _antigravityState.CliCancel = null;
+                _antigravityState.CliRunning = false;
+                if (!_antigravityCli || Volatile.Read(ref _isDisposed) != 0)
+                {
+                    _antigravityState.Unshown = false;
+                    return;
+                }
+                var quotas = result.Status == AntigravityCliStatus.Ok ? QuotaParser.AntigravityCli(result.Report) : [];
+                if (quotas.Count > 0)
+                {
+                    var metrics = quotas.Select(UsageMetric.FromQuota).ToList();
+                    _antigravityState.Reading = new(attemptTime, metrics, "", "", "Antigravity CLI", FromCli: true);
+                    _antigravityState.LastFailure = null;
+                    succeeded = true;
+                }
+                else
+                {
+                    var status = result.Status == AntigravityCliStatus.Ok ? AntigravityCliStatus.Failed : result.Status;
+                    _antigravityState.LastFailure = status;
+
+                }
+                notify = _antigravityState.Unshown;
+                _antigravityState.Unshown = false;
+            }
+            if (notify) BackgroundReadFinished?.Invoke(first && succeeded);
+        }
+        finally
+        {
+            CleanupAntigravityCliCancel(cliCts);
+        }
     }
 
     // A ZCode column combines the signed-in account's Coding Plan (the same template as the 智谱 GLM / Z.ai GLM
@@ -1512,7 +1808,7 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
             {
                 response.Dispose();
                 bool waiting = _mimoRenewFailed is { } failed && now >= failed && now - failed < TimeSpan.FromMinutes(10);
-                var renewed = waiting ? null : await MiMoUsage.RenewAsync(session, null, ct);
+                var renewed = waiting ? null : await MiMoUsage.RenewAsync(session, null, ct, kept => desktop.SaveMiMoSession(kept.Serialize()));
                 if (renewed is null) { if (!waiting) _mimoRenewFailed = now; SignedOut(); return; }
                 _mimoRenewFailed = null;
                 desktop.SaveMiMoSession(renewed.Serialize());
@@ -1656,9 +1952,8 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
 
     // QwenWork CN and QwenWork (QwenWorkUsage), read with the sign-in the edition's desktop app keeps. The app renews it while it runs;
     // BrimDeck does not.
-    private async Task ReadQwenWorkAsync(ProviderSnapshot snapshot, QwenWorkUsage.Edition edition, DateTimeOffset now, CancellationToken ct)
+    private async Task ReadQwenWorkAsync(ProviderSnapshot snapshot, QwenWorkUsage.Edition edition, string folder, DateTimeOffset now, CancellationToken ct)
     {
-        var folder = QwenWorkUsage.DataFolder(_locations.Roaming, edition);
         var name = ProviderCatalog.Name(edition.Id);
         void Expired()
         {
@@ -1719,9 +2014,16 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
         KeepReading(snapshot, null, now);
     }
 
+    private void UseQuotaProfile(ProviderId id, string folder)
+    {
+        if (_quotaProfiles.TryGetValue(id, out var previous) && !string.Equals(previous, folder, StringComparison.OrdinalIgnoreCase))
+            ForgetReading(id);
+        _quotaProfiles[id] = folder;
+    }
+
     // TRAE (international) and TRAE CN (China), read with the sign-in kept in User\globalStorage\storage.json. The IDE renews
     // the token while it runs; BrimDeck only reads it.
-    private async Task ReadTraeAsync(ProviderSnapshot snapshot, TraeUsage.Edition edition, DateTimeOffset now, CancellationToken ct)
+    private async Task ReadTraeAsync(ProviderSnapshot snapshot, TraeUsage.Edition edition, IReadOnlyList<string> folders, DateTimeOffset now, CancellationToken ct)
     {
         var name = ProviderCatalog.Name(edition.Id);
         void Expired()
@@ -1731,12 +2033,17 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
                 $"The {name} sign-in has expired. Opening {name} renews it; if it stays expired, sign in again in {name}.");
             ShowLastReading(snapshot, now, retrying: false);
         }
-        if (TraeUsage.ReadSignIn(_locations.Roaming, edition) is not { } signIn)
+        if (TraeUsage.ReadSignIn(folders, edition, out var issue) is not { } signIn)
         {
             ForgetReading(snapshot.Id);
             snapshot.StatusLabel = Loc.T("未连接", "Not connected");
-            bool installed = TraeUsage.DataFolders(_locations.Roaming, edition).Any(Directory.Exists);
-            snapshot.Status = installed ? Loc.T($"请先在 {name} 中登录", $"Sign in to {name} first") : Loc.T($"未找到 {name}，请先安装并登录", $"{name} was not found. Install it and sign in first.");
+            snapshot.Status = issue switch
+            {
+                TraeUsage.SignInIssue.Invalid => Loc.T($"无法解析 {name} 登录信息", $"Could not decode the {name} sign-in."),
+                TraeUsage.SignInIssue.Unreadable => Loc.T($"无法读取 {name} 登录文件", $"Could not read the {name} sign-in file."),
+                TraeUsage.SignInIssue.MissingAccount => Loc.T($"{name} 数据目录中没有登录信息", $"No sign-in in the {name} data folder."),
+                _ => Loc.T($"未找到 {name} 登录文件，请打开 {name} 后同步", $"No {name} sign-in file found. Open {name} and sync again.")
+            };
             return;
         }
         if (signIn.Enterprise)
@@ -1746,6 +2053,7 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
             snapshot.Status = Loc.T($"暂不支持读取 {name} 团队或企业账户的额度", $"The quota of a {name} team or enterprise account cannot be read yet.");
             return;
         }
+        ReadingFor(snapshot.Id, signIn.AccountId);
         if (signIn.Expired(now)) { Expired(); return; }
         TraeUsage.Reading reading;
         try
@@ -1851,14 +2159,14 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
         return true;
     }
 
-    public void DisconnectQianwen(ProviderId id) { secrets?.Delete(QianwenUsage.For(id).SessionKey); ForgetReading(id); }
+    public void DisconnectQianwen(ProviderId id) { secrets?.Delete(QianwenUsage.For(id).SessionKey); QianwenUsage.ClearConsoleToken(id); ForgetReading(id); }
 
     // Xiaomi MiMo: the keys Xiaomi MiMo Desktop and MiMo Code linked (MiMoUsage.ReadLinkedKeys), read again on every refresh. A Token
     // Plan key shows the plan quota, a pay-as-you-go key the balances and this month's charges; with both, one column shows them all,
     // the plan first. A refused key is named in the status while the other is still shown.
     private async Task ReadMiMoLinkedAsync(ProviderSnapshot snapshot, DateTimeOffset now, CancellationToken ct)
     {
-        var keys = MiMoUsage.ReadLinkedKeys(_locations.MiMoDatabase);
+        var keys = MiMoUsage.ReadLinkedKeys(_locations.MiMoDatabase, _sqliteCache, _locations.MiMoData);
         if (keys.Count == 0)
         {
             snapshot.StatusLabel = Loc.T("未连接", "Not connected");
@@ -1909,7 +2217,7 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
 
     private async Task ReadOpenCodeAsync(ProviderSnapshot snapshot, DateTimeOffset now, CancellationToken ct)
     {
-        var credential = OpenCodeUsage.ReadCredential(desktop, _locations.OpenCodeDatabase, _locations.OpenCodeData);
+        var credential = OpenCodeUsage.ReadCredential(desktop, _locations.OpenCodeDatabase, _locations.OpenCodeData, _sqliteCache);
         if (credential is null)
         {
             snapshot.StatusLabel = Loc.T("未连接", "Not connected");
@@ -1996,7 +2304,8 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
     // and otherwise shows the last reading, so a slow or stuck Qoder never holds up the other sources. When the read ends
     // after its round did, BackgroundReadFinished asks for another round to show it. A daemon that failed is not started again for
     // QoderRetry, while the API is asked on every read, so a sign-in the desktop app renews is read at once; a source whose sign-in
-    // has expired is named in the status meanwhile.
+    // has expired is named in the status meanwhile. A start or a failure later than now (the clock set back since) counts as over,
+    // so neither pause lasts for as long as the clock went back.
     private sealed class QoderKept
     {
         public QoderUsage.Reading? Reading;
@@ -2034,8 +2343,10 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
         Task pending;
         lock (kept)
         {
-            // The round a finished read asks for only shows it, without starting the next read at once.
-            if (kept.Pending is not { IsCompleted: false } && now - kept.Started >= QoderGap)
+            // The round a finished read asks for (BackgroundReadFinished) only shows it, without starting the next read at once.
+            // Any other round starts one once QoderGap has passed: with the automatic sync off that round never comes, and the
+            // next sync by hand must still read again. A source never read yet is read in any round.
+            if ((!_backgroundCompletion || kept.Pending is null) && kept.Pending is not { IsCompleted: false } && (now - kept.Started >= QoderGap || now < kept.Started))
             {
                 kept.Started = now;
                 kept.Unshown = false;
@@ -2115,7 +2426,7 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
         async Task<bool> Try(QoderUsage.Route at, Func<Task<QoderUsage.Reading>> read, bool remember = true)
         {
             found = true;
-            if (remember && failed.TryGetValue(at, out var last) && now - last.Time < QoderRetry)
+            if (remember && failed.TryGetValue(at, out var last) && now >= last.Time && now - last.Time < QoderRetry)
             {
                 if (last.SignIn) expired.Add(QoderUsage.RouteName(edition, at));
                 return false;
@@ -2391,5 +2702,67 @@ public sealed partial class UsageService(IDesktopSources desktop, DataLocations?
     private static JsonDocument? ReadJson(string path) => SharedFile.ReadJson(path);
     private static void Connected(ProviderSnapshot snapshot, string source, DateTimeOffset now)
     { snapshot.LiveQuota = true; snapshot.QuotaTime = now; snapshot.Source = source; snapshot.Status = Loc.T("已连接", "Connected"); snapshot.StatusLabel = Loc.T("已连接", "Connected"); }
-    public void Dispose() { _configured.Dispose(); if (http is null) { _http.Dispose(); _zcodeHttp.Dispose(); } _gate.Dispose(); }
+    // Evicts cached readers and SQLite results for providers no longer required by current settings.
+    public void PruneDisabled(DeckSettings settings)
+    {
+        var required = settings.RequiredProviders;
+        foreach (var id in _logs.Keys)
+            if (!required.Contains(id)) _logs.TryRemove(id, out _);
+        foreach (var id in Enum.GetValues<ProviderId>())
+            if (!required.Contains(id)) _sqliteCache.Remove(id);
+        if (!required.Contains(ProviderId.Qianwen)) QianwenUsage.ClearConsoleToken(ProviderId.Qianwen);
+        if (!required.Contains(ProviderId.QwenCloud)) QianwenUsage.ClearConsoleToken(ProviderId.QwenCloud);
+        if (Volatile.Read(ref _isDisposed) == 0 && _gate.Wait(0))
+        {
+            try
+            {
+                if (!required.Contains(ProviderId.Antigravity)) _antigravity.Clear();
+                if (!required.Contains(ProviderId.Cursor)) { _cursorDays.Clear(); _cursorAccount = ""; }
+                if (!required.Contains(ProviderId.Claude)) _wslLogs[ProviderId.Claude].Clear();
+                if (!required.Contains(ProviderId.Codex)) _wslLogs[ProviderId.Codex].Clear();
+            }
+            finally { _gate.Release(); }
+        }
+    }
+
+    // Releases all in-memory log, SQLite, conversation, and transient token caches (e.g. when Usage page is disabled or during memory reclamation).
+    public void ReleaseAll()
+    {
+        _logs.Clear();
+        _sqliteCache.Clear();
+        QianwenUsage.ClearConsoleTokens();
+        TraeUsage.ClearParsedCache();
+        if (Volatile.Read(ref _isDisposed) == 0 && _gate.Wait(0))
+        {
+            try
+            {
+                _antigravity.Clear();
+                _cursorDays.Clear();
+                _cursorAccount = "";
+                foreach (var reader in _wslLogs.Values) reader.Clear();
+                lock (_claudeKept) _claudeKept.Clear();
+            }
+            finally { _gate.Release(); }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _isDisposed, 1) != 0) return;
+        try { _disposed.Cancel(); } catch (ObjectDisposedException) { }
+        CancellationTokenSource? running;
+        lock (_antigravityState)
+        {
+            running = _antigravityState.CliCancel;
+            _antigravityState.CliCancel = null;
+            _antigravityState.CliRunning = false;
+            _antigravityState.Unshown = false;
+        }
+        try { running?.Cancel(); } catch (ObjectDisposedException) { }
+        _disposed.Dispose();
+        _configured.Dispose();
+        _antigravityHttp?.Dispose();
+        if (http is null) { _http.Dispose(); _zcodeHttp.Dispose(); }
+        _gate.Dispose();
+    }
 }

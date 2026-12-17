@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace BrimDeck.Native;
 
@@ -13,17 +14,25 @@ namespace BrimDeck.Native;
 // handed over without it, as hidapi does, so the byte offsets the vendors' protocols are documented with apply as written;
 // the battery usages' value capabilities are read too (HidBattery).
 
+internal enum BatteryReportType { Input = 0, Feature = 2 }
+internal readonly record struct HidBatteryField(BatteryReportType Type, byte ReportId, ushort Page, ushort Usage, ushort Link, int Min, int Max, bool Button = false)
+{
+    public bool Charging => Page == 0x85 && Usage == 0x44;
+}
+
 // One HID collection.
 internal sealed class HidInfo
 {
     public required string Path;
     public int Vendor, Product, UsagePage, Usage, InputLength, OutputLength, FeatureLength;
     public string ProductName = "", Serial = "";
-    // The battery usages the collection's feature reports carry (HidBattery.IsBattery): report id, page, usage, link collection
-    // and logical range.
-    public List<(byte ReportId, ushort Page, ushort Usage, ushort Link, int Min, int Max)> FeatureBatteries = [];
+    public List<HidBatteryField> BatteryFields = [];
+    public bool HasStandardBattery => BatteryFields.Count > 0 && !Bluetooth && UsagePage is not (0x84 or 0x85);
     // The ids of the input, output and feature reports the collection declares (0 where it numbers none).
     public HashSet<byte> InputIds = [], OutputIds = [], FeatureIds = [];
+    // Each feature report's length in bytes, its id included, where the descriptor makes it plain (FeatureReportSizes); null
+    // where it does not.
+    public IReadOnlyDictionary<byte, int>? FeatureSizes;
     // MI_xx in the path: the USB interface; -1 when the path has none. Worked out once: the readers ask for it every pass.
     public int Interface => _interface ??= Hid.Number(Hid.InterfaceIn, Path);
     // COLxx in the path: the top-level collection where the interface has several; -1 when the path has none.
@@ -40,7 +49,7 @@ internal sealed class HidInfo
     public bool Bluetooth => Hid.IsBluetooth(Path);
 }
 
-internal static class Hid
+internal static partial class Hid
 {
     // Every present HID collection's path. The paths carry the vendor and product (Ids) and the link (IsBluetooth), so callers
     // filter on them before opening anything.
@@ -50,6 +59,8 @@ internal static class Hid
         HidD_GetHidGuid(out var guid);
         IntPtr set = SetupDiGetClassDevs(ref guid, IntPtr.Zero, IntPtr.Zero, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
         if (set == Invalid) return paths;
+        IntPtr buffer = IntPtr.Zero;
+        int capacity = 0;
         try
         {
             for (int i = 0; ; i++)
@@ -58,24 +69,33 @@ internal static class Hid
                 if (!SetupDiEnumDeviceInterfaces(set, IntPtr.Zero, ref guid, i, ref data)) break;
                 SetupDiGetDeviceInterfaceDetail(set, ref data, IntPtr.Zero, 0, out int need, IntPtr.Zero);
                 if (need <= 0) continue;
-                IntPtr buffer = Marshal.AllocHGlobal(need + 4);
-                try
+                int required = need + 4;
+                if (required > capacity)
                 {
-                    // SP_DEVICE_INTERFACE_DETAIL_DATA_W.cbSize is 8 in a 64-bit process.
-                    Marshal.WriteInt32(buffer, IntPtr.Size == 8 ? 8 : 6);
-                    if (SetupDiGetDeviceInterfaceDetail(set, ref data, buffer, need, out need, IntPtr.Zero)) paths.Add(Marshal.PtrToStringUni(buffer + 4) ?? "");
+                    if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
+                    buffer = Marshal.AllocHGlobal(required);
+                    capacity = required;
                 }
-                finally { Marshal.FreeHGlobal(buffer); }
+                // SP_DEVICE_INTERFACE_DETAIL_DATA_W.cbSize is 8 in a 64-bit process.
+                Marshal.WriteInt32(buffer, IntPtr.Size == 8 ? 8 : 6);
+                if (SetupDiGetDeviceInterfaceDetail(set, ref data, buffer, need, out need, IntPtr.Zero)) paths.Add(Marshal.PtrToStringUni(buffer + 4) ?? "");
             }
         }
-        finally { SetupDiDestroyDeviceInfoList(set); }
+        finally
+        {
+            if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
+            SetupDiDestroyDeviceInfoList(set);
+        }
         return paths;
     }
 
     // The vendor and product a path names, without opening it; (0, 0) when it names none.
+    [GeneratedRegex(@"vid[_&][0-9a-f]*?([0-9a-f]{4})[_&]pid[_&]([0-9a-f]{4})", RegexOptions.IgnoreCase)]
+    private static partial Regex VidPidRegex();
+
     public static (int Vendor, int Product) Ids(string path)
     {
-        var match = System.Text.RegularExpressions.Regex.Match(path, @"vid[_&][0-9a-f]*?([0-9a-f]{4})[_&]pid[_&]([0-9a-f]{4})", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        var match = VidPidRegex().Match(path);
         return match.Success ? (Convert.ToInt32(match.Groups[1].Value, 16), Convert.ToInt32(match.Groups[2].Value, 16)) : (0, 0);
     }
 
@@ -111,10 +131,11 @@ internal static class Hid
                     var caps = new ushort[32];
                     HidP_GetCaps(preparsed, caps);
                     info.Usage = caps[0]; info.UsagePage = caps[1]; info.InputLength = caps[2]; info.OutputLength = caps[3]; info.FeatureLength = caps[4];
-                    if (batteries && caps[30] > 0) info.FeatureBatteries = Batteries(preparsed, caps[30]);
-                    info.InputIds = ReportIds(preparsed, 0, caps[23], caps[24]);
+                    var fields = batteries ? info.BatteryFields : null;
+                    info.FeatureIds = ReportIds(preparsed, 2, caps[29], caps[30], fields);
+                    info.InputIds = ReportIds(preparsed, 0, caps[23], caps[24], fields);
                     info.OutputIds = ReportIds(preparsed, 1, caps[26], caps[27]);
-                    info.FeatureIds = ReportIds(preparsed, 2, caps[29], caps[30]);
+                    info.FeatureSizes = FeatureReportSizes(preparsed, caps[29], caps[30], caps[4]);
                 }
                 finally { HidD_FreePreparsedData(preparsed); }
             }
@@ -127,51 +148,118 @@ internal static class Hid
 
     // HIDP_VALUE_CAPS is 72 bytes: the page at 0, the report id at 2, the link collection at 6, IsRange at 12, the logical
     // minimum and maximum at 40 and 44, and the usage (or the first of a range) at 56.
-    private static List<(byte, ushort, ushort, ushort, int, int)> Batteries(IntPtr preparsed, int count)
+    internal static void AddBatteryFields(ReadOnlySpan<byte> cap, BatteryReportType type, List<HidBatteryField> found, bool button = false)
     {
-        var found = new List<(byte, ushort, ushort, ushort, int, int)>();
-        var buffer = new byte[72 * count];
-        ushort length = (ushort)count;
-        if (HidP_GetValueCaps(2, buffer, ref length, preparsed) != HIDP_STATUS_SUCCESS) return found;
-        for (int i = 0; i < length; i++)
-        {
-            int at = i * 72;
-            ushort page = BitConverter.ToUInt16(buffer, at), usage = BitConverter.ToUInt16(buffer, at + 56);
-            if (!Core.HidBattery.IsBattery(page, usage)) continue;
-            found.Add((buffer[at + 2], page, usage, BitConverter.ToUInt16(buffer, at + 6), BitConverter.ToInt32(buffer, at + 40), BitConverter.ToInt32(buffer, at + 44)));
-        }
-        return found;
+        ushort page = BitConverter.ToUInt16(cap);
+        ushort first = BitConverter.ToUInt16(cap[56..]), last = cap[12] != 0 ? BitConverter.ToUInt16(cap[58..]) : first;
+        if (page == 0x85 && first <= 0x44 && last >= 0x44)
+            found.Add(new(type, cap[2], page, 0x44, BitConverter.ToUInt16(cap[6..]), 0, 1, button));
+        if (button) return;
+        foreach (ushort usage in Core.HidBattery.Usages(page))
+            if (first <= usage && usage <= last)
+                found.Add(new(type, cap[2], page, usage, BitConverter.ToUInt16(cap[6..]), BitConverter.ToInt32(cap[40..]), BitConverter.ToInt32(cap[44..])));
     }
 
     // The report ids of one report type (0 input, 1 output, 2 feature), from its button and value capabilities. HIDP_BUTTON_CAPS and
     // HIDP_VALUE_CAPS are both 72 bytes with the report id at 2.
-    private static HashSet<byte> ReportIds(IntPtr preparsed, int type, int buttons, int values)
+    private static HashSet<byte> ReportIds(IntPtr preparsed, int type, int buttons, int values, List<HidBatteryField>? fields = null)
     {
         var ids = new HashSet<byte>();
-        foreach (var (count, read) in new (int, Func<byte[], ushort, (int, ushort)>)[]
+        foreach (var (count, button, read) in new (int, bool, Func<byte[], ushort, (int, ushort)>)[]
         {
-            (buttons, (buffer, length) => (HidP_GetButtonCaps(type, buffer, ref length, preparsed), length)),
-            (values, (buffer, length) => (HidP_GetValueCaps(type, buffer, ref length, preparsed), length)),
+            (buttons, true, (buffer, length) => (HidP_GetButtonCaps(type, buffer, ref length, preparsed), length)),
+            (values, false, (buffer, length) => (HidP_GetValueCaps(type, buffer, ref length, preparsed), length)),
         })
         {
             if (count <= 0) continue;
             var buffer = new byte[72 * count];
             var (status, length) = read(buffer, (ushort)count);
             if (status != HIDP_STATUS_SUCCESS) continue;
-            for (int i = 0; i < length; i++) ids.Add(buffer[i * 72 + 2]);
+            for (int i = 0; i < length; i++)
+            {
+                ids.Add(buffer[i * 72 + 2]);
+                if (fields is not null) AddBatteryFields(buffer.AsSpan(i * 72, 72), (BatteryReportType)type, fields, button);
+            }
         }
         return ids;
     }
 
-    // A battery usage's value from a feature report read on the collection.
-    public static int? FeatureValue(HidDevice device, (byte ReportId, ushort Page, ushort Usage, ushort Link, int Min, int Max) battery, int length)
+    // The feature reports' lengths, where each report is one plain field of bytes: one value capability per report id, not an
+    // alias, 8 bits a value, its length the count plus the id's byte; the longest equal to the collection's. Null for anything
+    // else (buttons, split or wider fields), so a caller that needs the lengths sends nothing.
+    private static Dictionary<byte, int>? FeatureReportSizes(IntPtr preparsed, int buttons, int values, int maximum)
     {
-        var report = device.GetFeature(battery.ReportId, length, timeoutMs: 300);
-        if (report is null) return null;
+        if (buttons > 0 || values is < 1 or > 32 || maximum is < 2 or > 4096) return null;
+        var buffer = new byte[72 * values];
+        ushort length = (ushort)values;
+        if (HidP_GetValueCaps(2, buffer, ref length, preparsed) != HIDP_STATUS_SUCCESS || length != values) return null;
+        var sizes = new Dictionary<byte, int>();
+        for (int i = 0; i < length; i++)
+        {
+            int at = i * 72;
+            byte id = buffer[at + 2];
+            ushort bits = BitConverter.ToUInt16(buffer, at + 18), count = BitConverter.ToUInt16(buffer, at + 20);
+            if (buffer[at + 3] != 0 || bits != 8 || count == 0 || !sizes.TryAdd(id, count + 1)) return null;
+        }
+        return sizes.Values.Max() == maximum ? sizes : null;
+    }
+
+    // The Bluetooth address of a classic Bluetooth collection, whose path carries none: its device's parent in Windows' device
+    // tree is the Bluetooth device ("BTHENUM\{...}_VID&...\...&<address>_C00000000"). Only the device tree is read, nothing is
+    // sent to the device. Null when the parent is not a Bluetooth device or names no address.
+    public static string? ParentAddress(string path)
+    {
+        if (CM_Locate_DevNodeW(out uint node, InstanceId(path), 0) != 0 || CM_Get_Parent(out uint parent, node, 0) != 0) return null;
+        var buffer = new char[512];
+        if (CM_Get_Device_IDW(parent, buffer, buffer.Length, 0) != 0) return null;
+        string id = new string(buffer).TrimEnd('\0');
+        return id.StartsWith(@"BTHENUM\", StringComparison.OrdinalIgnoreCase) ? Core.Devices.AddressIn(id) : null;
+    }
+    // A collection's device instance id from its interface path: "\\?\hid#a#b#{class}" is "hid\a\b".
+    internal static string InstanceId(string path)
+    {
+        string id = path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path[4..] : path;
+        int tail = id.LastIndexOf("#{", StringComparison.Ordinal);
+        if (tail > 0) id = id[..tail];
+        return id.Replace('#', '\\');
+    }
+
+    public static int? BatteryValue(HidDevice device, HidBatteryField battery, HidInfo info)
+    {
+        var report = device.GetBatteryReport(battery, info, out int received);
+        if (report is null || report[0] != battery.ReportId) return null;
         IntPtr handle = device.Handle;
         if (!HidD_GetPreparsedData(handle, out var preparsed)) return null;
-        try { return HidP_GetUsageValue(2, battery.Page, battery.Link, battery.Usage, out uint value, preparsed, report, (uint)report.Length) == HIDP_STATUS_SUCCESS ? (int)value : null; }
+        try
+        {
+            if (battery.Button)
+            {
+                int maximum = HidP_MaxUsageListLength((int)battery.Type, battery.Page, preparsed);
+                if (maximum <= 0) return null;
+                var usages = new ushort[maximum];
+                return ReceivedValue(report, received, data =>
+                {
+                    int count = usages.Length;
+                    if (HidP_GetUsages((int)battery.Type, battery.Page, battery.Link, usages, ref count, preparsed, data, data.Length) != HIDP_STATUS_SUCCESS) return null;
+                    return usages.AsSpan(0, count).Contains(battery.Usage) ? 1 : 0;
+                });
+            }
+            return ReceivedValue(report, received, data => HidP_GetUsageValue((int)battery.Type, battery.Page, battery.Link, battery.Usage,
+                out uint value, preparsed, data, (uint)data.Length) == HIDP_STATUS_SUCCESS ? (int)value : null);
+        }
         finally { HidD_FreePreparsedData(preparsed); }
+    }
+
+    // HidP needs the collection's maximum report length even when this report ID is shorter. In a short
+    // transfer accept the field only if none of its bits depend on the padding after the returned bytes.
+    internal static int? ReceivedValue(byte[] report, int received, Func<byte[], int?> parse)
+    {
+        if (received < 2) return null;
+        if (received >= report.Length) return parse(report);
+        report.AsSpan(received).Clear();
+        var value = parse(report);
+        report.AsSpan(received).Fill(0xFF);
+        return value.HasValue && parse(report) == value ? value : null;
     }
 
     private delegate bool StringReader(IntPtr handle, byte[] buffer, int length);
@@ -199,14 +287,21 @@ internal static class Hid
         }
     }
 
-    // Waits on several collections at once; returns the one that delivered a report first, or null on timeout.
+    // Waits on several collections at once; returns the one that delivered a report first, or null on timeout or wakeEvent.
     public static HidDevice? ReadAny(IList<HidDevice> devices, int timeoutMs, out byte[]? data)
+        => ReadAny(devices, IntPtr.Zero, timeoutMs, out data);
+
+    public static HidDevice? ReadAny(IList<HidDevice> devices, IntPtr wakeEvent, int timeoutMs, out byte[]? data)
     {
         data = null;
-        var events = new IntPtr[devices.Count];
-        for (int i = 0; i < devices.Count; i++) { devices[i].ArmRead(); events[i] = devices[i].ReadEvent; }
-        uint result = WaitForMultipleObjects((uint)events.Length, events, false, (uint)Math.Max(0, timeoutMs));
-        if (result >= events.Length) return null;
+        int deviceCount = devices.Count;
+        bool hasWake = wakeEvent != IntPtr.Zero;
+        var events = new IntPtr[deviceCount + (hasWake ? 1 : 0)];
+        for (int i = 0; i < deviceCount; i++) { devices[i].ArmRead(); events[i] = devices[i].ReadEvent; }
+        if (hasWake) events[deviceCount] = wakeEvent;
+        uint waitMs = timeoutMs < 0 ? uint.MaxValue : (uint)timeoutMs;
+        uint result = WaitForMultipleObjects((uint)events.Length, events, false, waitMs);
+        if (result >= (uint)deviceCount) return null;
         var device = devices[(int)result];
         data = device.CollectRead();
         return device;
@@ -231,6 +326,8 @@ internal static class Hid
     [DllImport("hid.dll")] private static extern int HidP_GetValueCaps(int reportType, [Out] byte[] caps, ref ushort length, IntPtr data);
     [DllImport("hid.dll")] private static extern int HidP_GetButtonCaps(int reportType, [Out] byte[] caps, ref ushort length, IntPtr data);
     [DllImport("hid.dll")] private static extern int HidP_GetUsageValue(int reportType, ushort page, ushort link, ushort usage, out uint value, IntPtr data, byte[] report, uint length);
+    [DllImport("hid.dll")] private static extern int HidP_MaxUsageListLength(int reportType, ushort page, IntPtr data);
+    [DllImport("hid.dll")] private static extern int HidP_GetUsages(int reportType, ushort page, ushort link, [Out] ushort[] usages, ref int count, IntPtr data, byte[] report, int length);
     [DllImport("hid.dll")] [return: MarshalAs(UnmanagedType.U1)] internal static extern bool HidD_FlushQueue(IntPtr handle);
     [DllImport("hid.dll")] [return: MarshalAs(UnmanagedType.U1)] private static extern bool HidD_GetProductString(IntPtr handle, byte[] buffer, int length);
     [DllImport("hid.dll")] [return: MarshalAs(UnmanagedType.U1)] private static extern bool HidD_GetSerialNumberString(IntPtr handle, byte[] buffer, int length);
@@ -240,6 +337,10 @@ internal static class Hid
     [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "SetupDiGetDeviceInterfaceDetailW")]
     private static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr set, ref SP_DEVICE_INTERFACE_DATA data, IntPtr detail, int size, out int need, IntPtr info);
     [DllImport("setupapi.dll")] private static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] private static extern int CM_Locate_DevNodeW(out uint node, string id, uint flags);
+    [DllImport("cfgmgr32.dll")] private static extern int CM_Get_Parent(out uint parent, uint node, uint flags);
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] private static extern int CM_Get_Device_IDW(uint node, [Out] char[] buffer, int length, uint flags);
 
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "CreateFileW")]
     internal static extern IntPtr CreateFile(string path, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
@@ -343,13 +444,13 @@ internal sealed class HidDevice : IDisposable
     {
         var buffer = new byte[Math.Max(length, 2)];
         buffer[0] = reportId;
-        return Control(IOCTL_HID_GET_FEATURE, buffer, output: true, timeoutMs) ? buffer : null;
+        return Control(IOCTL_HID_GET_FEATURE, buffer, output: true, timeoutMs, out _) ? buffer : null;
     }
     public bool SetFeature(byte[] data, int timeoutMs = 500)
     {
         var buffer = new byte[Math.Max(FeatureLength, data.Length)];
         Array.Copy(data, buffer, data.Length);
-        return Control(IOCTL_HID_SET_FEATURE, buffer, output: false, timeoutMs);
+        return Control(IOCTL_HID_SET_FEATURE, buffer, output: false, timeoutMs, out _);
     }
     // An input report got on request (HidD_GetInputReport's IOCTL, with the same timeout), for a device that answers through
     // the report it holds rather than by sending one (Rapoo's first generation).
@@ -357,11 +458,25 @@ internal sealed class HidDevice : IDisposable
     {
         var buffer = new byte[Math.Max(length, 2)];
         buffer[0] = reportId;
-        return Control(IOCTL_HID_GET_INPUT_REPORT, buffer, output: true, timeoutMs) ? buffer : null;
+        return Control(IOCTL_HID_GET_INPUT_REPORT, buffer, output: true, timeoutMs, out _) ? buffer : null;
     }
     private const uint IOCTL_HID_SET_FEATURE = 0xB0191, IOCTL_HID_GET_FEATURE = 0xB0192, IOCTL_HID_GET_INPUT_REPORT = 0xB01A2;
-    private bool Control(uint code, byte[] buffer, bool output, int timeoutMs)
+    public byte[]? GetBatteryReport(HidBatteryField field, HidInfo info, out int received)
     {
+        bool input = field.Type == BatteryReportType.Input;
+        int length = input ? info.InputLength : info.FeatureLength;
+        received = 0;
+        if (length < 2) return null;
+        var buffer = new byte[length];
+        buffer[0] = field.ReportId;
+        if (!Control(input ? IOCTL_HID_GET_INPUT_REPORT : IOCTL_HID_GET_FEATURE, buffer, output: true, 300, out received)) return null;
+        // Windows omits the leading report ID slot from its byte count for unnumbered reports (hidapi's hid_get_report).
+        if (field.ReportId == 0 && received < length) received++;
+        return buffer;
+    }
+    private bool Control(uint code, byte[] buffer, bool output, int timeoutMs, out int transferred)
+    {
+        transferred = 0;
         if (_abandoned) throw new IOException("A cancelled read is still pending.");
         IntPtr overlapped = Hid.NewOverlapped(), memory = Marshal.AllocHGlobal(buffer.Length);
         try
@@ -382,7 +497,7 @@ internal sealed class HidDevice : IDisposable
                     throw new TimeoutException();
                 }
             }
-            if (!Hid.GetOverlappedResult(_handle, overlapped, out _, true)) return false;
+            if (!Hid.GetOverlappedResult(_handle, overlapped, out transferred, true)) return false;
             if (output) Marshal.Copy(memory, buffer, 0, buffer.Length);
             return true;
         }

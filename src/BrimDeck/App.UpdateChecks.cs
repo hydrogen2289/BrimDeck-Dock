@@ -32,6 +32,8 @@ public partial class App
     internal void CheckUpdatesIfDue()
     {
         if (Exiting || !_updateEvents) return;
+        // Skip enumerating Windows network adapters every minute when no automatic check is due yet.
+        if (!Updates.AutoCheck || Updates.IsBusy || DateTimeOffset.UtcNow < Updates.NextBackgroundCheck) return;
         // Asking whether any network is up lists every adapter, which took over 100 ms on the UI thread with many virtual
         // adapters; it runs on the thread pool, and the check itself was already in the background.
         var lifetime = Lifetime.Token;
@@ -47,12 +49,12 @@ public partial class App
 
     private void NetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e)
     {
-        if (e.IsAvailable) Dispatcher.BeginInvoke(CheckUpdatesIfDue);
+        if (e.IsAvailable) Dispatcher.BeginInvoke(() => { CheckUpdatesIfDue(); WeatherLive.Wake(network: true); });
     }
 
     private void PowerModeChanged(object? sender, PowerModeChangedEventArgs e)
     {
-        if (e.Mode == PowerModes.Resume) Dispatcher.BeginInvoke(CheckUpdatesIfDue);
+        if (e.Mode == PowerModes.Resume) Dispatcher.BeginInvoke(() => { CheckUpdatesIfDue(); WeatherLive.Wake(); });
     }
 
     // Download progress also raises Changed; the panel is touched only when the marked version or the update's notes notice changes.

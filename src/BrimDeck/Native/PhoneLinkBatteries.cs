@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.IO;
 using System.Windows.Threading;
 using BrimDeck.Core;
@@ -16,10 +15,11 @@ internal sealed class PhoneLinkBatteries(Dispatcher dispatcher, Action<DeviceSou
     [
         "LocalState", "StartMenu", "StartMenuCompanion.json"
     ];
-    private readonly DispatcherTimer _poll = new(DispatcherPriority.Background, dispatcher) { Interval = DevicePolling.Ask };
+    private readonly DispatcherTimer _poll = new(DispatcherPriority.Background, dispatcher) { Interval = DevicePolling.Local };
     private DeviceDemand _demand;
     private string? _path;
-    private bool _listed;
+    private bool _listed, _reading, _pendingForce;
+    private int _generation;
     // The write time of the card the last reading came from, and whether that reading was reported. Phone Link rewrites the
     // file only when the phone's state changes, so a tick that finds the same write time does no reading at all.
     private DateTime? _stamp;
@@ -45,9 +45,12 @@ internal sealed class PhoneLinkBatteries(Dispatcher dispatcher, Action<DeviceSou
 
     public void Stop()
     {
+        _generation++;
         _demand = DeviceDemand.None;
         _poll.Stop();
         _listed = false;
+        _reading = false;
+        _pendingForce = false;
         _stamp = null;
         _reported = false;
         _scannedAt = default;
@@ -55,29 +58,75 @@ internal sealed class PhoneLinkBatteries(Dispatcher dispatcher, Action<DeviceSou
     }
 
     public void Refresh() => Read(force: true);
-    public void ReadNow() => Read(force: true);
+    public void ReadNow(bool woke) => Read(force: true);
 
     // Whether the card has been looked at since the source started; without one there is no phone to report.
     public bool Listed => _listed;
 
     private void Tick(object? sender, EventArgs e) => Read();
 
+    private enum Outcome { Unchanged, Clear, Reading }
+    private readonly record struct ReadResult(Outcome Kind, string? Path, DateTime ScannedAt, DateTime AliveAt, bool Alive, DateTime? Stamp, DeviceBattery? Device);
+
     private void Read(bool force = false)
     {
         if (_demand != DeviceDemand.Watch) return;
-        _listed = true;
-        string? path = CardPath(force);
-        if (path is null) { Clear(null); return; }
+        if (_reading)
+        {
+            if (force) _pendingForce = true;
+            return;
+        }
+        _reading = true;
+        int generation = _generation;
+        string? cachedPath = _path;
+        DateTime? lastStamp = _stamp;
+        DateTime scannedAt = _scannedAt, aliveAt = _aliveAt;
+        bool alive = _alive;
+
+        _ = Task.Run(() =>
+        {
+            var result = ReadBackground(force, cachedPath, lastStamp, scannedAt, aliveAt, alive);
+            dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+            {
+                _reading = false;
+                if (generation != _generation || _demand != DeviceDemand.Watch) return;
+                _listed = true;
+                _path = result.Path;
+                _scannedAt = result.ScannedAt;
+                _aliveAt = result.AliveAt;
+                _alive = result.Alive;
+                switch (result.Kind)
+                {
+                    case Outcome.Clear:
+                        Clear(result.Stamp);
+                        break;
+                    case Outcome.Reading when result.Device is { } device:
+                        _stamp = result.Stamp;
+                        _reported = true;
+                        report(DeviceSource.PhoneLink, [device]);
+                        break;
+                }
+                if (_pendingForce) { _pendingForce = false; Read(force: true); }
+            });
+        });
+    }
+
+    private static ReadResult ReadBackground(bool force, string? cachedPath, DateTime? lastStamp, DateTime scannedAt, DateTime aliveAt, bool alive)
+    {
+        string? path = CardPath(force, cachedPath, ref scannedAt);
+        if (path is null) return new(Outcome.Clear, path, scannedAt, aliveAt, alive, null, null);
         var file = new FileInfo(path);
-        if (!file.Exists) { Clear(null); return; }
+        if (!file.Exists) return new(Outcome.Clear, path, scannedAt, aliveAt, alive, null, null);
         // A card this old describes a phone that is no longer there; the Bluetooth entry, if any, stands in. Between
         // Unverified and MaximumAge an idle phone keeps its reading only while Phone Link itself is running, so a card
         // frozen by the app closing does not outlive it by hours.
         var stamp = file.LastWriteTimeUtc;
         var age = DateTime.UtcNow - stamp;
-        if (PhoneLinkCard.Expired(age) || (PhoneLinkCard.NeedsLiveness(age) && !Alive())) { Clear(null); return; }
+        if (PhoneLinkCard.Expired(age) || (PhoneLinkCard.NeedsLiveness(age) && !Alive(ref aliveAt, ref alive)))
+            return new(Outcome.Clear, path, scannedAt, aliveAt, alive, null, null);
         // The same card as the last reading: Phone Link writes on every change, so there is nothing new to parse.
-        if (PhoneLinkCard.IsCurrent(stamp, _stamp, force)) return;
+        if (PhoneLinkCard.IsCurrent(stamp, lastStamp, force))
+            return new(Outcome.Unchanged, path, scannedAt, aliveAt, alive, lastStamp, null);
         string json;
         // Another app's file, replaced as it is read: a read that fails says nothing about the phone, so the reading on
         // hand stands and the next tick reads the card again. It stands no longer than a reading may, though: the card was
@@ -87,18 +136,18 @@ internal sealed class PhoneLinkBatteries(Dispatcher dispatcher, Action<DeviceSou
         {
             // The reading kept is the one on hand, so its own age decides how long it stands: past Unverified it needs Phone
             // Link running, past MaximumAge it goes whatever runs.
-            if (_stamp is { } held)
+            if (lastStamp is { } held)
             {
                 var kept = DateTime.UtcNow - held;
-                if (PhoneLinkCard.Expired(kept) || (PhoneLinkCard.NeedsLiveness(kept) && !Alive())) Clear(null);
+                if (PhoneLinkCard.Expired(kept) || (PhoneLinkCard.NeedsLiveness(kept) && !Alive(ref aliveAt, ref alive)))
+                    return new(Outcome.Clear, path, scannedAt, aliveAt, alive, null, null);
             }
-            return;
+            return new(Outcome.Unchanged, path, scannedAt, aliveAt, alive, lastStamp, null);
         }
-        if (PhoneLinkCard.Parse(json) is not { } phone) { Clear(stamp); return; }
-        _stamp = stamp;
-        _reported = true;
-        report(DeviceSource.PhoneLink,
-            [new DeviceBattery(Key(phone.Name), phone.Name, DeviceKind.Phone, DeviceSource.PhoneLink, Devices.Clamp(phone.Percent)) { Charging = phone.Charging }]);
+        if (PhoneLinkCard.Parse(json) is not { } phone)
+            return new(Outcome.Clear, path, scannedAt, aliveAt, alive, stamp, null);
+        var device = new DeviceBattery(Key(phone.Name), phone.Name, DeviceKind.Phone, DeviceSource.PhoneLink, Devices.Clamp(phone.Percent)) { Charging = phone.Charging };
+        return new(Outcome.Reading, path, scannedAt, aliveAt, alive, stamp, device);
     }
 
     // Drops the reading once: the phone is away, the card is stale, or it has nothing to say. A card that was read keeps its
@@ -112,32 +161,26 @@ internal sealed class PhoneLinkBatteries(Dispatcher dispatcher, Action<DeviceSou
     }
 
     // Phone Link's own process (the YourPhone package's PhoneExperienceHost). Asked only for a card old enough that its write
-    // time no longer proves anything, and the answer is kept for AliveEvery: a lookup costs milliseconds.
-    private bool Alive()
+    // time no longer proves anything, and the answer is kept for AliveEvery.
+    private static bool Alive(ref DateTime aliveAt, ref bool alive)
     {
         var now = DateTime.UtcNow;
-        if (now - _aliveAt < AliveEvery) return _alive;
-        _aliveAt = now;
-        try
-        {
-            var processes = Process.GetProcessesByName("PhoneExperienceHost");
-            _alive = processes.Length > 0;
-            foreach (var process in processes) process.Dispose();
-        }
+        if (now - aliveAt < AliveEvery) return alive;
+        aliveAt = now;
+        try { alive = ProcessSnapshot.AnyRecent("PhoneExperienceHost.exe"); }
         // A lookup that fails says nothing about the phone; the card's own age still bounds the reading.
-        catch (Exception ex) when (ex is not OutOfMemoryException) { _alive = false; }
-        return _alive;
+        catch (Exception ex) when (ex is not OutOfMemoryException) { alive = false; }
+        return alive;
     }
 
-    // The newest card of the Phone Link package, wherever Windows put this version of it. Looking for it lists the
-    // packages folder on the timer's thread, so a look that finds nothing waits ScanEvery before the next: an app that is
-    // not installed will not appear within seconds. A forced read looks at once.
-    private string? CardPath(bool force)
+    // The newest card of the Phone Link package, wherever Windows put this version of it. A look that finds nothing waits
+    // ScanEvery before the next: an app that is not installed will not appear within seconds. A forced read looks at once.
+    private static string? CardPath(bool force, string? cached, ref DateTime scannedAt)
     {
-        if (_path is { } cached && File.Exists(cached)) return cached;
+        if (cached is not null && File.Exists(cached)) return cached;
         var now = DateTime.UtcNow;
-        if (!force && now - _scannedAt < ScanEvery) return null;
-        _scannedAt = now;
+        if (!force && now - scannedAt < ScanEvery) return null;
+        scannedAt = now;
         string? newest = null;
         DateTime newestAt = DateTime.MinValue;
         try
@@ -152,7 +195,7 @@ internal sealed class PhoneLinkBatteries(Dispatcher dispatcher, Action<DeviceSou
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
-        return _path = newest;
+        return newest;
     }
 
     // The device's key, steady across readings: its name's letters and digits, lower case ("phonelink:xiaomi13ultra").
@@ -163,5 +206,5 @@ internal sealed class PhoneLinkBatteries(Dispatcher dispatcher, Action<DeviceSou
         return "phonelink:" + (builder.Length > 0 ? builder.ToString() : "phone");
     }
 
-    public void Dispose() => _poll.Stop();
+    public void Dispose() { _generation++; _poll.Stop(); }
 }

@@ -1,11 +1,8 @@
-using System.Diagnostics;
 using System.Security.Principal;
 using BrimDeck.Core;
 using BrimDeck.Native;
 
-// Reads this machine's temperature sensors the way the system monitor does, without a driver or administrator rights. A machine
-// may lack any of them (no ACPI thermal zone, an adapter without a sensor, no solid-state drive), so the checks hold either way:
-// whatever is read is plausible, nothing reads as zero, and a missing sensor stays missing. What was read is printed.
+// Hardware temperature smoke checks (read-only): ACPI thermal zones, GPU adapter temperatures, and fixed drives / NVMe health log.
 internal static class TemperatureChecks
 {
     public static void Run(Action<string, bool> check)
@@ -15,116 +12,104 @@ internal static class TemperatureChecks
         Zones(check);
         using var pdh = new PdhQuery();
         Adapters(pdh, check);
-        Drives(check, elevated);
+        Drives(check);
     }
 
-    // The zones in a query of their own, as the sampler keeps them.
     private static void Zones(Action<string, bool> check)
     {
         using var pdh = new PdhQuery();
         var zones = new ThermalZones(pdh, () => { });
-        check("thermal zones: unknown until asked", zones.State == SensorState.Unknown);
-        var watch = Stopwatch.StartNew();
+        bool unknownBefore = zones.State == SensorState.Unknown;
         var cpu = zones.Sample(true, 0);
-        Console.WriteLine($"  thermal zones: added and collected in {watch.Elapsed.TotalMilliseconds:0.0} ms");
         Thread.Sleep(1100);
         cpu = zones.Sample(true, 1) ?? cpu;
-        Console.WriteLine(cpu is { } zone ? $"  CPU {zone.Celsius:0.0} °C from {zone.Zone}" : $"  CPU: no ACPI thermal zone gives a temperature on this machine ({zones.State})");
-        check("thermal zones: the processor's temperature is plausible or none", cpu is null || Temperatures.Plausible(cpu.Value.Celsius) is not null);
-        // A zone counts once it has moved (SteadyZones): until then, or for good on a machine whose zones hold still, it may stay Unknown.
-        check("thermal zones: found once a temperature is read", cpu is null ? zones.State != SensorState.Found : zones.State == SensorState.Found);
-        check("thermal zones: none once not wanted, and the counters leave the query", zones.Sample(false, 3) is null && pdh.Read(@"\Thermal Zone Information(*)\Temperature").Count == 0);
+        Console.WriteLine(cpu is { } zone ? $"  CPU {zone.Celsius:0.0} °C from {zone.Zone}" : $"  CPU: no ACPI thermal zone ({zones.State})");
+        check("thermal zones: starts Unknown, reports plausible temperature or non-Found state, and removes counters when unwanted",
+            unknownBefore && (cpu is null ? zones.State != SensorState.Found : Temperatures.Plausible(cpu.Value.Celsius) is not null && zones.State == SensorState.Found)
+            && zones.Sample(false, 3) is null && pdh.Read(@"\Thermal Zone Information(*)\Temperature").Count == 0);
     }
 
     private static void Adapters(PdhQuery pdh, Action<string, bool> check)
     {
-        // The adapters by the key the counters name them with, as GpuProvider finds them.
         const string Memory = @"\GPU Adapter Memory(*)\Dedicated Usage";
         pdh.Add(Memory); pdh.Collect();
         var keys = pdh.Read(Memory).Select(item => item.Instance).Select(instance => instance.IndexOf("_phys", StringComparison.Ordinal) is var end and > 0 ? instance[..end] : instance)
             .Where(key => AdapterLuid.Parse(key) is not null).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToList();
         using var temperatures = new GpuTemperatures(() => { });
-        // Named by their keys here; the sampler names them by the adapters' names.
         var names = keys.ToDictionary(key => key, key => key, StringComparer.OrdinalIgnoreCase);
         var found = new List<string>();
+        bool perAdapterOk = true;
         foreach (var key in keys)
         {
             var first = temperatures.Read(key, key, 0);
             var soon = temperatures.Read(key, key, 1);
             Console.WriteLine(first is { } celsius ? $"  GPU {key}: {celsius:0.0} °C" : $"  GPU {key}: no temperature");
-            check($"graphics adapter {key}: plausible or none", first is null || Temperatures.Plausible(first.Value) is not null);
-            check($"graphics adapter {key}: one without a temperature is not asked again at once", first is not null || soon is null);
+            perAdapterOk &= (first is null || Temperatures.Plausible(first.Value) is not null) && (first is not null || soon is null);
             if (first is not null) found.Add(key);
         }
+        bool fallbackOk = true;
         if (keys.Count > 0)
         {
-            // Whichever adapter is the busiest, the temperature comes from one with a sensor and stays with it.
             var readings = keys.Select(shown => temperatures.ReadFor(shown, keys, names, 2)).ToList();
-            check("graphics adapters: an adapter without a sensor does not take the temperature away", found.Count == 0
+            fallbackOk &= found.Count == 0
                 ? readings.All(reading => reading is null) && temperatures.State != SensorState.Found
-                : readings.All(reading => reading is { } r && found.Contains(r.Adapter)) && temperatures.State == SensorState.Found);
+                : readings.All(reading => reading is { } r && found.Contains(r.Adapter)) && temperatures.State == SensorState.Found;
             var without = keys.Except(found).ToList();
             if (found.Count > 0 && without.Count > 0)
-                check("graphics adapters: the adapter that last gave one keeps it", without.All(shown => temperatures.ReadFor(shown, keys, names, 3)?.Adapter == temperatures.ReadFor(without[0], keys, names, 3)?.Adapter));
+                fallbackOk &= without.All(shown => temperatures.ReadFor(shown, keys, names, 3)?.Adapter == temperatures.ReadFor(without[0], keys, names, 3)?.Adapter);
+            // Powered-down discrete adapters are never queried for another adapter's sake.
+            fallbackOk &= without.All(w => temperatures.ReadFor(w, [w], names, 10) is null);
         }
-        // An adapter not in use is never asked for another's sake: shown alone, an adapter without a sensor reads nothing even
-        // after another gave a temperature, so a powered-down dedicated adapter is left asleep.
-        foreach (var without in keys.Except(found))
-            check($"graphics adapter {without}: an idle adapter is not asked for its sake", temperatures.ReadFor(without, [without], names, 10) is null);
-        check("graphics adapters: an unknown key reads nothing", temperatures.Read("luid_0x7FFFFFFF_0x7FFFFFFF", "unknown", 0) is null && temperatures.Read("not an adapter", "unknown", 0) is null);
+        check("graphics adapters: plausible readings, backoff on missing sensors, sticky fallback, idle isolation, and unknown-key rejection",
+            perAdapterOk && fallbackOk
+            && temperatures.Read("luid_0x7FFFFFFF_0x7FFFFFFF", "unknown", 0) is null && temperatures.Read("not an adapter", "unknown", 0) is null);
         Console.WriteLine($"  {keys.Count} adapter(s) listed, {found.Count} with a temperature");
     }
 
-    private static void Drives(Action<string, bool> check, bool elevated)
+    private static void Drives(Action<string, bool> check)
     {
-        var watch = Stopwatch.StartNew();
         var volumes = StorageReader.Volumes();
-        Console.WriteLine($"  {volumes.Count} fixed volume(s), listed in {watch.Elapsed.TotalMilliseconds:0} ms");
         foreach (var (volume, disk) in volumes)
             Console.WriteLine($"  Volume {volume.Letter} \"{volume.Label}\": {volume.Used / 1073741824d:0.0} / {volume.Total / 1073741824d:0.0} GB on drive {disk?.ToString() ?? "?"}");
-        check("volumes: each has a letter and a size, its free space within it", volumes.All(item => item.Volume.Letter.EndsWith(':') && item.Volume.Total > 0 && item.Volume.Free <= item.Volume.Total));
+        check("volumes: each fixed volume has valid letter and free <= total",
+            volumes.All(item => item.Volume.Letter.EndsWith(':') && item.Volume.Total > 0 && item.Volume.Free <= item.Volume.Total));
 
-        // The sampler's reader never waits for the drives: its first sample is empty, and the readings follow on the thread pool.
-        // The checks wait for that reading itself, however long the drives take.
         var reader = new StorageReader();
-        check("drives: unknown until read", reader.Drives == SensorState.Unknown && reader.Temperatures == SensorState.Unknown && reader.Count == -1);
-        check("drives: the first sample does not wait for the drives", reader.Sample(0, true).Count == 0);
+        bool asyncFirst = reader.Drives == SensorState.Unknown && reader.Temperatures == SensorState.Unknown && reader.Count == -1 && reader.Sample(0, true).Count == 0;
         reader.Pending.Wait();
         var drives = reader.Sample(1, true);
         foreach (var drive in drives)
             Console.WriteLine($"  Drive {drive.Number} {drive.Model}: {drive.Letters}, {drive.Used / 1073741824d:0.0} / {drive.Total / 1073741824d:0.0} GB"
-                + (drive.Temperature is { } heat ? $", {heat.Celsius:0} °C (warning {heat.Warning?.ToString() ?? "-"}, critical {heat.Critical?.ToString() ?? "-"})" : ", no temperature"));
-        check("drives: counted and known", reader.Count == Storage.VolumeCount(drives) && reader.Drives == (drives.Count > 0 ? SensorState.Found : SensorState.None));
-        check("drives: each volume on one drive only, the drive's volumes in letter order",
-            drives.SelectMany(drive => drive.Volumes).Select(volume => volume.Letter).Distinct(StringComparer.OrdinalIgnoreCase).Count() == drives.Sum(drive => drive.Volumes.Count)
-            && drives.All(drive => drive.Volumes.Select(volume => volume.Letter).SequenceEqual(drive.Volumes.Select(volume => volume.Letter).Order(StringComparer.OrdinalIgnoreCase))));
+                + (drive.Temperature is { } heat ? $", {heat.Celsius:0} °C" : ", no temperature"));
         var placed = volumes.Where(item => item.Disk is not null && item.Volume.Total >= Storage.SmallestVolume).ToList();
-        check("drives: a listed volume sits on the drive its extents name", drives.All(drive => drive.Number < 0
-            || drive.Volumes.All(volume => placed.Any(item => item.Volume.Letter == volume.Letter && item.Disk == drive.Number))));
-        check("drives: small volumes are left out", drives.SelectMany(drive => drive.Volumes).All(volume => volume.Total >= Storage.SmallestVolume));
-        check("drives: the Windows drive is among them", drives.Count == 0 || Storage.System(drives, Storage.WindowsLetter)?.Volumes.Any(volume => volume.Letter.Equals(Storage.WindowsLetter, StringComparison.OrdinalIgnoreCase)) == true);
-        check("drives: temperatures plausible, in order, and their drive's own", drives.All(drive => drive.Temperature is not { } heat
-            || Temperatures.Plausible(heat.Celsius) is not null && heat.Number == drive.Number && (heat.Warning is not { } w || heat.Critical is not { } c || w <= c)));
-        // The health log stands in where the temperature property gives none; where both give one, they agree.
-        foreach (var drive in drives.Where(drive => drive.Number >= 0 && drive.Temperature is not null))
+        check("drives: async first sample, accurate physical grouping/order, size floor, and Windows drive inclusion",
+            asyncFirst && reader.Count == drives.Count && reader.Drives == (drives.Count > 0 ? SensorState.Found : SensorState.None)
+            && drives.SelectMany(d => d.Volumes).Select(v => v.Letter).Distinct(StringComparer.OrdinalIgnoreCase).Count() == drives.Sum(d => d.Volumes.Count)
+            && drives.All(d => d.Volumes.Select(v => v.Letter).SequenceEqual(d.Volumes.Select(v => v.Letter).Order(StringComparer.OrdinalIgnoreCase)))
+            && drives.All(d => d.Number < 0 || d.Volumes.All(v => placed.Any(p => p.Volume.Letter == v.Letter && p.Disk == d.Number)))
+            && drives.SelectMany(d => d.Volumes).All(v => v.Total >= Storage.SmallestVolume)
+            && (drives.Count == 0 || Storage.System(drives, Storage.WindowsLetter)?.Volumes.Any(v => v.Letter.Equals(Storage.WindowsLetter, StringComparison.OrdinalIgnoreCase)) == true));
+
+        // Regression #151: NVMe health log fallback agrees with temperature property where both exist.
+        bool healthAgree = drives.Where(d => d.Number >= 0 && d.Temperature is not null).All(d =>
         {
-            var logged = StorageReader.HealthLog(drive.Number);
-            Console.WriteLine($"  Drive {drive.Number} health log: {logged?.ToString("0") ?? "none"} °C");
-            check($"drives: drive {drive.Number}'s health log agrees with its temperature property", logged is not { } c || Math.Abs(c - drive.Temperature!.Celsius) <= 3);
-        }
-        check("drives: temperatures known once read",reader.Temperatures == (drives.Any(drive => drive.Temperature is not null) ? SensorState.Found : SensorState.None));
-        if (drives.Count > 0 && !elevated) check("drives: read without administrator rights", true);
-        check("drives: without temperatures asked for, the same drives without them", reader.Sample(2, false) is var plain
-            && plain.Count == drives.Count && plain.All(drive => drive.Temperature is null));
-        check("drives: temperatures older than twice their interval are not shown", reader.Sample(1e9, true).All(drive => drive.Temperature is null));
+            var logged = StorageReader.HealthLog(d.Number);
+            Console.WriteLine($"  Drive {d.Number} health log: {logged?.ToString("0") ?? "none"} °C");
+            return logged is not { } c || Math.Abs(c - d.Temperature!.Celsius) <= 3;
+        });
+        check("drives: temperatures plausible/ordered, NVMe health log agrees, and state reflects findings",
+            drives.All(d => d.Temperature is not { } h || Temperatures.Plausible(h.Celsius) is not null && h.Number == d.Number && (h.Warning is not { } w || h.Critical is not { } c || w <= c))
+            && healthAgree && reader.Temperatures == (drives.Any(d => d.Temperature is not null) ? SensorState.Found : SensorState.None));
+
+        bool plainOff = reader.Sample(2, false) is var plain && plain.Count == drives.Count && plain.All(d => d.Temperature is null);
+        bool staleDropped = reader.Sample(1e9, true).All(d => d.Temperature is null);
         reader.Pending.Wait();
         reader.Rest();
-        check("drives: the readings stay while the sampler pauses", reader.Sample(3, true).Count == drives.Count);
+        bool pausedKept = reader.Sample(3, true).Count == drives.Count;
         reader.Pending.Wait();
-        check("drives: read again on the next sample after a pause", reader.Sample(4, true).Count == drives.Count);
-        var early = new StorageReader();
-        early.Start(true); early.Start(true);
-        early.Pending.Wait();
-        check("drives: started early, one reading at a time", early.Sample(0, true).Count == drives.Count);
+        bool resumed = reader.Sample(4, true).Count == drives.Count;
+        var early = new StorageReader(); early.Start(true); early.Start(true); early.Pending.Wait();
+        check("drives: temperature toggle, stale expiry, Rest/resume lifecycle, and deduplicated early Start",
+            plainOff && staleDropped && pausedKept && resumed && early.Sample(0, true).Count == drives.Count);
     }
 }

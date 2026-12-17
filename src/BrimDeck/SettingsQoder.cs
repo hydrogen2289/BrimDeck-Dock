@@ -30,10 +30,9 @@ public sealed partial class SettingsWindow
         var caption = TextLine(title, 12, TextSecondary);
         var heading = new HelpHeading(caption, SmallHelp(title, () => help)) { Margin = new Thickness(16, 0, 16, 0), MinWidth = 52, VerticalAlignment = VerticalAlignment.Center };
         line.Children.Add(heading);
-        var dot = new Ellipse { Width = 7, Height = 7, Margin = new Thickness(0, 1, 6, 0), VerticalAlignment = VerticalAlignment.Center };
-        var state = TextLine("", 12.5, TextPrimary); state.VerticalAlignment = VerticalAlignment.Center;
-        var shown = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
-        shown.Children.Add(dot); shown.Children.Add(state);
+        var dot = new Ellipse { Width = 7, Height = 7 };
+        var state = TextLine("", 12.5, TextPrimary);
+        var shown = new MarkedLine(dot, state, 6) { Margin = new Thickness(0, 0, 12, 0) };
         Grid.SetColumn(shown, 1); line.Children.Add(shown);
         var toggle = ActionButton("", () => { }); toggle.Style = (Style)FindResource("SettingsOutlineButton"); toggle.Height = 34; toggle.VerticalAlignment = VerticalAlignment.Center;
         AutomationProperties.SetAutomationId(toggle, "qoder-tokens-" + (edition.China ? "cn" : "global"));

@@ -30,15 +30,16 @@ public partial class App
     {
         if (_hotkeys is not null) return;
         _hotkeys = new GlobalHotkeys();
-        _hotkeys.Pressed += HotkeyPressed;
+        _hotkeys.Pressed += HotkeyPressed; _hotkeys.WatchedKeyDown += HoldKeyDown;
         ApplyHotkeys();
     }
 
     // Registers the hotkeys saved in the settings. Unchanged texts that are already active are left alone; any other one is
     // tried again, so a combination another program has since released becomes active on the next save.
+    // The notices hotkey is registered only while dynamic notices are on.
     public void ApplyHotkeys()
     {
-        var texts = Enum.GetValues<HotkeyKind>().ToDictionary(kind => kind, Settings.Hotkey);
+        var texts = Enum.GetValues<HotkeyKind>().ToDictionary(kind => kind, kind => kind == HotkeyKind.Notices && !Settings.NoticesEnabled ? "" : Settings.Hotkey(kind));
         bool unchanged = texts.All(pair => _hotkeyTexts.TryGetValue(pair.Key, out var text) && text == pair.Value)
             && _hotkeyStatus.Values.All(status => status is HotkeyStatus.Active or HotkeyStatus.Unset);
         _hotkeyTexts = texts;
@@ -52,6 +53,7 @@ public partial class App
     {
         if (_hotkeySuspensions++ > 0 || _hotkeys is null) return;
         foreach (var kind in Enum.GetValues<HotkeyKind>()) _hotkeys.Unregister(kind);
+        StopHoldClickThrough();
     }
 
     public void ResumeHotkeys()
@@ -62,8 +64,9 @@ public partial class App
 
     internal void DisposeHotkeys()
     {
+        StopHoldClickThrough();
         if (_hotkeys is null) return;
-        _hotkeys.Pressed -= HotkeyPressed; _hotkeys.Dispose(); _hotkeys = null;
+        _hotkeys.Pressed -= HotkeyPressed; _hotkeys.WatchedKeyDown -= HoldKeyDown; _hotkeys.Dispose(); _hotkeys = null;
     }
 
     // Hides every panel, or shows them again. An open panel closes first.
@@ -81,6 +84,8 @@ public partial class App
     {
         var settings = Settings.Copy();
         settings.ClickThrough = !settings.ClickThrough;
+        // The user's choice stays when a rule that turned it on stops holding.
+        settings.ClickThroughByRule = false;
         UpdateSettings(settings);
         _settingsWindow?.ClickThroughChanged();
     }
@@ -142,6 +147,14 @@ public partial class App
         target.OpenFromHotkey(page);
     }
 
+    // A notice on screen opens its details for the keyboard; otherwise the panel under the pointer opens on the notice history.
+    private void NoticesFromHotkey()
+    {
+        if (!Settings.NoticesEnabled) return;
+        foreach (var deck in Decks) if (deck.NoticeKeyboard()) return;
+        DeckUnderPointer().OpenNoticesPage();
+    }
+
     // Resizes the open panel, or the collapsed surface on the monitor under the pointer (KeyboardResize).
     public void ResizeFromHotkey(int arrow)
     {
@@ -153,6 +166,7 @@ public partial class App
     {
         // Everything is released first, so a combination one hotkey gives up is free for another this time round.
         foreach (var kind in Enum.GetValues<HotkeyKind>()) _hotkeys?.Unregister(kind);
+        StopHoldClickThrough(); _holdVk = 0;
         var plans = HotkeyText.Plan(kind => _hotkeyTexts.GetValueOrDefault(kind), HotkeyGesture.IsKeyName);
         foreach (var kind in HotkeyText.Priority)
         {
@@ -164,9 +178,17 @@ public partial class App
 
     private HotkeyStatus Register(HotkeyKind kind, string text, int slot, bool repeat)
     {
-        HotkeyGesture.TryParse(text, out var modifiers, out var key);
-        return !HotkeyGesture.ToNative(modifiers, key, out uint fs, out uint vk, repeat) ? HotkeyStatus.Invalid
-            : _hotkeys is null || _hotkeySuspensions > 0 ? HotkeyStatus.Active : _hotkeys.Register(kind, fs, vk, slot);
+        bool bare = HotkeyText.AllowsBareKey(kind);
+        if (!HotkeyGesture.TryParse(text, out var modifiers, out var key, bare)
+            || !HotkeyGesture.ToNative(modifiers, key, out uint fs, out uint vk, repeat, bare))
+            return HotkeyStatus.Invalid;
+        if (kind == HotkeyKind.HoldClickThrough)
+        {
+            _holdVk = (int)vk;
+            // A single key such as Esc or CapsLock is watched, so the program in use still receives it.
+            if (WatchesKey(modifiers, key)) return WatchHoldKey((int)vk);
+        }
+        return _hotkeys is null || _hotkeySuspensions > 0 ? HotkeyStatus.Active : _hotkeys.Register(kind, fs, vk, slot);
     }
 
     // An arrow shortcut's four combinations, each repeating while its key is held. It is active only when all four are; one
@@ -191,12 +213,15 @@ public partial class App
             case HotkeyKind.Resize: ResizeFromHotkey(slot); break;
             case HotkeyKind.Move: DeckUnderPointer().MoveFromKeyboard(slot); break;
             case HotkeyKind.ClickThrough: ToggleClickThrough(); break;
+            case HotkeyKind.HoldClickThrough: BeginHoldPassThrough(); break;
             case HotkeyKind.OpenSettings: ToggleSettingsFromHotkey(); break;
             case >= HotkeyKind.Page1 and <= HotkeyKind.Page10: OpenPageFromHotkey(kind - HotkeyKind.Page1); break;
             case HotkeyKind.Refresh: Deck.SyncNow(); break;
             case HotkeyKind.CycleStyle: CycleCompactStyle(); break;
             case HotkeyKind.LineStyle: ToggleLineStyle(); break;
             case HotkeyKind.NextProfile: NextProfile(); break;
+            case HotkeyKind.Notices: NoticesFromHotkey(); break;
+            case HotkeyKind.ReleaseMemory: ReleaseMemoryNow(); break;
         }
     }
 }

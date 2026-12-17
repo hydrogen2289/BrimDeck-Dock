@@ -1,5 +1,7 @@
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Security;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
@@ -71,6 +73,45 @@ internal static class WeTypeFileStream
     private const int BlockSize = 2 * 1024 * 1024;
     private const int Wxp2pBlockSize = 256 * 1024;
 
+    internal static bool VerifyPeerChain(X509Certificate2 leaf, byte[] authorityDer, string ekuOid, string? serverName = null, Action<string>? trace = null)
+    {
+        using var ca = X509CertificateLoader.LoadCertificate(authorityDer);
+        using var chain = new X509Chain();
+        chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+        chain.ChainPolicy.CustomTrustStore.Add(ca);
+        chain.ChainPolicy.ApplicationPolicy.Add(new Oid(ekuOid));
+        chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+        chain.ChainPolicy.DisableCertificateDownloads = true;
+        bool trusted = chain.Build(leaf);
+        bool matches = string.IsNullOrEmpty(serverName) || leaf.MatchesHostname(serverName);
+        trace?.Invoke($"Peer certificate: trusted={trusted}, name matches={matches}.");
+        return trusted && matches;
+    }
+
+    internal static string[] LocalTransferAddresses(bool prioritizeWifi = false)
+    {
+        IEnumerable<NetworkInterface> interfaces = NetworkInterface.GetAllNetworkInterfaces()
+            .Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType != NetworkInterfaceType.Loopback);
+        if (prioritizeWifi)
+            interfaces = interfaces.OrderByDescending(n => n.NetworkInterfaceType == NetworkInterfaceType.Wireless80211)
+                .ThenByDescending(n => n.GetIPProperties().GatewayAddresses.Count != 0);
+        return interfaces
+            .SelectMany(n => n.GetIPProperties().UnicastAddresses).Select(a => a.Address)
+            .Where(a => !IPAddress.IsLoopback(a) && (a.AddressFamily == AddressFamily.InterNetwork ||
+                Socket.OSSupportsIPv6 && a.AddressFamily == AddressFamily.InterNetworkV6 && !a.IsIPv6LinkLocal && !a.IsIPv6Multicast))
+            .Select(a => a.ToString()).Distinct().Take(32).ToArray();
+    }
+
+    internal static async Task<string> HashFileAsync(FileStream source, byte[] buffer, CancellationToken ct)
+    {
+        using var hash = Hasher.New();
+        int count;
+        while ((count = await source.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+            hash.Update(buffer.AsSpan(0, count));
+        source.Position = 0;
+        return Convert.ToHexStringLower(hash.Finalize().AsSpan());
+    }
+
     internal static async Task<GrpcChannel> ConnectAsync(WeTypeTransferCertificate identity, WeTypeWire peer, CancellationToken ct, Action<string>? trace = null)
     {
         using var authority = X509Certificate2.CreateFromPem(peer.GetText(2));
@@ -91,20 +132,7 @@ internal static class WeTypeFileStream
                 LocalCertificateSelectionCallback = (_, _, _, _, _) => identity.Client,
                 ClientCertificates = new X509CertificateCollection { identity.Client },
                 RemoteCertificateValidationCallback = (_, cert, _, _) =>
-                {
-                    if (cert is not X509Certificate2 leaf) return false;
-                    using var ca = X509CertificateLoader.LoadCertificate(authorityDer);
-                    using var chain = new X509Chain();
-                    chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
-                    chain.ChainPolicy.CustomTrustStore.Add(ca);
-                    chain.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1"));
-                    chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-                    chain.ChainPolicy.DisableCertificateDownloads = true;
-                    bool trusted = chain.Build(leaf);
-                    bool matches = string.IsNullOrEmpty(serverName) || leaf.MatchesHostname(serverName);
-                    trace?.Invoke($"Peer certificate: trusted={trusted}, name matches={matches}.");
-                    return trusted && matches;
-                }
+                    cert is X509Certificate2 leaf && VerifyPeerChain(leaf, authorityDer, "1.3.6.1.5.5.7.3.1", serverName, trace)
             }};
             var channel = GrpcChannel.ForAddress(new UriBuilder("https", address.ToString(), port).Uri,
                 new GrpcChannelOptions { HttpHandler = string.IsNullOrEmpty(serverName) ? handler : new PeerAuthorityHandler(serverName, handler), DisposeHttpClient = true, MaxReceiveMessageSize = MaxFrameSize });
@@ -156,11 +184,8 @@ internal static class WeTypeFileStream
             string name = Path.GetFileName(path);
             long length = source.Length;
             progress.Report(new(name, 0, length));
-            using var hash = Hasher.New();
+            string id = await HashFileAsync(source, buffer, ct).ConfigureAwait(false);
             int count;
-            while ((count = await source.ReadAsync(buffer, ct)) > 0) hash.Update(buffer.AsSpan(0, count));
-            string id = Convert.ToHexStringLower(hash.Finalize().AsSpan());
-            source.Position = 0;
             var file = new WeTypeWire().Text(1, id).Text(2, name).Number(3, (ulong)length);
             await request.WriteAsync(Action(1, file).Number(6, sequence++), ct);
             // Each file has one data sequence. Offsets distinguish its chunks.
@@ -338,11 +363,8 @@ internal static class WeTypeFileStream
                     string name = Path.GetFileName(path);
                     long length = source.Length;
                     progress.Report(new(name, 0, length));
-                    using var hash = Hasher.New();
+                    string id = await HashFileAsync(source, buffer, ct).ConfigureAwait(false);
                     int count;
-                    while ((count = await source.ReadAsync(buffer, ct)) > 0) hash.Update(buffer.AsSpan(0, count));
-                    string id = Convert.ToHexStringLower(hash.Finalize().AsSpan());
-                    source.Position = 0;
                     Volatile.Write(ref currentId, id);
                     Interlocked.Exchange(ref rangeAcked, -1);
 

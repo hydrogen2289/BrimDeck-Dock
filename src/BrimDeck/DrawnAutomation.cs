@@ -152,3 +152,18 @@ internal sealed class DrawnPartPeer(DrawnPeer owner) : AutomationPeer, IInvokePr
         if (Part.Invoke is { } invoke) Element.Dispatcher.BeginInvoke(invoke);
     }
 }
+
+// A window's name as UI Automation reads it: its title. WPF's own window peer reads the title back from the window handle
+// (GetWindowText, a message the window sends itself) each time it is asked, and once any client listens for changes WPF asks after
+// every layout pass, for every open window; an animating panel lays out dozens of times a second. The text it reads is the one
+// WPF wrote from Title, so this peer answers with Title, or with a name set explicitly, and the client receives the same name.
+internal sealed class TitledWindowPeer(Window owner) : WindowAutomationPeer(owner)
+{
+    protected override string GetNameCore()
+    {
+        if (AutomationProperties.GetName(Owner) is { Length: > 0 } name) return name;
+        var window = (Window)Owner;
+        // Like WPF's: no name while the window has no handle, before it is shown and after it is closed.
+        return new System.Windows.Interop.WindowInteropHelper(window).Handle == IntPtr.Zero ? "" : window.Title ?? "";
+    }
+}

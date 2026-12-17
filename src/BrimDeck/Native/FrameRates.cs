@@ -54,7 +54,9 @@ internal sealed class FrameRates : IDisposable
     // 0.2 s, 0.3 s at most); one that comes later still counts, in the next reading.
     private const long Kernel = -1;
     private const double Lag = 0.4;
-    private static readonly TimeSpan FlushEvery = TimeSpan.FromMilliseconds(100);
+    private static readonly TimeSpan FlushEvery = TimeSpan.FromMilliseconds(250);
+    private readonly object _flushLock = new();
+    private IntPtr _flushProps;
     private Timer? _flusher;
     private const int MostEvents = 200_000;
     private List<(long Time, int Pid, long Chain)> _events = [];
@@ -253,15 +255,8 @@ internal sealed class FrameRates : IDisposable
 
     // The desktop (the shell's window, or the windows behind the icons) and the taskbars, whose process (explorer) presents only a
     // few frames of its own.
-    private static bool IsDesktop(IntPtr window)
-    {
-        if (window == IntPtr.Zero) return false;
-        if (window == GetShellWindow()) return true;
-        return ClassName(window, stackalloc char[64]) is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd";
-    }
-    // The window's class name, read into the caller's buffer.
-    private static ReadOnlySpan<char> ClassName(IntPtr window, Span<char> buffer) =>
-        buffer[..Math.Max(0, GetClassNameW(window, ref Unsafe.As<char, ushort>(ref MemoryMarshal.GetReference(buffer)), buffer.Length))];
+    private static bool IsDesktop(IntPtr window) => window != IntPtr.Zero && (window == GetShellWindow() || WindowsHost.IsShell(window));
+    private static ReadOnlySpan<char> ClassName(IntPtr window, Span<char> buffer) => WindowsHost.ClassName(window, buffer);
 
     // The process that draws a window: its own, except for a UWP app (Settings, Calculator), whose window is ApplicationFrameHost's
     // frame around the app's own window (a CoreWindow child of another process); the frame draws only its title bar.
@@ -373,7 +368,18 @@ internal sealed class FrameRates : IDisposable
         ulong trace = _trace;
         _reader = new Thread(() => ProcessTrace([trace], 1, IntPtr.Zero, IntPtr.Zero)) { IsBackground = true, Name = "BrimDeck frame events" };
         _reader.Start();
-        _flusher = new Timer(_ => Control(0, Session, 3 /* EVENT_TRACE_CONTROL_FLUSH */), null, FlushEvery, FlushEvery);
+        lock (_flushLock) _flushProps = Properties();
+        _flusher = new Timer(_ => FlushTrace(), null, FlushEvery, FlushEvery);
+    }
+
+    private void FlushTrace()
+    {
+        lock (_flushLock)
+        {
+            if (_flushProps == IntPtr.Zero) return;
+            ResetProperties(_flushProps);
+            ControlTraceW(0, Session, _flushProps, 3 /* EVENT_TRACE_CONTROL_FLUSH */);
+        }
     }
 
     private void StopTrace()
@@ -385,6 +391,10 @@ internal sealed class FrameRates : IDisposable
         // Not joined: its thread may be waiting for the lock held here to count an event, and it ends once the session is closed.
         _reader = null;
         _flusher?.Dispose(); _flusher = null;
+        lock (_flushLock)
+        {
+            if (_flushProps != IntPtr.Zero) { Marshal.FreeHGlobal(_flushProps); _flushProps = IntPtr.Zero; }
+        }
         if (_loggerName != IntPtr.Zero) { Marshal.FreeHGlobal(_loggerName); _loggerName = IntPtr.Zero; }
         _events = []; _drained = [];
     }
@@ -432,11 +442,17 @@ internal sealed class FrameRates : IDisposable
     // Wnode.ClientContext at 40 (1: the performance counter), Wnode.Flags at 44 (WNODE_FLAG_TRACED_GUID), BufferSize in KB at 48,
     // MinimumBuffers at 52, MaximumBuffers at 56, LogFileMode at 64 (EVENT_TRACE_REAL_TIME_MODE), FlushTimer in seconds at 68,
     // LoggerNameOffset at 116.
+    private const int PropertiesSize = 120 + 512;
     private static IntPtr Properties()
     {
-        int size = 120 + 512;
-        IntPtr p = Zeroed(size);
-        Marshal.WriteInt32(p, 0, size);
+        IntPtr p = Marshal.AllocHGlobal(PropertiesSize);
+        ResetProperties(p);
+        return p;
+    }
+    private static void ResetProperties(IntPtr p)
+    {
+        Marshal.Copy(Zeros, 0, p, PropertiesSize);
+        Marshal.WriteInt32(p, 0, PropertiesSize);
         Marshal.WriteInt32(p, 40, 1);
         Marshal.WriteInt32(p, 44, 0x20000);
         Marshal.WriteInt32(p, 48, 16);
@@ -445,7 +461,6 @@ internal sealed class FrameRates : IDisposable
         Marshal.WriteInt32(p, 64, 0x100);
         Marshal.WriteInt32(p, 68, 1);
         Marshal.WriteInt32(p, 116, 120);
-        return p;
     }
 
     // A provider with only these events (EVENT_FILTER_TYPE_EVENT_ID, filtered in) at the information level, through
@@ -523,8 +538,6 @@ internal sealed class FrameRates : IDisposable
     [DllImport("advapi32.dll")] private static extern uint QueryAllTracesW([In] IntPtr[] properties, uint count, out uint loggers);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern IntPtr GetShellWindow();
-    // ushort: a char is not blittable to DllImport, which would copy a single ANSI byte.
-    [DllImport("user32.dll")] private static extern int GetClassNameW(IntPtr window, ref ushort name, int length);
     [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr window);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
     [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr window, uint flags);

@@ -10,11 +10,16 @@ namespace BrimDeck.Native;
 // Only while the page or the collapsed reading shows (DeviceDemand.Watch): the reports carry no event, so they are read when
 // a controller arrives and every 15 seconds (DevicePolling.Ask). A controller that is also a connected Bluetooth device merges with that entry by
 // its vendor and product (DeviceRoster). A Flydigi pad's placeholder report gives no level (the pads read over HID are left to
-// that read); the Xbox 360 wireless receiver's controllers, which give no report there, are read through XInput.
+// that read); the Xbox 360 wireless receiver's controllers, which give no report there, are read through XInput. A controller
+// read before is asked on the timer only once it has been played since it was last asked (DeviceUse), when it can be told
+// apart: the only controller with its ids that Windows' raw input lists (DeviceUse.PadWith).
 internal sealed class GamingBatteries(Dispatcher dispatcher, Action<DeviceSource, IReadOnlyList<DeviceBattery>> report) : IDeviceSource
 {
     private DispatcherTimer? _poll;
-    private bool _running;
+    private bool _running, _reading, _rerun, _rerunAtOnce;
+    // The last readings reported, by key: what a controller left alone shows.
+    private Dictionary<string, DeviceBattery> _shown = [];
+    private int _generation;
     // Read at once when it starts; listening only, it reads nothing.
     public bool Listed => true;
 
@@ -29,15 +34,19 @@ internal sealed class GamingBatteries(Dispatcher dispatcher, Action<DeviceSource
             RawGameController.RawGameControllerRemoved += Changed;
         }
         catch { }
-        _poll ??= new DispatcherTimer(DispatcherPriority.Background, dispatcher) { Interval = DevicePolling.Ask };
-        _poll.Tick -= Tick; _poll.Tick += Tick; _poll.Start();
-        Read();
+        _poll ??= DevicePolling.Ask.Timer(dispatcher, () => Read(atOnce: false));
+        _poll.Start();
+        Read(atOnce: true);
     }
 
     public void Stop()
     {
         if (!_running) return;
+        _generation++;
         _running = false;
+        _reading = false;
+        _rerun = _rerunAtOnce = false;
+        _shown = [];
         try
         {
             RawGameController.RawGameControllerAdded -= Changed;
@@ -48,12 +57,33 @@ internal sealed class GamingBatteries(Dispatcher dispatcher, Action<DeviceSource
         report(DeviceSource.Gaming, []);
     }
 
-    public void Refresh() { if (_running) Read(); }
-    public void ReadNow() => Refresh();
-    private void Tick(object? sender, EventArgs e) => Read();
-    private void Changed(object? sender, RawGameController controller) => dispatcher.BeginInvoke(DispatcherPriority.Background, () => { if (_running) Read(); });
+    public void Refresh() { if (_running) Read(atOnce: false); }
+    public void ReadNow(bool woke) { if (_running) Read(atOnce: woke); }
+    private void Changed(object? sender, RawGameController controller) => dispatcher.BeginInvoke(DispatcherPriority.Background, () => { if (_running) Read(atOnce: true); });
 
-    private void Read()
+    // atOnce: every controller whatever its use (one came or went, the computer woke).
+    private void Read(bool atOnce)
+    {
+        if (!_running) return;
+        if (_reading) { _rerun = true; _rerunAtOnce |= atOnce; return; }
+        _reading = true;
+        int generation = _generation;
+        var shown = _shown;
+        _ = Task.Run(() =>
+        {
+            var devices = ReadBackground(shown, atOnce);
+            dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+            {
+                _reading = false;
+                if (generation != _generation || !_running) return;
+                _shown = devices.GroupBy(device => device.Key).ToDictionary(group => group.Key, group => group.First());
+                report(DeviceSource.Gaming, devices);
+                if (_rerun) { bool again = _rerunAtOnce; _rerun = _rerunAtOnce = false; Read(again); }
+            });
+        });
+    }
+
+    private static List<DeviceBattery> ReadBackground(IReadOnlyDictionary<string, DeviceBattery> shown, bool atOnce)
     {
         var devices = new List<DeviceBattery>();
         bool any = false;
@@ -63,6 +93,14 @@ internal sealed class GamingBatteries(Dispatcher dispatcher, Action<DeviceSource
             {
                 any = true;
                 if (!controller.IsWireless) continue;
+                string key = "gip:" + (controller.NonRoamableId ?? Devices.Hardware(controller.HardwareVendorId, controller.HardwareProductId));
+                // Read before and not played since it was last asked: its reading stands, nothing is asked.
+                if (shown.TryGetValue(key, out var standing))
+                {
+                    string? pad = DeviceUse.PadWith(controller.HardwareVendorId, controller.HardwareProductId);
+                    if (atOnce) DeviceUse.Asked(pad, InputFrom.Pad, "gaming");
+                    else if (!DeviceUse.Due(pad, InputFrom.Pad, "gaming")) { devices.Add(standing); continue; }
+                }
                 var battery = controller.TryGetBatteryReport();
                 if (battery is null || battery.Status == Windows.System.Power.BatteryStatus.NotPresent) continue;
                 // A Flydigi pad's report is a constant placeholder (Flydigi.WindowsPlaceholder): a pad the Flydigi family reads over
@@ -76,7 +114,7 @@ internal sealed class GamingBatteries(Dispatcher dispatcher, Action<DeviceSource
                     ? Devices.Clamp((int)Math.Round(remaining * 100.0 / full)) : null;
                 string hardware = Devices.Hardware(controller.HardwareVendorId, controller.HardwareProductId);
                 string name = controller.DisplayName is { Length: > 0 } display ? display : Loc.T("游戏手柄", "Game controller");
-                devices.Add(new DeviceBattery("gip:" + (controller.NonRoamableId ?? hardware), name, DeviceKind.Controller, DeviceSource.Gaming, percent)
+                devices.Add(new DeviceBattery(key, name, DeviceKind.Controller, DeviceSource.Gaming, percent)
                 {
                     Charging = battery.Status == Windows.System.Power.BatteryStatus.Charging, Hardware = hardware
                 });
@@ -88,7 +126,7 @@ internal sealed class GamingBatteries(Dispatcher dispatcher, Action<DeviceSource
         string receiver = Devices.Hardware(XInputBattery.Microsoft, XInputBattery.Receiver360);
         if (any && !devices.Any(device => device.Hardware == receiver))
             try { devices.AddRange(XInput.Receiver360(receiver)); } catch { }
-        report(DeviceSource.Gaming, devices);
+        return devices;
     }
 
     // The product strings of the USB HID collections with these ids, joined, or null: Windows.Gaming.Input's DisplayName for a pad

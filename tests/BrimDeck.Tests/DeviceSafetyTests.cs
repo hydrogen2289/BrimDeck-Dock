@@ -45,8 +45,8 @@ static class DeviceSafetyTests
     {
         int[] pages = [0xFF00, 0xFF01, 0xFF02, 0xFF04, 0xFF05, 0xFF0B, 0xFF1C, 0xFFA0, 0x01, 0x0C];
         // Every vendor and product of the three shared ids, on every page a protocol here uses: none is sent to, but the products
-        // verified for a frame (Dongles.CompxFramed, Dongles.NinjutsoProducts), and those only on their own collection.
-        bool Verified(int vendor, int product) => Dongles.IsCompxFramed(vendor, product) || Dongles.IsCompxOfficial(vendor, product) || vendor == Dongles.NordicVendor && Dongles.NinjutsoProducts.Contains(product)
+        // verified for a frame (Dongles.CompxFramed, Dongles.IsNordic), and those only on their own collection.
+        bool Verified(int vendor, int product) => Dongles.IsCompxFramed(vendor, product) || Dongles.IsCompxOfficial(vendor, product) || vendor == Dongles.NordicVendor && Dongles.IsNordic(product)
             || vendor == Dongles.AulaVendor && product == Dongles.AulaF87Pro;
         bool shared = true;
         foreach (int vendor in new[] { 0x3554, 0x1915, 0x0BDA })

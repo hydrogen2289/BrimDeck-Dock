@@ -129,18 +129,18 @@ public sealed partial class SettingsWindow
         protected override AutomationPeer OnCreateAutomationPeer() => new DrawnPeer(this, AutomationControlType.Thumb, () => AutomationProperties.GetName(this));
     }
 
-    // The rows are the list's children with a Tag, each a Border holding a Grid that holds the handle. name: the row's, for the
-    // handle's spoken name.
+    // A sortable row is a tagged Border directly in the list. Its handle can be nested alongside expandable options.
     private void AttachDrag(Border handle, string name, Func<Panel?> list, double height, Action<Panel> reordered, Action? starting = null)
     {
         AutomationProperties.SetName(handle, Loc.T($"{name}：拖动，或在本行按 Alt+↑/↓ 调整顺序", $"{name}: drag, or press Alt+Up/Down in its row, to reorder"));
         // Focusable so that pressing it commits a name being edited. Tab skips it: the keyboard moves a row from any control in it.
         handle.Focusable = true; KeyboardNavigation.SetIsTabStop(handle, false); handle.FocusVisualStyle = null;
+        Border? RowForHandle(Panel rows) => rows.Children.OfType<Border>().FirstOrDefault(row => row.Tag is not null && row.IsAncestorOf(handle));
         // WCAG 2.5.7, the keyboard's way to reorder (SW-03): with the focus anywhere in the row, Alt+Up or Alt+Down moves the row one
         // place, the two rows gliding as after a drag, and a screen reader hears where it went.
         void Move(int delta)
         {
-            if (_appDrag is not null || list() is not { } rows || handle.Parent is not Grid { Parent: Border row }) return;
+            if (_appDrag is not null || list() is not { } rows || RowForHandle(rows) is not { } row) return;
             var items = rows.Children.OfType<Border>().Where(b => b.Tag is not null).ToArray();
             int from = Array.IndexOf(items, row), to = from + delta;
             if (from < 0) return;
@@ -175,7 +175,7 @@ public sealed partial class SettingsWindow
         };
         handle.MouseLeftButtonDown += (_, e) =>
         {
-            if (list() is not { } rows || handle.Parent is not Grid { Parent: Border row }) return;
+            if (list() is not { } rows || RowForHandle(rows) is not { } row) return;
             handle.Focus(); // Commits any name being edited before beginning the drag.
             StartAppDrag(rows, height, reordered, starting, row, handle, e.GetPosition(rows).Y);
             e.Handled = true;

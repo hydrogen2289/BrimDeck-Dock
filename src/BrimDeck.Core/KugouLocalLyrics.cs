@@ -16,7 +16,11 @@ public sealed partial class LyricsService
     private const int MaxKrcBytes = 2 * 1024 * 1024;
     // A KRC file is "krc1", then zlib data XORed with this key, repeated.
     private static readonly byte[] KrcKey = [0x40, 0x47, 0x61, 0x77, 0x5E, 0x32, 0x74, 0x47, 0x51, 0x36, 0x31, 0x2D, 0xCE, 0xD2, 0x6E, 0x69];
-    private static readonly Regex KrcFileName = new(@"\A(?<artist>.+?) - (?<title>.+)-(?<hash>[0-9a-fA-F]{32})-[0-9]+-[0-9a-fA-F]+\z");
+    [GeneratedRegex(@"\A(?<artist>.+?) - (?<title>.+)-(?<hash>[0-9a-fA-F]{32})-[0-9]+-[0-9a-fA-F]+\z")] private static partial Regex KrcFileNameRegex();
+    [GeneratedRegex(@"^\[total:(\d{1,9})\]", RegexOptions.Multiline)] private static partial Regex KrcTotalRegex();
+    [GeneratedRegex(@"\A\[offset:[+-]?\d+\]\z", RegexOptions.IgnoreCase)] private static partial Regex KrcOffsetRegex();
+    [GeneratedRegex(@"\A\[(\d{1,9}),(\d{1,9})\](.*)\z")] private static partial Regex KrcTimedRegex();
+    [GeneratedRegex(@"<\d+,\d+,\d+>")] private static partial Regex KrcWordTagRegex();
     private readonly Func<string?> _kugouLyricFolder;
     private FileSystemWatcher? _kugouWatcher;
     // Raised on a worker thread when KuGou writes a lyric file, which it may do after the song has started.
@@ -51,7 +55,7 @@ public sealed partial class LyricsService
         try
         {
             named = [.. new DirectoryInfo(folder).EnumerateFiles("*.krc").Where(file => file.Length <= MaxKrcBytes).OrderByDescending(file => file.LastWriteTimeUtc)
-                .Select(file => (file, KrcFileName.Match(Path.GetFileNameWithoutExtension(file.Name)))).Where(row => row.Item2.Success)];
+                .Select(file => (file, KrcFileNameRegex().Match(Path.GetFileNameWithoutExtension(file.Name)))).Where(row => row.Item2.Success)];
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return Lyrics.Empty; }
         // Without the hash a file's name is all there is to go by, and a name may leave out the version (see above): only the
@@ -94,7 +98,7 @@ public sealed partial class LyricsService
 
     // The song's length in seconds as the KRC's [total:] records it; null when it records none (0).
     private static double? KrcLength(string krc) =>
-        Regex.Match(krc, @"^\[total:(\d{1,9})\]", RegexOptions.Multiline) is { Success: true } total && long.Parse(total.Groups[1].Value, CultureInfo.InvariantCulture) is > 0 and var ms
+        KrcTotalRegex().Match(krc) is { Success: true } total && long.Parse(total.Groups[1].Value, CultureInfo.InvariantCulture) is > 0 and var ms
             ? ms / 1000.0 : null;
 
     // A KRC line is "[start,length]" in milliseconds, then its words, each after a "<offset,length,0>" tag. The panel shows whole
@@ -107,11 +111,11 @@ public sealed partial class LyricsService
         foreach (string row in krc.Split('\n'))
         {
             string line = row.Trim();
-            if (Regex.IsMatch(line, @"\A\[offset:[+-]?\d+\]\z", RegexOptions.IgnoreCase)) { lrc.Append(line).Append('\n'); continue; }
-            var timed = Regex.Match(line, @"\A\[(\d{1,9}),(\d{1,9})\](.*)\z");
+            if (KrcOffsetRegex().IsMatch(line)) { lrc.Append(line).Append('\n'); continue; }
+            var timed = KrcTimedRegex().Match(line);
             if (!timed.Success) continue;
             long start = long.Parse(timed.Groups[1].Value, CultureInfo.InvariantCulture), length = long.Parse(timed.Groups[2].Value, CultureInfo.InvariantCulture);
-            lines.Add((start, start + length, Regex.Replace(timed.Groups[3].Value, @"<\d+,\d+,\d+>", "").Trim()));
+            lines.Add((start, start + length, KrcWordTagRegex().Replace(timed.Groups[3].Value, "").Trim()));
         }
         static string Stamp(long ms) => string.Create(CultureInfo.InvariantCulture, $"[{ms / 60000:00}:{ms / 1000 % 60:00}.{ms % 1000:000}]");
         lines.Sort((a, b) => a.Start.CompareTo(b.Start));
@@ -123,11 +127,14 @@ public sealed partial class LyricsService
         return Lyrics.Parse(lrc.ToString(), null, duration, KugouLocalSource);
     }
 
-    // The lyric folder is watched from the first lookup until the service is disposed, or until KuGou names another folder.
+    // The lyric folder is watched from the first lookup until Rest(), disposal, or until KuGou names another folder.
     private void WatchKugouFolder(string folder)
     {
-        if (_kugouWatcher?.Path == folder) return;
-        _kugouWatcher?.Dispose(); _kugouWatcher = null;
+        lock (_cacheGate)
+        {
+            if (_kugouWatcher?.Path == folder) return;
+            _kugouWatcher?.Dispose(); _kugouWatcher = null;
+        }
         try
         {
             var watcher = new FileSystemWatcher(folder, "*.krc") { NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite };
@@ -135,7 +142,11 @@ public sealed partial class LyricsService
             watcher.Changed += (_, _) => KugouLyricsWritten?.Invoke();
             watcher.Renamed += (_, _) => KugouLyricsWritten?.Invoke();
             watcher.EnableRaisingEvents = true;
-            _kugouWatcher = watcher;
+            lock (_cacheGate)
+            {
+                _kugouWatcher?.Dispose();
+                _kugouWatcher = watcher;
+            }
         }
         catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException) { }
     }

@@ -70,6 +70,7 @@ internal static class PowerGlyphs
 
     // Pens by color, thickness, join and dash, made once and frozen: the strip draws the battery on every reading.
     private static readonly Dictionary<(string Color, double Thickness, PenLineJoin Join, bool Dashed), Pen> Outlines = [];
+    internal static void ClearStaticCaches() { Outlines.Clear(); Plugs.Clear(); Cuts.Clear(); }
     public static Pen Outline(string color, double thickness, PenLineJoin join, bool dashed = false)
     {
         if (Outlines.TryGetValue((color, thickness, join, dashed), out var known)) return known;
@@ -84,7 +85,7 @@ internal static class PowerGlyphs
     public static void Leaf(DrawingContext drawing, Point at, double size, string color)
     {
         double scale = size / 16;
-        drawing.PushTransform(new MatrixTransform(scale, 0, 0, scale, at.X, at.Y));
+        drawing.PushTransform(MonitorDraw.Placed(new Matrix(scale, 0, 0, scale, at.X, at.Y)));
         drawing.DrawGeometry(null, PowerMarks.Stroke(color, Math.Max(1, 1.4 / Math.Max(scale, .5)) * (scale < .6 ? .8 : 1)), LeafShape);
         drawing.Pop();
     }
@@ -156,11 +157,11 @@ internal static class PowerGlyphs
             default:
                 {
                     double radius = gauge == PowerGauge.Round ? body.Height / 2 : style.Panel.Corner(Math.Max(1.5, h * .22));
-                    drawing.DrawRoundedRectangle(null, pen, body, radius, radius);
+                    drawing.DrawGeometry(null, pen, StreamedGeometry.RoundedRect(body, radius, filled: false));
                     if (lit > 0)
                     {
                         double innerRadius = Math.Max(0, radius - inset);
-                        drawing.PushClip(new RectangleGeometry(inner, innerRadius, innerRadius));
+                        drawing.PushClip(StreamedGeometry.RoundedRect(inner, innerRadius, filled: true));
                         drawing.DrawRectangle(UI.Brush(fillColor), null, new Rect(inner.X, inner.Y, lit, inner.Height));
                         drawing.Pop();
                     }
@@ -198,25 +199,27 @@ internal static class PowerGlyphs
     // widened by the gap. Kept by the plug's place, the gap and that area: a battery holds its place from one frame to the next,
     // and widening the outline and uniting it with the plug took 1.2 ms each time, which was over half of what a frame of the
     // collapsed row cost on a laptop on mains (measured 2026-11-10).
-    private static readonly Dictionary<(Rect Plug, double Gap, Rect Around), (Geometry Plug, Geometry BodyClip)> Plugs = [];
+    private static readonly Dictionary<(double Px, double Py, double Pw, double Ph, double Gap, double Ax, double Ay, double Aw, double Ah), (Geometry Plug, Geometry BodyClip)> Plugs = [];
     private static (Geometry Plug, Geometry BodyClip) CornerPlug(Rect place, double gap, Rect around)
     {
-        if (Plugs.TryGetValue((place, gap, around), out var known)) return known;
+        var key = (place.X, place.Y, place.Width, place.Height, gap, around.X, around.Y, around.Width, around.Height);
+        if (Plugs.TryGetValue(key, out var known)) return known;
         var plug = PowerMarks.PlugIn(place);
         var room = Geometry.Combine(plug, plug.GetWidenedPathGeometry(new Pen(Brushes.Black, gap * 2) { LineJoin = PenLineJoin.Round }), GeometryCombineMode.Union, null);
-        var clip = new CombinedGeometry(GeometryCombineMode.Exclude, new RectangleGeometry(around), room);
-        clip.Freeze();
+        // Combined once (StreamedGeometry): a CombinedGeometry is combined afresh whenever the row's bounds are worked out.
+        var clip = StreamedGeometry.From(new CombinedGeometry(GeometryCombineMode.Exclude, new RectangleGeometry(around), room));
         if (Plugs.Count > 48) Plugs.Clear();
-        return Plugs[(place, gap, around)] = (plug, clip);
+        return Plugs[key] = (plug, clip);
     }
 
     // A rectangle with the top left and the bottom right corners cut, as the HUD look cuts its panels.
-    private static readonly Dictionary<(Rect, double), Geometry> Cuts = [];
+    private static readonly Dictionary<(double X, double Y, double W, double H, double Cut), Geometry> Cuts = [];
     private static Geometry Cut(Rect r, double cut)
     {
-        if (Cuts.TryGetValue((r, cut), out var known)) return known;
+        var key = (r.X, r.Y, r.Width, r.Height, cut);
+        if (Cuts.TryGetValue(key, out var known)) return known;
         if (Cuts.Count > 48) Cuts.Clear();
-        return Cuts[(r, cut)] = Make(r, cut);
+        return Cuts[key] = Make(r, cut);
     }
     private static Geometry Make(Rect r, double cut)
     {
@@ -224,8 +227,7 @@ internal static class PowerGlyphs
         var figure = new PathFigure(new Point(r.X + cut, r.Y), [], true);
         foreach (var p in new[] { new Point(r.Right, r.Y), new Point(r.Right, r.Bottom - cut), new Point(r.Right - cut, r.Bottom), new Point(r.X, r.Bottom), new Point(r.X, r.Y + cut) })
             figure.Segments.Add(new LineSegment(p, true));
-        var geometry = new PathGeometry([figure]); geometry.Freeze();
-        return geometry;
+        return StreamedGeometry.From(new PathGeometry([figure]));
     }
 
     // Black or white, whichever reads on the color.
@@ -251,7 +253,7 @@ internal static class PowerGlyphs
         int count = history.Count;
         if (count < 3 || area.Width < 8 || area.Height < 4 || !(top > 0)) return;
         double step = area.Width / (Native.SystemSampler.HistoryLength - 1);
-        var points = new Point[count];
+        Span<Point> points = count <= 128 ? stackalloc Point[count] : new Point[count];
         for (int i = 0; i < count; i++)
             points[i] = new Point(area.Right - (count - 1 - i) * step, area.Bottom - 1 - Math.Clamp(history[i] / top, 0, 1) * (area.Height - 2));
         var line = new StreamGeometry(); var under = new StreamGeometry();
@@ -295,6 +297,7 @@ internal static class PowerMarks
     private static Geometry Frozen(string data) { var geometry = Geometry.Parse(data); geometry.Freeze(); return geometry; }
 
     private static readonly Dictionary<(string Color, double Thickness), Pen> Pens = [];
+    internal static void ClearStaticCaches() => Pens.Clear();
     public static Pen Stroke(string color, double thickness)
     {
         if (Pens.TryGetValue((color, thickness), out var pen)) return pen;

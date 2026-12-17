@@ -51,7 +51,7 @@ internal sealed class WheelGlide
         _moving = false; _speed = 0;
         CompositionTarget.Rendering -= Frame;
     }
-    private void To(double target)
+    public void To(double target)
     {
         target = Math.Clamp(target, 0, Room);
         if (!Soft.Enabled) { Rest(); Set(target); return; }

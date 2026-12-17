@@ -174,12 +174,14 @@ internal sealed class WeTypeWxp2pSession : IAsyncDisposable
     private readonly TaskCompletionSource _checkedIn = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _peerReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly SemaphoreSlim _windowSignal = new(0, int.MaxValue);
+    private readonly SemaphoreSlim _timerWake = new(0, 1);
 
     private IPEndPoint? _activeEndPoint;
     private int _activeConnId;
     private uint _peerMemberId;
     private uint _checkinSn;
     private uint _nextPktNum;
+    private uint _minUnackedPktNum;
     private ushort _relaySn;
     private ushort _dataTypeSeq;
     private ushort _helloSeq;
@@ -454,9 +456,11 @@ internal sealed class WeTypeWxp2pSession : IAsyncDisposable
                 SendCount = 1
             };
             _unacked[pktNum] = entry;
-            minQueuePktNum = _unacked.Keys.Min();
+            if (_unacked.Count == 1) _minUnackedPktNum = pktNum;
+            minQueuePktNum = MinUnackedLocked();
             burst = (int)(pktNum & 15);
         }
+        WakeTimer();
 
         await TransmitMpRudpDataAsync(entry, minQueuePktNum, ct);
         if (!_transport.IsTcp && burst == 0)
@@ -855,6 +859,8 @@ internal sealed class WeTypeWxp2pSession : IAsyncDisposable
 
         if (sendFeedbackNow)
             await SendFeedbackAsync(_cts.Token);
+        else
+            WakeTimer();
     }
 
     private void DeliverReassembledPayload(uint streamId, byte[] payload)
@@ -987,11 +993,16 @@ internal sealed class WeTypeWxp2pSession : IAsyncDisposable
                         acked.Add(pktNum);
                 }
 
+                bool removedMin = false;
                 foreach (uint pktNum in acked)
                 {
-                    _unacked.Remove(pktNum);
-                    freedAny = true;
+                    if (_unacked.Remove(pktNum))
+                    {
+                        freedAny = true;
+                        if (pktNum == _minUnackedPktNum) removedMin = true;
+                    }
                 }
+                if (_unacked.Count == 0 || removedMin) _minUnackedPktNum = 0;
 
                 if (_tracedFeedbackCount < 15)
                 {
@@ -999,7 +1010,7 @@ internal sealed class WeTypeWxp2pSession : IAsyncDisposable
                     fbSummary = $"WXP2P feedback #{_tracedFeedbackCount}: stream={streamId}, maxPkt={maxPktNum}, lost={lost.Count}, acked={acked.Count}, unackedLeft={_unacked.Count}.";
                 }
 
-                uint minQ = _unacked.Count > 0 ? _unacked.Keys.Min() : _nextPktNum;
+                uint minQ = MinUnackedLocked();
                 foreach (uint lostPkt in lost.Order())
                 {
                     if (_unacked.TryGetValue(lostPkt, out var entry) && entry.StreamId == streamId &&
@@ -1099,6 +1110,27 @@ internal sealed class WeTypeWxp2pSession : IAsyncDisposable
         await SendRelayDataAsync(mpPkt.Encode(), ct);
     }
 
+    private uint MinUnackedLocked()
+    {
+        if (_unacked.Count == 0) return _nextPktNum;
+        if (_minUnackedPktNum != 0 && _unacked.ContainsKey(_minUnackedPktNum)) return _minUnackedPktNum;
+        uint min = uint.MaxValue;
+        foreach (uint pktNum in _unacked.Keys)
+            if (pktNum < min) min = pktNum;
+        _minUnackedPktNum = min;
+        return min;
+    }
+
+    private void WakeTimer()
+    {
+        if (_timerWake.CurrentCount == 0)
+        {
+            try { _timerWake.Release(); }
+            catch (SemaphoreFullException) { }
+            catch (ObjectDisposedException) { }
+        }
+    }
+
     private async Task TimerLoopAsync()
     {
         long lastStatTicks = Stopwatch.GetTimestamp();
@@ -1106,29 +1138,52 @@ internal sealed class WeTypeWxp2pSession : IAsyncDisposable
         {
             while (!_cts.IsCancellationRequested)
             {
-                await Task.Delay(35, _cts.Token);
+                int delayMs;
+                lock (_sync)
+                {
+                    bool hasGap = false;
+                    foreach (var state in _recvStreams.Values)
+                    {
+                        if (state.NextExpected <= state.MaxReceived) { hasGap = true; break; }
+                    }
+                    if (_unacked.Count > 0 || _feedbackDirty || hasGap)
+                    {
+                        delayMs = 35;
+                    }
+                    else
+                    {
+                        int statMs = Math.Max(1000, _statIntervalSec * 1000);
+                        double elapsedMs = Stopwatch.GetElapsedTime(lastStatTicks).TotalMilliseconds;
+                        delayMs = Math.Clamp((int)Math.Ceiling(statMs - elapsedMs), 100, statMs);
+                    }
+                }
+                await _timerWake.WaitAsync(delayMs, _cts.Token).ConfigureAwait(false);
                 long now = Stopwatch.GetTimestamp();
 
                 // 1. Periodic StatReq heartbeat.
                 IPEndPoint? activeEp;
                 int connId;
                 bool sendFeedback;
-                List<(OutgoingPacket Packet, uint MinQ)> rtoList = [];
+                List<(OutgoingPacket Packet, uint MinQ)>? rtoList = null;
 
                 lock (_sync)
                 {
                     activeEp = _activeEndPoint;
                     connId = _activeConnId;
                     double sinceFeedback = Stopwatch.GetElapsedTime(_lastFeedbackSentTicks, now).TotalMilliseconds;
+                    bool hasGap = false;
+                    foreach (var state in _recvStreams.Values)
+                    {
+                        if (state.NextExpected <= state.MaxReceived) { hasGap = true; break; }
+                    }
                     // A hole is reported again every 50 ms until it is filled, as the official receiver does: a single
                     // report that is lost would otherwise leave the sender waiting for its own timeout.
-                    sendFeedback = _feedbackDirty && sinceFeedback >= 30 ||
-                        sinceFeedback >= 50 && _recvStreams.Values.Any(state => state.NextExpected <= state.MaxReceived);
+                    sendFeedback = _feedbackDirty && sinceFeedback >= 30 || sinceFeedback >= 50 && hasGap;
 
                     if (_unacked.Count > 0)
                     {
                         int rtoBase = Math.Clamp(Volatile.Read(ref _rttMs) * 2, 180, 1200);
-                        uint minQ = _unacked.Keys.Min();
+                        uint minQ = MinUnackedLocked();
                         foreach (var entry in _unacked.Values.OrderBy(e => e.PktNum))
                         {
                             double rto = Math.Min(rtoBase * (1 + Math.Min(entry.SendCount - 1, 4) * 0.5), 2500);
@@ -1136,6 +1191,7 @@ internal sealed class WeTypeWxp2pSession : IAsyncDisposable
                             {
                                 entry.LastSentTicks = now;
                                 entry.SendCount++;
+                                rtoList ??= [];
                                 rtoList.Add((entry, minQ));
                                 if (rtoList.Count >= 48) break;
                             }
@@ -1144,15 +1200,18 @@ internal sealed class WeTypeWxp2pSession : IAsyncDisposable
                 }
 
                 if (sendFeedback)
-                    await SendFeedbackAsync(_cts.Token);
+                    await SendFeedbackAsync(_cts.Token).ConfigureAwait(false);
 
-                foreach (var (pkt, minQ) in rtoList)
-                    await TransmitMpRudpDataAsync(pkt, minQ, _cts.Token);
+                if (rtoList != null)
+                {
+                    foreach (var (pkt, minQ) in rtoList)
+                        await TransmitMpRudpDataAsync(pkt, minQ, _cts.Token).ConfigureAwait(false);
+                }
 
                 if (activeEp != null && Stopwatch.GetElapsedTime(lastStatTicks, now).TotalSeconds >= _statIntervalSec)
                 {
                     lastStatTicks = now;
-                    await _transport.SendAsync(BuildStatPacket(connId), activeEp, _cts.Token);
+                    await _transport.SendAsync(BuildStatPacket(connId), activeEp, _cts.Token).ConfigureAwait(false);
                 }
             }
         }
@@ -1314,6 +1373,7 @@ internal sealed class WeTypeWxp2pSession : IAsyncDisposable
             foreach (var state in _recvStreams.Values) DropFragments(state);
         }
         _windowSignal.Dispose();
+        _timerWake.Dispose();
         _cts.Dispose();
     }
 }

@@ -32,12 +32,7 @@ public sealed partial class WeTypeSyncClient
         if (target.HasValue && !devices.Any(device => device.Id == target))
             throw new InvalidOperationException("The device is no longer available for file transfer.");
         using var credentials = new WeTypeTransferCertificate();
-        var addresses = NetworkInterface.GetAllNetworkInterfaces()
-            .Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType != NetworkInterfaceType.Loopback)
-            .SelectMany(n => n.GetIPProperties().UnicastAddresses).Select(a => a.Address)
-            .Where(a => !IPAddress.IsLoopback(a) && (a.AddressFamily == AddressFamily.InterNetwork ||
-                a.AddressFamily == AddressFamily.InterNetworkV6 && !a.IsIPv6LinkLocal && !a.IsIPv6Multicast))
-            .Select(a => a.ToString()).Distinct().Take(32).ToArray();
+        var addresses = WeTypeFileStream.LocalTransferAddresses();
         var link = JsonSerializer.Serialize(new { lan = addresses, device_name = Name, preferred_client = true });
         var request = target is ulong peer
             ? new WeTypeWire().Number(1, peer).Text(2, credentials.AuthorityPem).Text(3, link).Text(4, Name).Number(5, 2)

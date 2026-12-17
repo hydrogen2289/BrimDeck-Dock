@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; background: transparent; overflow: hidden; }
+  body { font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI"; color: #F5F5F7; app-region: drag; }
+  .row { display: flex; gap: 16px; padding: 16px; }
+  .col { width: 520px; border-radius: 8px; padding: 18px 20px; box-sizing: border-box; }
+  .see { background: rgba(0, 0, 0, 0.75); }
+  .solid { background: #000; }
+  .head { font-size: 12px; color: #9AA0AC; margin-bottom: 14px; }
+  .p { color: #F5F5F7; } .s { color: rgba(235, 235, 245, 0.62); } .t { color: rgba(235, 235, 245, 0.55); }
+  .sb { font-weight: 600; } .num { font-variant-numeric: tabular-nums; }
+  .yahei { font-family: "Microsoft YaHei"; }
+  .display { font-family: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI"; }
+  .block { margin-bottom: 18px; }
+  .line { display: flex; align-items: baseline; gap: 8px; }
+  .gap { width: 20px; }
+  .card { border-radius: 8px; padding: 12px 14px; background: linear-gradient(120deg, #3A1C71, #D76D77 55%, #FFAF7B); }
+  .cardsee { background: linear-gradient(120deg, rgba(58, 28, 113, 0.6), rgba(215, 109, 119, 0.6) 55%, rgba(255, 175, 123, 0.6)); }
+  input, textarea { app-region: no-drag; font: inherit; font-size: 13px; color: #F5F5F7; background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 6px; padding: 6px 8px; width: 100%; box-sizing: border-box; outline: none; }
+  .solid input, .solid textarea { background: #1C1C1E; }
+  textarea { height: 52px; resize: none; margin-top: 8px; }
+  body.light { color: #1D1D1F; }
+  .light .p { color: #1D1D1F; } .light .s { color: rgba(0, 0, 0, 0.65); } .light .t { color: rgba(0, 0, 0, 0.56); }
+  .light .head { color: #6B6B78; }
+  .light .solid { background: #FAFAFC; }
+  .light input, .light textarea { color: #1D1D1F; background: rgba(0, 0, 0, 0.04); border-color: rgba(0, 0, 0, 0.12); }
+  .light .solid input, .light .solid textarea { background: #F0F0F3; }
+</style>
+</head>
+<body>
+<div class="row">
+  <div class="col see" id="see">
+    <div class="head" id="seehead">背景透明度 25%（半透明底，↑↓ 调整，Esc 关闭）</div>
+    <div class="head font">字体：默认（F 切换）</div>
+  </div>
+  <div class="col solid" id="solid">
+    <div class="head">同一窗口内的不透明底（对照）</div>
+    <div class="head font">字体：默认（F 切换）</div>
+  </div>
+</div>
+<template id="content">
+  <div class="block">
+    <div class="line"><span class="p sb" style="font-size:17px">Antigravity</span><span class="t" style="font-size:11px">Ultra</span></div>
+    <div class="line" style="margin-top:6px"><span class="s" style="font-size:12px">Gemini 5 小时</span><span class="t" style="font-size:11px; margin-left:auto">54 分后</span></div>
+    <div class="line"><span class="p sb display num" style="font-size:20px">88%</span><span class="t" style="font-size:11px">已用</span></div>
+    <div class="line" style="font-size:12px"><span class="t">今日</span><span class="s num">297.86M</span><span class="gap"></span><span class="p sb num">$132.63</span></div>
+    <div class="line" style="font-size:12px"><span class="t">七日</span><span class="s num">421.87M</span><span class="gap"></span><span class="p sb num">$173.70</span></div>
+  </div>
+  <div class="block">
+    <div class="s" style="font-size:12px">Claude Code · BrimDeck</div>
+    <div class="p sb" style="font-size:19px; margin:4px 0 8px">之前有一个AI提交了它的优化，就是特别…</div>
+    <div class="s" style="font-size:12px">指令</div>
+    <div class="p yahei" style="font-size:13.5px; width:420px; margin-top:4px">之前有一个AI提交了它的优化，就是特别是性能上面的优化，但是我怎么感觉现在的内存占用变高了呢？</div>
+  </div>
+  <div class="block" style="width:260px">
+    <div class="line"><span class="p sb" style="font-size:12.5px">claude交流1群</span><span class="t" style="font-size:11px; margin-left:auto">12 条 · 1 分钟前</span></div>
+    <div class="s" style="font-size:12px; margin:3px 0 12px">卡卡：就这谁跟你GPT玩了还</div>
+    <div class="line"><span class="p sb" style="font-size:12.5px">随想AI中转站交流群2群</span><span class="t" style="font-size:11px; margin-left:auto">8 条 · 2 分钟前</span></div>
+    <div class="s" style="font-size:12px; margin-top:3px">OranImp：或者再买一个家宽，不过太贵了</div>
+  </div>
+  <div class="block card">
+    <div class="p sb" style="font-size:15px">晴天</div>
+    <div class="s" style="font-size:12px; color: rgba(255,255,255,0.75)">周杰伦 · 叶惠美</div>
+  </div>
+  <div class="block card cardsee">
+    <div class="p sb" style="font-size:15px">晴天（半透明渐变底）</div>
+    <div class="s" style="font-size:12px; color: rgba(255,255,255,0.75)">周杰伦 · 叶惠美</div>
+  </div>
+  <div>
+    <input value="之前有一个AI提交了它的优化 Antigravity 88%">
+    <textarea>但是我怎么感觉现在的内存占用变高了呢？
+claude交流1群 · 12 条</textarea>
+  </div>
+</template>
+<script>
+  const content = document.getElementById('content');
+  for (const id of ['see', 'solid']) document.getElementById(id).appendChild(content.content.cloneNode(true));
+  let transparency = 25;
+  const light = location.search.includes('light');
+  if (light) document.body.classList.add('light');
+  function apply() {
+    document.getElementById('see').style.background = light ? `rgba(250, 250, 252, ${(100 - transparency) / 100})` : `rgba(0, 0, 0, ${(100 - transparency) / 100})`;
+    document.getElementById('seehead').textContent = `背景透明度 ${transparency}%（半透明底，↑↓ 调整，Esc 关闭）`;
+  }
+  addEventListener('keydown', e => {
+    if (e.key === 'Escape') chrome.webview.postMessage('close');
+    else if ((e.key === 'f' || e.key === 'F') && e.target === document.body) chrome.webview.postMessage('font');
+    else if (e.key === 'ArrowUp' && e.target === document.body) { transparency = Math.min(90, transparency + 5); apply(); }
+    else if (e.key === 'ArrowDown' && e.target === document.body) { transparency = Math.max(5, transparency - 5); apply(); }
+  });
+  apply();
+  // The chosen font in front of each text's own chain, as BrimDeck's settings put it.
+  const chains = { body: '"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI"', yahei: '"Microsoft YaHei"', display: '"Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI"' };
+  let fontLabel = '默认';
+  function setFont(name, label) {
+    const front = name ? `"${name}", ` : '';
+    let style = document.getElementById('userfont');
+    if (!style) { style = document.createElement('style'); style.id = 'userfont'; document.head.appendChild(style); }
+    style.textContent = `body, input, textarea { font-family: ${front}${chains.body}; } .yahei { font-family: ${front}${chains.yahei}; } .display { font-family: ${front}${chains.display}; }`;
+    fontLabel = label;
+    for (const head of document.querySelectorAll('.font')) head.textContent = `字体：${label}（F 切换）`;
+  }
+  setTimeout(() => chrome.webview.postMessage('capture'), 1500);
+</script>
+</body>
+</html>

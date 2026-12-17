@@ -1,6 +1,7 @@
 namespace BrimDeck.Core;
 
-[Flags] public enum ResizeEdges { None = 0, Left = 1, Right = 2, Bottom = 4 }
+// Top is not an edge that resizes: it is the handle above the clock that lifts the open panel to move it (MainWindow.Move.cs).
+[Flags] public enum ResizeEdges { None = 0, Left = 1, Right = 2, Bottom = 4, Top = 8 }
 
 // Where a drag resizes the panel or the collapsed surface, in DIPs. The grips reach both inside and outside an edge, so an edge
 // is easy to take from either side and a small overshoot past it still holds it, instead of leaving the panel and closing it.
@@ -13,9 +14,14 @@ public static class ResizeGrips
     // The room the window keeps around the panel or the surface for the grips outside them.
     public const double Room = 14;
 
+    // The handle above the clock: this far either side of the panel's middle, and this deep from its top edge.
+    public const double TopReach = 32, TopDepth = 12;
+
     public static ResizeEdges Panel(double x, double y, DipRect panel, double header)
     {
-        if (panel.Width <= 0 || panel.Height <= 0 || y < panel.Y + header) return ResizeEdges.None;
+        if (panel.Width <= 0 || panel.Height <= 0) return ResizeEdges.None;
+        if (Contains(PanelTop(panel), x, y)) return ResizeEdges.Top;
+        if (y < panel.Y + header) return ResizeEdges.None;
         if (x < panel.X - PanelOuter || x > panel.Right + PanelOuter || y > panel.Bottom + PanelOuter) return ResizeEdges.None;
         // A narrow panel keeps a middle that is not a grip.
         double inner = Math.Min(PanelInner, panel.Width / 4), corner = Math.Min(PanelCorner, panel.Width / 3);
@@ -31,11 +37,17 @@ public static class ResizeGrips
         return edges;
     }
 
-    // The strips the panel's grips take: the sides below the header, and the bottom.
+    // The handle above the clock, at the middle of the panel's top edge.
+    public static DipRect PanelTop(DipRect panel) => new(panel.X + panel.Width / 2 - TopReach, panel.Y, 2 * TopReach, TopDepth);
+
+    private static bool Contains(DipRect r, double x, double y) => x >= r.X && x <= r.Right && y >= r.Y && y <= r.Bottom;
+
+    // The strips the panel's grips take: the handle above the clock, the sides below the header, and the bottom.
     public static IEnumerable<DipRect> PanelStrips(DipRect panel, double header)
     {
         double top = panel.Y + header, height = panel.Bottom + PanelOuter - top;
         if (height <= 0 || panel.Width <= 0) yield break;
+        yield return PanelTop(panel);
         double inner = Math.Min(PanelInner, panel.Width / 4);
         yield return new DipRect(panel.X - PanelOuter, top, PanelOuter + inner, height);
         yield return new DipRect(panel.Right - inner, top, PanelOuter + inner, height);

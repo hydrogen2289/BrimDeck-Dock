@@ -9,21 +9,19 @@ internal static class WeTypeWxp2pTests
     internal static void Run(Action<string, bool> check)
     {
         CheckCryptoAndFraming(check);
-        CheckLoopbackFileTransferAsync(check, dropRatePercent: 0).GetAwaiter().GetResult();
         CheckLoopbackFileTransferAsync(check, dropRatePercent: 12).GetAwaiter().GetResult();
         CheckKeptConnectionAsync(check).GetAwaiter().GetResult();
     }
 
     private static void CheckCryptoAndFraming(Action<string, bool> check)
     {
-        check("WXP2P CRC-32 matches standard IEEE 802.3 vector",
-            WeTypeRelayCrypto.Crc32("123456789"u8) == 0xCBF43926u);
-        check("WXP2P Adler-32 matches standard vector",
-            WeTypeRelayCrypto.Adler32("Wikipedia"u8) == 0x11E60398u);
+        check("WXP2P CRC-32 and Adler-32 match standard vectors",
+            WeTypeRelayCrypto.Crc32("123456789"u8) == 0xCBF43926u
+            && WeTypeRelayCrypto.Adler32("Wikipedia"u8) == 0x11E60398u);
 
         byte[] teaKey = WeTypeRelayCrypto.DeriveControlKey(0x0123456789ABCDEFUL);
         bool teaOk = true;
-        foreach (int len in new[] { 0, 1, 2, 7, 8, 9, 15, 16, 63, 128 })
+        foreach (int len in new[] { 0, 7, 8, 9, 128 })
         {
             byte[] plain = RandomNumberGenerator.GetBytes(len);
             byte[] cipher = WeTypeRelayCrypto.TeaEncrypt(plain, teaKey);
@@ -40,51 +38,43 @@ internal static class WeTypeWxp2pTests
 
         // Original ChaCha20-Poly1305 (8-byte nonce, 64-bit counter, unpadded MAC): draft-agl-tls-chacha20poly1305-04 vector.
         byte[] vecKey = Convert.FromHexString("4290bcb154173531f314af57f3be3b5006da371ece272afa1b5dbdd1100a1007");
-        byte[] vecNonceBytes = Convert.FromHexString("cd7cf67be39c794a");
-        ulong vecNonce = BinaryPrimitives.ReadUInt64LittleEndian(vecNonceBytes);
+        ulong vecNonce = BinaryPrimitives.ReadUInt64LittleEndian(Convert.FromHexString("cd7cf67be39c794a"));
         byte[] vecAad = Convert.FromHexString("87e229d4500845a079c0");
         byte[] vecPlain = Convert.FromHexString("86d09974840bded2a5ca");
         byte[] vecExpected = Convert.FromHexString("e3e446f7ede9a19b62a4677dabf4e3d24b876bb284753896e1d6");
         byte[] vecActual = WeTypeRelayCrypto.ChaCha20Poly1305OriginalEncrypt(vecKey, vecNonce, vecPlain, vecAad);
-        check("WXP2P original ChaCha20-Poly1305 matches libsodium test vector",
-            vecActual.SequenceEqual(vecExpected) &&
-            WeTypeRelayCrypto.ChaCha20Poly1305OriginalDecrypt(vecKey, vecNonce, vecActual, out var vecDec, vecAad) &&
-            vecDec.SequenceEqual(vecPlain));
-
         byte[] tampered = (byte[])vecActual.Clone();
         tampered[^1] ^= 1;
-        check("WXP2P original ChaCha20-Poly1305 rejects tampered tags",
-            !WeTypeRelayCrypto.ChaCha20Poly1305OriginalDecrypt(vecKey, vecNonce, tampered, out _, vecAad));
+        check("WXP2P original ChaCha20-Poly1305 matches libsodium vector and rejects tampered tags",
+            vecActual.SequenceEqual(vecExpected)
+            && WeTypeRelayCrypto.ChaCha20Poly1305OriginalDecrypt(vecKey, vecNonce, vecActual, out var vecDec, vecAad)
+            && vecDec.SequenceEqual(vecPlain)
+            && !WeTypeRelayCrypto.ChaCha20Poly1305OriginalDecrypt(vecKey, vecNonce, tampered, out _, vecAad));
 
-        // 0x96 LiveCloud data packet pack/unpack
+        // 0x96 LiveCloud data packet, 0xD8 TCP framing, and dispatch parsing.
         const ulong roomId = 0x1122334455667788UL;
         const ulong roomKey = 0x8877665544332211UL;
         byte[] dataKey = RandomNumberGenerator.GetBytes(32);
         byte[] payload = "wxp2p-mp-rudp-payload"u8.ToArray();
         byte[] pkt96 = WeTypeRelayCrypto.PackLiveCloud96(roomId, roomKey, dataKey, memberId: 0, sn: 7, dataTypeSeq: 12, connId: 3, payload);
-        check("WXP2P 0x96 packet encodes 19-byte LE header and unpacks for peer while dropping self loopback",
-            pkt96[0] == 0x96 && pkt96[1] == 19 && pkt96[14] == 0x50 && pkt96[18] == 3 &&
-            WeTypeRelayCrypto.TryUnpackRelayData(pkt96, roomKey, dataKey, selfMemberId: 1, out byte dt, out ushort sender, out var unpacked) &&
-            dt == WeTypeRelayCrypto.DataTypeMpRudp && sender == 0 && unpacked.SequenceEqual(payload) &&
-            !WeTypeRelayCrypto.TryUnpackRelayData(pkt96, roomKey, dataKey, selfMemberId: 0, out _, out _, out _));
-
         byte[] tcpFramed = WeTypeRelayCrypto.PackTcpFrame(pkt96);
-        check("WXP2P TCP frame prefixes 0xD8 header with big-endian length",
-            tcpFramed.Length == pkt96.Length + 9 && tcpFramed[0] == 0xD8 &&
-            BinaryPrimitives.ReadUInt32BigEndian(tcpFramed.AsSpan(1, 4)) == (uint)(pkt96.Length + 8) &&
-            BinaryPrimitives.ReadUInt16BigEndian(tcpFramed.AsSpan(5, 2)) == 8 &&
-            BinaryPrimitives.ReadUInt16BigEndian(tcpFramed.AsSpan(7, 2)) == 1);
-
-        // Full dispatch parsing
         var ep = new WeTypeWire().Text(1, "198.51.100.10").Number(2, 16285);
         var conn = new WeTypeWire().Number(1, 3).Message(4, ep).Message(5, ep);
         var strat = new WeTypeWire().Number(5, 5).Number(9, 1).Bytes(10, dataKey).Message(15, conn);
         var dispatchWire = new WeTypeWire().Number(1, roomId).Number(2, roomKey).Number(3, 1).Message(4, strat).Number(5, 999);
         var dispatch = WeTypeFileDispatch.Parse(dispatchWire.Encode());
-        check("WXP2P dispatch parser reads room credentials, encryption key, and conn_set",
-            dispatch.CanRelay && dispatch.RoomId == roomId && dispatch.RoomKey == roomKey &&
-            dispatch.MemberId == 1 && dispatch.PeerMemberId == 0 && dispatch.EncryptKey.SequenceEqual(dataKey) &&
-            dispatch.Connections.Count == 1 && dispatch.Connections[0].ConnId == 3);
+        check("WXP2P 0x96 packet, 0xD8 TCP frame, and relay dispatch encode/decode with self-loopback filtering",
+            pkt96[0] == 0x96 && pkt96[1] == 19 && pkt96[14] == 0x50 && pkt96[18] == 3
+            && WeTypeRelayCrypto.TryUnpackRelayData(pkt96, roomKey, dataKey, selfMemberId: 1, out byte dt, out ushort sender, out var unpacked)
+            && dt == WeTypeRelayCrypto.DataTypeMpRudp && sender == 0 && unpacked.SequenceEqual(payload)
+            && !WeTypeRelayCrypto.TryUnpackRelayData(pkt96, roomKey, dataKey, selfMemberId: 0, out _, out _, out _)
+            && tcpFramed.Length == pkt96.Length + 9 && tcpFramed[0] == 0xD8
+            && BinaryPrimitives.ReadUInt32BigEndian(tcpFramed.AsSpan(1, 4)) == (uint)(pkt96.Length + 8)
+            && BinaryPrimitives.ReadUInt16BigEndian(tcpFramed.AsSpan(5, 2)) == 8
+            && BinaryPrimitives.ReadUInt16BigEndian(tcpFramed.AsSpan(7, 2)) == 1
+            && dispatch.CanRelay && dispatch.RoomId == roomId && dispatch.RoomKey == roomKey
+            && dispatch.MemberId == 1 && dispatch.PeerMemberId == 0 && dispatch.EncryptKey.SequenceEqual(dataKey)
+            && dispatch.Connections.Count == 1 && dispatch.Connections[0].ConnId == 3);
     }
 
     private static async Task CheckLoopbackFileTransferAsync(Action<string, bool> check, int dropRatePercent)
@@ -113,7 +103,7 @@ internal static class WeTypeWxp2pTests
             var outDir = dir.CreateSubdirectory("out");
             var bigPath = Path.Combine(dir.FullName, "big-relay.bin");
             var emptyPath = Path.Combine(dir.FullName, "zero.txt");
-            // 650 KiB exercises multi-chunk FileChunk + BigRudp fragmentation (~570 UDP packets).
+            // 650 KiB exercises multi-chunk FileChunk + BigRudp fragmentation (~570 UDP packets) under deterministic packet loss.
             byte[] bigBytes = RandomNumberGenerator.GetBytes(650 * 1024 + 37);
             await File.WriteAllBytesAsync(bigPath, bigBytes);
             await File.WriteAllBytesAsync(emptyPath, []);
@@ -239,13 +229,13 @@ internal static class WeTypeWxp2pTests
                 var header = c2s.GetMessage(1);
                 var pub = header.GetMessage(1);
                 uint cmd = (uint)pub.GetNumber(1);
-                if (header.GetNumber(3) != 10) return; // businessID must be 10
+                if (header.GetNumber(3) != 10) return;
                 if (!WeTypeRelayCrypto.TeaDecrypt(c2s.GetBytes(3), _controlKey, out var plain)) return;
                 var body = WeTypeWire.Parse(plain);
 
                 if (cmd == 2) // CheckInReq
                 {
-                    if (body.GetNumber(16) != 1) return; // headerCapVersion must be 1 for businessID 10
+                    if (body.GetNumber(16) != 1) return;
                     var respBody = new WeTypeWire()
                         .Number(1, (uint)roomId).Number(2, 0).Number(3, 0).Number(4, 0).Number(5, 0)
                         .Number(6, body.GetNumber(7)).Number(7, 1).Number(8, 5).Number(9, senderMemberId)

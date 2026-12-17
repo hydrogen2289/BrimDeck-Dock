@@ -17,6 +17,7 @@ namespace BrimDeck.Native;
 // KuGou's own system media session stands on its own.
 internal sealed class KugouCdpConnection : IMediaPlayerConnection
 {
+    private static readonly HttpClient LoopbackHttp = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { MaxResponseContentBufferSize = 1_048_576 };
     private readonly CancellationTokenSource _stop = new();
     private readonly SemaphoreSlim _exchange = new(1, 1);
     private readonly SemaphoreSlim _wake = new(0, 1);
@@ -109,8 +110,10 @@ internal sealed class KugouCdpConnection : IMediaPlayerConnection
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(TimeSpan.FromSeconds(2));
-            using var http = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { MaxResponseContentBufferSize = 65_536 };
-            using var version = JsonDocument.Parse(await http.GetStringAsync($"http://127.0.0.1:{port}/json/version", timeout.Token).ConfigureAwait(false));
+            using var response = await LoopbackHttp.GetAsync($"http://127.0.0.1:{port}/json/version", HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            if (response.Content.Headers.ContentLength > 65_536) return false;
+            using var version = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false));
             return Uri.TryCreate(Text(version.RootElement, "webSocketDebuggerUrl"), UriKind.Absolute, out var browser)
                 && browser.Scheme == "ws" && browser.Host == "127.0.0.1" && browser.Port == port;
         }
@@ -120,8 +123,7 @@ internal sealed class KugouCdpConnection : IMediaPlayerConnection
     private async Task ConnectAsync(Owner owner, CancellationToken token)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(TimeSpan.FromSeconds(5));
-        using var http = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { MaxResponseContentBufferSize = 1_048_576 };
-        using var pages = JsonDocument.Parse(await http.GetStringAsync($"http://127.0.0.1:{owner.Port}/json", timeout.Token).ConfigureAwait(false));
+        using var pages = JsonDocument.Parse(await LoopbackHttp.GetStringAsync($"http://127.0.0.1:{owner.Port}/json", timeout.Token).ConfigureAwait(false));
         if (pages.RootElement.ValueKind != JsonValueKind.Array) return;
         // KuGou's own pages first; every one of them carries the bridge.
         var endpoints = pages.RootElement.EnumerateArray()

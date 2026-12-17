@@ -14,17 +14,19 @@ internal static class QueMusicLyricsTests
 
         var flac = Flac(("TITLE", "人芝居"), ("ARTIST", "歌手甲"), ("ARTIST", "歌手乙"), ("LYRICS", Bilingual));
         var tags = AudioTags.Read(new MemoryStream(flac));
-        check("FLAC Vorbis comments give the title, every artist and the lyrics, past a picture block",
-            tags is { Title: "人芝居", Artist: "歌手甲 / 歌手乙", Lyrics: [Bilingual] });
         var ahead = AudioTags.Read(new MemoryStream([.. Id3(3, Frame3("TPE1", Utf16("前置歌手"))), .. Flac(("TITLE", "带前置标签"))]));
-        check("An ID3 tag ahead of a FLAC stream is read with the stream's own tags", ahead is { Title: "带前置标签", Artist: "前置歌手" });
+        check("AudioTags reads FLAC Vorbis comments past picture blocks and prepended ID3 tags",
+            tags is { Title: "人芝居", Artist: "歌手甲 / 歌手乙", Lyrics: [Bilingual] }
+            && ahead is { Title: "带前置标签", Artist: "前置歌手" });
+
         var mp3 = AudioTags.Read(new MemoryStream(Id3(3, [.. Frame3("TIT2", Utf16("内嵌")), .. Frame3("TPE1", Utf16("歌手")),
             .. Frame3("USLT", [1, (byte)'c', (byte)'h', (byte)'i', 0xFF, 0xFE, 0, 0, .. Encoding.Unicode.GetBytes("[00:01.00]USLT 歌词")])])));
-        check("ID3v2.3 UTF-16 title, artist and USLT lyrics are read", mp3 is { Title: "内嵌", Artist: "歌手", Lyrics: ["[00:01.00]USLT 歌词"] });
         var v24 = AudioTags.Read(new MemoryStream(Id3(4, [.. Frame4("TIT2", [3, .. Encoding.UTF8.GetBytes("新版")]),
             .. Frame4("TXXX", [3, .. Encoding.UTF8.GetBytes("LYRICS"), 0, .. Encoding.UTF8.GetBytes("[00:02.00]TXXX 歌词")])])));
-        check("ID3v2.4 UTF-8 frames and TXXX lyrics are read", v24 is { Title: "新版", Lyrics: ["[00:02.00]TXXX 歌词"] });
-        check("A file without tags gives none", AudioTags.Read(new MemoryStream(Encoding.ASCII.GetBytes("RIFF0000WAVE"))) is null);
+        check("AudioTags reads ID3v2.3 UTF-16 USLT and ID3v2.4 UTF-8 TXXX frames, returning null for untagged files",
+            mp3 is { Title: "内嵌", Artist: "歌手", Lyrics: ["[00:01.00]USLT 歌词"] }
+            && v24 is { Title: "新版", Lyrics: ["[00:02.00]TXXX 歌词"] }
+            && AudioTags.Read(new MemoryStream(Encoding.ASCII.GetBytes("RIFF0000WAVE"))) is null);
 
         string song = Path.Combine(folder, "人芝居.flac"); File.WriteAllBytes(song, flac);
         string other = Path.Combine(folder, "上一首.flac"); File.WriteAllBytes(other, Flac(("TITLE", "上一首"), ("LYRICS", "[00:00.00]上一首的歌词")));
@@ -35,77 +37,70 @@ internal static class QueMusicLyricsTests
         WriteSettings(settings, (song, -1, "人芝居.flac"), (other, -1, "上一首.flac"));
         using (var service = new LyricsService(web.Http, queMusicSettings: () => settings))
         {
-            var lyrics = await service.FindAsync(track, true, CancellationToken.None);
-            check("QueMusic's newest local file gives its embedded lyrics, without the translation lines and without asking online",
-                lyrics.Source == "QueMusic" && lyrics.Synced && lyrics.Lines.Select(l => l.Text).SequenceEqual(["第一行歌词", "第二行歌词", "第三行"])
-                && web.Requests == 0);
-
+            var embedded = await service.FindAsync(track, true, CancellationToken.None);
             File.WriteAllText(Path.ChangeExtension(song, ".lrc"), "﻿[00:00.00]同名文件\r\n[00:03.00]第二行\r\n");
-            lyrics = await service.FindAsync(track, true, CancellationToken.None);
-            check("A .lrc of the same name comes before the file's own lyrics", lyrics.Lines is [{ Text: "同名文件" }, { Seconds: 3, Text: "第二行" }]);
+            var sidecar = await service.FindAsync(track, true, CancellationToken.None);
             File.Delete(Path.ChangeExtension(song, ".lrc"));
+            check("QueMusic reads embedded lyrics (stripping duplicate translation timestamps) and prefers sibling .lrc offline",
+                embedded.Source == "QueMusic" && embedded.Synced && embedded.Lines.Select(l => l.Text).SequenceEqual(["第一行歌词", "第二行歌词", "第三行"])
+                && web.Requests == 0 && sidecar.Lines is [{ Text: "同名文件" }, { Seconds: 3, Text: "第二行" }]);
 
             Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
             File.WriteAllBytes(Path.ChangeExtension(song, ".txt"), Encoding.GetEncoding(936).GetBytes("[00:00.00]国标编码的歌词"));
-            lyrics = await service.FindAsync(track, true, CancellationToken.None);
-            check("A timed .txt in Chinese ANSI is read", lyrics.Lines is [{ Text: "国标编码的歌词" }]);
+            var gbk = await service.FindAsync(track, true, CancellationToken.None);
             File.WriteAllText(Path.ChangeExtension(song, ".txt"), "没有时间轴的说明文字");
-            lyrics = await service.FindAsync(track, true, CancellationToken.None);
-            check("An untimed .txt is not taken for lyrics", lyrics.Lines.Count == 3);
+            var untimedTxt = await service.FindAsync(track, true, CancellationToken.None);
             File.Delete(Path.ChangeExtension(song, ".txt"));
+            check("QueMusic reads timed GBK .txt lyrics and ignores untimed .txt files",
+                gbk.Lines is [{ Text: "国标编码的歌词" }] && untimedTxt.Lines.Count == 3);
 
             // QueMusic records the song about two seconds after it starts; until then the history names the previous one.
             WriteSettings(settings, (other, -1, "上一首.flac"));
             File.SetLastWriteTimeUtc(settings, DateTime.UtcNow.AddMinutes(-1));
             var pending = service.FindAsync(track, true, CancellationToken.None);
             await Task.Delay(1200);
-            check("The previous song's file is not taken while QueMusic has yet to record the song", !pending.IsCompleted);
+            bool waited = !pending.IsCompleted;
             WriteSettings(settings, (song, -1, "人芝居.flac"), (other, -1, "上一首.flac"));
-            lyrics = await pending;
-            check("The song's lyrics are read once QueMusic records it", lyrics.Lines.FirstOrDefault()?.Text == "第一行歌词");
+            var delayed = await pending;
+            check("QueMusic waits for delayed playHistory update instead of returning the previous song",
+                waited && delayed.Lines.FirstOrDefault()?.Text == "第一行歌词");
 
             WriteSettings(settings, (song, -1, "人芝居.flac"));
-            lyrics = await service.FindAsync(track with { Artist = "别的歌手" }, true, CancellationToken.None);
-            check("A file whose artist is not the song's is not taken", lyrics.Lines.Count == 0 && web.Requests > 0);
+            var wrongArtist = await service.FindAsync(track with { Artist = "别的歌手" }, true, CancellationToken.None);
+            string untitled = Path.Combine(folder, "无标签歌曲.flac"); File.WriteAllBytes(untitled, Flac(("LYRICS", "[00:00.00]无标签")));
+            WriteSettings(settings, (new Uri(untitled).AbsoluteUri, -1, "无标签歌曲.flac"));
+            var byFilename = await service.FindAsync(track with { Title = "无标签歌曲.flac", Artist = "未知歌手" }, true, CancellationToken.None);
+            check("QueMusic rejects mismatched artist files and matches untitled file:// entries by filename",
+                wrongArtist.Lines.Count == 0 && web.Requests > 0 && byFilename.Lines is [{ Text: "无标签" }]);
+
+            // Online platform IDs route directly to NetEase, KuGou, and QQ Music.
+            var online = track with { Title = "在线歌曲", Artist = "歌手" };
+            WriteSettings(settings, ("1234567", 1, "在线歌曲"));
+            web.Uris.Clear(); await service.FindAsync(online, true, CancellationToken.None);
+            bool neteaseDirect = web.Uris.FirstOrDefault()?.AbsoluteUri.Contains("music.163.com/api/song/lyric?id=1234567", StringComparison.Ordinal) == true;
+            WriteSettings(settings, ("ABCDEF0123456789ABCDEF0123456789", 0, "在线歌曲"));
+            web.Uris.Clear(); await service.FindAsync(online with { Album = "酷狗" }, true, CancellationToken.None);
+            bool kugouDirect = web.Uris.FirstOrDefault() is { Host: "krcs.kugou.com" } kugou
+                && kugou.Query.Contains("keyword=&", StringComparison.Ordinal) && kugou.Query.Contains("hash=abcdef0123456789abcdef0123456789", StringComparison.Ordinal);
+            WriteSettings(settings, ("002WCV372JMZJw", 3, "在线歌曲"));
+            web.Uris.Clear(); await service.FindAsync(online with { Album = "QQ" }, true, CancellationToken.None);
+            var qq = web.Uris.Where(uri => uri.Host.EndsWith(".y.qq.com", StringComparison.Ordinal)).ToArray();
+            bool qqDirect = qq.Length > 0 && web.Uris[0].Host.EndsWith(".y.qq.com", StringComparison.Ordinal)
+                && qq.All(uri => !uri.AbsolutePath.Contains("search", StringComparison.Ordinal) && Uri.UnescapeDataString(uri.Query).Contains("002WCV372JMZJw", StringComparison.Ordinal));
+            check("QueMusic streams from NetEase, KuGou, and QQ Music look up directly by platform song ID", neteaseDirect && kugouDirect && qqDirect);
 
             int asked = web.Requests;
             WriteSettings(settings, ("https://example.com/stream", 3, "在线歌曲"));
             var watch = System.Diagnostics.Stopwatch.StartNew();
-            lyrics = await service.FindAsync(track with { Title = "在线歌曲" }, true, CancellationToken.None);
-            check("A song QueMusic streams goes straight to the lyric services", web.Requests > asked && watch.Elapsed < TimeSpan.FromSeconds(3));
-
-            // NetEase, KuGou and QQ Music songs are looked up by the ID QueMusic recorded, not by title.
-            var online = track with { Title = "在线歌曲", Artist = "歌手" };
-            WriteSettings(settings, ("1234567", 1, "在线歌曲"));
-            web.Uris.Clear(); await service.FindAsync(online, true, CancellationToken.None);
-            check("A NetEase song QueMusic streams is looked up by its song ID",
-                web.Uris.FirstOrDefault()?.AbsoluteUri.Contains("music.163.com/api/song/lyric?id=1234567", StringComparison.Ordinal) == true);
-            WriteSettings(settings, ("ABCDEF0123456789ABCDEF0123456789", 0, "在线歌曲"));
-            web.Uris.Clear(); await service.FindAsync(online with { Album = "酷狗" }, true, CancellationToken.None);
-            check("A KuGou song is looked up by its file hash, in lower case",
-                web.Uris.FirstOrDefault() is { Host: "krcs.kugou.com" } kugou && kugou.Query.Contains("keyword=&", StringComparison.Ordinal)
-                && kugou.Query.Contains("hash=abcdef0123456789abcdef0123456789", StringComparison.Ordinal));
-            WriteSettings(settings, ("002WCV372JMZJw", 3, "在线歌曲"));
-            web.Uris.Clear(); await service.FindAsync(online with { Album = "QQ" }, true, CancellationToken.None);
-            var qq = web.Uris.Where(uri => uri.Host.EndsWith(".y.qq.com", StringComparison.Ordinal)).ToArray();
-            check("A QQ Music song is looked up by its mid, without a title search on QQ",
-                qq.Length > 0 && web.Uris[0].Host.EndsWith(".y.qq.com", StringComparison.Ordinal) && qq.All(uri => !uri.AbsolutePath.Contains("search", StringComparison.Ordinal)
-                    && Uri.UnescapeDataString(uri.Query).Contains("002WCV372JMZJw", StringComparison.Ordinal)));
+            await service.FindAsync(track with { Title = "在线歌曲" }, true, CancellationToken.None);
+            bool streamFast = web.Requests > asked && watch.Elapsed < TimeSpan.FromSeconds(3);
             WriteSettings(settings, ("BV1xx411c7mD", 2, "在线歌曲"));
             web.Uris.Clear(); await service.FindAsync(online with { Album = "哔哩哔哩" }, true, CancellationToken.None);
-            check("A song from a platform without an ID lookup here is found by title, KuGou first",
-                web.Uris.FirstOrDefault()?.Host == "mobiles.kugou.com");
-
-            string untitled = Path.Combine(folder, "无标签歌曲.flac"); File.WriteAllBytes(untitled, Flac(("LYRICS", "[00:00.00]无标签")));
-            WriteSettings(settings, (new Uri(untitled).AbsoluteUri, -1, "无标签歌曲.flac"));
-            lyrics = await service.FindAsync(track with { Title = "无标签歌曲.flac", Artist = "未知歌手" }, true, CancellationToken.None);
-            check("A file without a title matches its file name, and a file URL is read as its path", lyrics.Lines is [{ Text: "无标签" }]);
-        }
-
-        using (var service = new LyricsService(web.Http, queMusicSettings: () => throw new InvalidOperationException("Another player read QueMusic's settings")))
-        {
-            await service.FindAsync(track with { Source = "foobar2000" }, true, CancellationToken.None);
-            check("Other players never read QueMusic's settings", true);
+            bool otherPlatformSearch = web.Uris.FirstOrDefault()?.Host == "mobiles.kugou.com";
+            using (var isolated = new LyricsService(web.Http, queMusicSettings: () => throw new InvalidOperationException("Another player read QueMusic's settings")))
+                await isolated.FindAsync(track with { Source = "foobar2000" }, true, CancellationToken.None);
+            check("Stream URLs and unsupported platforms search online KuGou-first without delay, and other players ignore QueMusic settings",
+                streamFast && otherPlatformSearch);
         }
     }
 

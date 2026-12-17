@@ -9,6 +9,95 @@ using BrimDeck.Native;
 // read is printed.
 internal static class DeviceChecks
 {
+    public static void UsbBatteryReports(Action<string, bool> check)
+    {
+        var mk = new HidInfo { Path = "mk870", Vendor = 0x3151, Product = 0x4015, ProductName = "FL-ESPORTS MK870" };
+        using var scan = new HidBatteries(Dispatcher.CurrentDispatcher, (_, _) => { });
+        var found = new Dictionary<DeviceSource, List<DeviceBattery>>();
+        scan.ListUnread([mk], [], [], found);
+        check("MK870 on USB without a battery report stays visible with unknown level",
+            found[DeviceSource.Hid] is [{ Kind: DeviceKind.Keyboard, Name: "FL-ESPORTS MK870", Percent: null, Charging: false }]);
+        mk.ProductName = "";
+        found.Clear();
+        scan.ListUnread([mk], [], [], found);
+        check("A shared 4015 cable with no product name is listed without guessing a model",
+            found[DeviceSource.Hid] is [{ Kind: DeviceKind.Keyboard, Percent: null } unknown] && unknown.Name.Contains("3151:4015"));
+
+        // One HIDP_VALUE_CAPS input usage range containing Generic Device Controls / Battery Strength.
+        var cap = new byte[72];
+        cap[0] = 6; cap[2] = 7; cap[6] = 1; cap[12] = 1; cap[44] = 100; cap[56] = 0x1F; cap[58] = 0x21;
+        Hid.AddBatteryFields(cap, BatteryReportType.Input, mk.BatteryFields);
+        check("USB input battery capability keeps its report ID, link and logical range",
+            mk.BatteryFields is [{ Type: BatteryReportType.Input, ReportId: 7, Page: 6, Usage: 0x20, Link: 1, Min: 0, Max: 100 }]);
+        check("A short input report can contain a true zero, but missing bytes cannot supply a level",
+            Hid.ReceivedValue([7, 0, 0], 2, data => data[1]) == 0 && Hid.ReceivedValue([7, 0, 0], 2, data => data[2]) is null
+            && Hid.ReceivedValue([7, 0, 0], 1, data => data[1]) is null);
+        var standard = HidBatteries.StandardBattery(mk, field => field.Type == BatteryReportType.Input ? 57 : null);
+        check("Only a value in the declared range gives a USB percentage",
+            standard is { Kind: DeviceKind.Keyboard, Percent: 57 }
+            && HidBatteries.StandardBattery(mk, _ => null) is null && HidBatteries.StandardBattery(mk, _ => 255) is null);
+        found[DeviceSource.Hid] = [standard!];
+        scan.ListUnread([mk], [], [], found);
+        check("A valid standard report takes precedence over an unread placeholder",
+            found[DeviceSource.Hid] is [{ Percent: 57 }]);
+        mk.BatteryFields.Insert(0, mk.BatteryFields[0] with { Type = BatteryReportType.Feature });
+        check("An unavailable feature report still allows a valid input reading",
+            HidBatteries.StandardBattery(mk, field => field.Type == BatteryReportType.Feature ? throw new TimeoutException() : 43) is { Percent: 43 });
+        cap[0] = 0x85; cap[56] = 0x43; cap[58] = 0x46;
+        Hid.AddBatteryFields(cap, BatteryReportType.Input, mk.BatteryFields, button: true);
+        check("The standard charging flag is read from the declared HID button range",
+            mk.BatteryFields.Last() is { Charging: true, Button: true, Usage: 0x44, ReportId: 7, Link: 1 });
+        check("Charging alone is visible even when the level query times out",
+            HidBatteries.StandardBattery(mk, field => field.Charging ? 1 : field.Type == BatteryReportType.Feature ? throw new TimeoutException() : null)
+                is { Percent: null, Charging: true });
+        check("The reported level and charging flag are independent",
+            HidBatteries.StandardBattery(mk, field => field.Charging ? 1 : 57) is { Percent: 57, Charging: true }
+            && HidBatteries.StandardBattery(mk, field => field.Charging ? 0 : 100) is { Percent: 100, Charging: false }
+            && HidBatteries.StandardBattery(mk, field => field.Charging ? 0 : null) is null
+            && HidBatteries.StandardBattery(mk, field => field.Charging ? 255 : 0) is { Percent: 0, Charging: false });
+        var yzw = new HidInfo { Path = "yzw-keyboard", Vendor = 0x05AC, Product = 0x024F, UsagePage = 1, Usage = 6,
+            FeatureLength = 65, ProductName = "FL-ESPORTS MK870" };
+        var side = new HidInfo { Path = "yzw-vendor", Vendor = 0x05AC, Product = 0x024F, UsagePage = 0xFFFF, Usage = 1,
+            InputLength = 4, InputIds = [5] };
+        found.Clear();
+        scan.ListUnread([side, yzw], [], [], found);
+        bool namedOk = found[DeviceSource.Hid] is [{ Name: "FL-ESPORTS MK870", Kind: DeviceKind.Keyboard, Percent: null, Charging: false }]
+            && BrandFamilies.Find(HidBatteries.Shape(yzw)) is null && BrandFamilies.Find(HidBatteries.Shape(side)) is null;
+        yzw.ProductName = "";
+        found.Clear();
+        scan.ListUnread([yzw], [], [], found);
+        bool unnamedOk = found[DeviceSource.Hid] is [{ Name: var label, Kind: DeviceKind.Keyboard }] && label.Contains("05AC:024F");
+        found[DeviceSource.Hid] = [found[DeviceSource.Hid][0] with { Percent = 63, Charging = true }];
+        scan.ListUnread([yzw], [], [], found);
+        bool realWins = found[DeviceSource.Hid] is [{ Percent: 63, Charging: true }];
+        found.Clear();
+        yzw.FeatureLength = 0;
+        scan.ListUnread([yzw, side], [], [], found);
+        check("#397 05AC:024F keyboard: lists once with USB name or ID fallback, yields to real battery, and ignores bare vendor collection",
+            namedOk && unnamedOk && realWins && found.Count == 0);
+
+        var cables = new[] { (0x0BDA, 0xFFD4, DeviceKind.Mouse), (0x373B, 0x12D3, DeviceKind.Headphones), (0x0955, 0x7210, DeviceKind.Controller) };
+        bool cablesOk = cables.All(c =>
+        {
+            found.Clear();
+            scan.ListUnread([new HidInfo { Path = "usb", Vendor = c.Item1, Product = c.Item2 }], [], [], found);
+            return found[DeviceSource.Hid] is [{ Percent: null, Charging: false } device] && device.Kind == c.Item3;
+        });
+        check("Known USB cables remain listed with their kind when no battery interface answers", cablesOk);
+    }
+
+    public static void PushedNames(Action<string, bool> check)
+    {
+        var receiver = new HidInfo { Path = "vt7-receiver", Vendor = 0x24AE, Product = 0x1413 };
+        var cable = new HidInfo { Path = "vt7-cable", Vendor = 0x24AE, Product = 0x4613 };
+        var battery = new BatteryRead(44);
+
+        check("devices: pushed Rapoo VT7 receiver/cable name the mouse, and a supplied name takes precedence",
+            HidBatteries.Pushed(receiver, Pushes.Kind.Rapoo, battery, name: null) is { Name: "Rapoo VT7", Kind: DeviceKind.Mouse, Lowest: 44 }
+            && HidBatteries.Pushed(cable, Pushes.Kind.Rapoo, battery, name: null) is { Name: "Rapoo VT7", Kind: DeviceKind.Mouse, Lowest: 44 }
+            && HidBatteries.Pushed(receiver, Pushes.Kind.Rapoo, battery, name: "Reported name").Name == "Reported name");
+    }
+
     public static void Run(Action<string, bool> check)
     {
         PathFilters(check);

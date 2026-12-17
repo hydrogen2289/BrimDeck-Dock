@@ -272,45 +272,174 @@ internal static class WeTypeRelayCrypto
         c += d; b = BitOperations.RotateLeft(b ^ c, 7);
     }
 
-    private static readonly BigInteger Poly1305Prime = (BigInteger.One << 130) - 5;
+    private ref struct Poly1305State
+    {
+        private readonly ulong _r0, _r1, _r2, _r3, _r4;
+        private readonly ulong _s1, _s2, _s3, _s4;
+        private readonly ReadOnlySpan<byte> _pad;
+        private ulong _h0, _h1, _h2, _h3, _h4;
+        private Span<byte> _buf;
+        private int _buffered;
+
+        public Poly1305State(ReadOnlySpan<byte> otk32, Span<byte> buf16)
+        {
+            uint t0 = BinaryPrimitives.ReadUInt32LittleEndian(otk32[0..4]) & 0x0FFFFFFFu;
+            uint t1 = BinaryPrimitives.ReadUInt32LittleEndian(otk32[4..8]) & 0x0FFFFFFCu;
+            uint t2 = BinaryPrimitives.ReadUInt32LittleEndian(otk32[8..12]) & 0x0FFFFFFCu;
+            uint t3 = BinaryPrimitives.ReadUInt32LittleEndian(otk32[12..16]) & 0x0FFFFFFCu;
+
+            _r0 = t0 & 0x3FFFFFFu;
+            _r1 = ((t0 >> 26) | (t1 << 6)) & 0x3FFFFFFu;
+            _r2 = ((t1 >> 20) | (t2 << 12)) & 0x3FFFFFFu;
+            _r3 = ((t2 >> 14) | (t3 << 18)) & 0x3FFFFFFu;
+            _r4 = t3 >> 8;
+
+            _s1 = _r1 * 5;
+            _s2 = _r2 * 5;
+            _s3 = _r3 * 5;
+            _s4 = _r4 * 5;
+
+            _pad = otk32[16..32];
+            _buf = buf16;
+            _buffered = 0;
+            _h0 = _h1 = _h2 = _h3 = _h4 = 0;
+        }
+
+        public void Update(ReadOnlySpan<byte> data)
+        {
+            if (_buffered > 0)
+            {
+                int need = 16 - _buffered;
+                if (data.Length < need)
+                {
+                    data.CopyTo(_buf.Slice(_buffered));
+                    _buffered += data.Length;
+                    return;
+                }
+                data[..need].CopyTo(_buf.Slice(_buffered));
+                ProcessBlock(_buf, 16);
+                _buffered = 0;
+                data = data[need..];
+            }
+
+            while (data.Length >= 16)
+            {
+                ProcessBlock(data, 16);
+                data = data[16..];
+            }
+
+            if (!data.IsEmpty)
+            {
+                data.CopyTo(_buf);
+                _buffered = data.Length;
+            }
+        }
+
+        private void ProcessBlock(ReadOnlySpan<byte> block, int len)
+        {
+            uint m0, m1, m2, m3, hibit;
+            if (len == 16)
+            {
+                m0 = BinaryPrimitives.ReadUInt32LittleEndian(block[0..4]);
+                m1 = BinaryPrimitives.ReadUInt32LittleEndian(block[4..8]);
+                m2 = BinaryPrimitives.ReadUInt32LittleEndian(block[8..12]);
+                m3 = BinaryPrimitives.ReadUInt32LittleEndian(block[12..16]);
+                hibit = 1u << 24;
+            }
+            else
+            {
+                Span<byte> tail = stackalloc byte[16];
+                tail.Clear();
+                block[..len].CopyTo(tail);
+                tail[len] = 1;
+                m0 = BinaryPrimitives.ReadUInt32LittleEndian(tail[0..4]);
+                m1 = BinaryPrimitives.ReadUInt32LittleEndian(tail[4..8]);
+                m2 = BinaryPrimitives.ReadUInt32LittleEndian(tail[8..12]);
+                m3 = BinaryPrimitives.ReadUInt32LittleEndian(tail[12..16]);
+                hibit = 0;
+            }
+
+            _h0 += m0 & 0x3FFFFFFu;
+            _h1 += ((m0 >> 26) | (m1 << 6)) & 0x3FFFFFFu;
+            _h2 += ((m1 >> 20) | (m2 << 12)) & 0x3FFFFFFu;
+            _h3 += ((m2 >> 14) | (m3 << 18)) & 0x3FFFFFFu;
+            _h4 += (m3 >> 8) | hibit;
+
+            ulong d0 = _h0 * _r0 + _h1 * _s4 + _h2 * _s3 + _h3 * _s2 + _h4 * _s1;
+            ulong d1 = _h0 * _r1 + _h1 * _r0 + _h2 * _s4 + _h3 * _s3 + _h4 * _s2;
+            ulong d2 = _h0 * _r2 + _h1 * _r1 + _h2 * _r0 + _h3 * _s4 + _h4 * _s3;
+            ulong d3 = _h0 * _r3 + _h1 * _r2 + _h2 * _r1 + _h3 * _r0 + _h4 * _s4;
+            ulong d4 = _h0 * _r4 + _h1 * _r3 + _h2 * _r2 + _h3 * _r1 + _h4 * _r0;
+
+            ulong c = d0 >> 26; _h0 = d0 & 0x3FFFFFFUL;
+            d1 += c; c = d1 >> 26; _h1 = d1 & 0x3FFFFFFUL;
+            d2 += c; c = d2 >> 26; _h2 = d2 & 0x3FFFFFFUL;
+            d3 += c; c = d3 >> 26; _h3 = d3 & 0x3FFFFFFUL;
+            d4 += c; c = d4 >> 26; _h4 = d4 & 0x3FFFFFFUL;
+            _h0 += c * 5; c = _h0 >> 26; _h0 &= 0x3FFFFFFUL;
+            _h1 += c;
+        }
+
+        public void Finish(Span<byte> tag16)
+        {
+            if (_buffered > 0)
+            {
+                ProcessBlock(_buf, _buffered);
+                _buffered = 0;
+            }
+
+            ulong c = _h1 >> 26; _h1 &= 0x3FFFFFFUL;
+            _h2 += c; c = _h2 >> 26; _h2 &= 0x3FFFFFFUL;
+            _h3 += c; c = _h3 >> 26; _h3 &= 0x3FFFFFFUL;
+            _h4 += c; c = _h4 >> 26; _h4 &= 0x3FFFFFFUL;
+            _h0 += c * 5; c = _h0 >> 26; _h0 &= 0x3FFFFFFUL;
+            _h1 += c;
+
+            ulong g0 = _h0 + 5; c = g0 >> 26; g0 &= 0x3FFFFFFUL;
+            ulong g1 = _h1 + c; c = g1 >> 26; g1 &= 0x3FFFFFFUL;
+            ulong g2 = _h2 + c; c = g2 >> 26; g2 &= 0x3FFFFFFUL;
+            ulong g3 = _h3 + c; c = g3 >> 26; g3 &= 0x3FFFFFFUL;
+            ulong g4 = unchecked(_h4 + c - (1UL << 26));
+
+            ulong mask = unchecked((g4 >> 63) - 1UL);
+            g0 &= mask; g1 &= mask; g2 &= mask; g3 &= mask; g4 &= mask;
+            mask = ~mask;
+            _h0 = (_h0 & mask) | g0;
+            _h1 = (_h1 & mask) | g1;
+            _h2 = (_h2 & mask) | g2;
+            _h3 = (_h3 & mask) | g3;
+            _h4 = (_h4 & mask) | g4;
+
+            ulong f0 = (_h0 | (_h1 << 26)) & 0xFFFFFFFFUL;
+            ulong f1 = ((_h1 >> 6) | (_h2 << 20)) & 0xFFFFFFFFUL;
+            ulong f2 = ((_h2 >> 12) | (_h3 << 14)) & 0xFFFFFFFFUL;
+            ulong f3 = ((_h3 >> 18) | (_h4 << 8)) & 0xFFFFFFFFUL;
+
+            f0 += BinaryPrimitives.ReadUInt32LittleEndian(_pad[0..4]);
+            f1 += BinaryPrimitives.ReadUInt32LittleEndian(_pad[4..8]) + (f0 >> 32);
+            f2 += BinaryPrimitives.ReadUInt32LittleEndian(_pad[8..12]) + (f1 >> 32);
+            f3 += BinaryPrimitives.ReadUInt32LittleEndian(_pad[12..16]) + (f2 >> 32);
+
+            BinaryPrimitives.WriteUInt32LittleEndian(tag16[0..4], (uint)f0);
+            BinaryPrimitives.WriteUInt32LittleEndian(tag16[4..8], (uint)f1);
+            BinaryPrimitives.WriteUInt32LittleEndian(tag16[8..12], (uint)f2);
+            BinaryPrimitives.WriteUInt32LittleEndian(tag16[12..16], (uint)f3);
+        }
+    }
 
     private static void ComputeOriginalPoly1305Tag(ReadOnlySpan<byte> otk32, ReadOnlySpan<byte> aad, ReadOnlySpan<byte> ct, Span<byte> tag16)
     {
-        // Build MAC input: aad || le64(aad.Length) || ct || le64(ct.Length) with NO 16-byte padding.
-        byte[] macInput = new byte[aad.Length + 8 + ct.Length + 8];
-        int pos = 0;
-        if (!aad.IsEmpty) { aad.CopyTo(macInput.AsSpan(pos)); pos += aad.Length; }
-        BinaryPrimitives.WriteUInt64LittleEndian(macInput.AsSpan(pos, 8), (ulong)aad.Length); pos += 8;
-        if (!ct.IsEmpty) { ct.CopyTo(macInput.AsSpan(pos)); pos += ct.Length; }
-        BinaryPrimitives.WriteUInt64LittleEndian(macInput.AsSpan(pos, 8), (ulong)ct.Length);
-
-        Span<byte> rBytes = stackalloc byte[16];
-        otk32[..16].CopyTo(rBytes);
-        rBytes[3] &= 15; rBytes[7] &= 15; rBytes[11] &= 15; rBytes[15] &= 15;
-        rBytes[4] &= 252; rBytes[8] &= 252; rBytes[12] &= 252;
-
-        var r = new BigInteger(rBytes, isUnsigned: true, isBigEndian: false);
-        var s = new BigInteger(otk32[16..32], isUnsigned: true, isBigEndian: false);
-        var acc = BigInteger.Zero;
-
-        Span<byte> chunkBuf = stackalloc byte[17];
-        for (int offset = 0; offset < macInput.Length; offset += 16)
-        {
-            int len = Math.Min(16, macInput.Length - offset);
-            chunkBuf[..len].Clear();
-            macInput.AsSpan(offset, len).CopyTo(chunkBuf);
-            chunkBuf[len] = 1;
-            var n = new BigInteger(chunkBuf[..(len + 1)], isUnsigned: true, isBigEndian: false);
-            acc = ((acc + n) * r) % Poly1305Prime;
-        }
-
-        acc += s;
-        tag16.Clear();
-        Span<byte> outBytes = stackalloc byte[20];
-        if (acc.TryWriteBytes(outBytes, out int written, isUnsigned: true, isBigEndian: false))
-            outBytes[..Math.Min(16, written)].CopyTo(tag16);
-        else
-            acc.ToByteArray(isUnsigned: true, isBigEndian: false).AsSpan(0, 16).CopyTo(tag16);
+        // Feed MAC input: aad || le64(aad.Length) || ct || le64(ct.Length) with NO 16-byte padding, stack-only.
+        Span<byte> buf16 = stackalloc byte[16];
+        Span<byte> lenBuf = stackalloc byte[8];
+        var poly = new Poly1305State(otk32, buf16);
+        if (!aad.IsEmpty) poly.Update(aad);
+        BinaryPrimitives.WriteUInt64LittleEndian(lenBuf, (ulong)aad.Length);
+        poly.Update(lenBuf);
+        if (!ct.IsEmpty) poly.Update(ct);
+        BinaryPrimitives.WriteUInt64LittleEndian(lenBuf, (ulong)ct.Length);
+        poly.Update(lenBuf);
+        poly.Finish(tag16);
     }
 
     internal static byte[] PackRelayControlPacket(WeTypeWire c2sPkt)

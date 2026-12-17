@@ -16,14 +16,24 @@ internal sealed class DockService(App app) : IDisposable
         if (_disposed) return;
         if (!settings.DockEnabled)
         {
+            NumKeys.Uninstall();
             _window?.Dispose();
             _window = null;
+            // Never leave the system taskbar hidden once the dock is off.
+            SystemTaskbar.Apply(false);
             return;
         }
         SeedOnce(settings);
         _window ??= new DockWindow(app);
         _window.Apply(settings);
         _window.ShowDock();
+        // Win+1…9 reach the dock's applications while it shows, and nothing else while it doesn't.
+        NumKeys.Install(_window.OrderedApps);
+        // Hide the Windows taskbar only while the dock is shown and the user asked for it; the first hide spawns the
+        // watchdog that restores the taskbar if this process dies without a clean exit.
+        bool wasHidden = SystemTaskbar.IsHidden;
+        SystemTaskbar.Apply(settings.DockHideSystemTaskbar);
+        if (SystemTaskbar.IsHidden && !wasHidden) SystemTaskbar.SpawnWatchdog();
     }
 
     // The first enable seeds the pins from the taskbar's pinned shortcuts (DockWindows.SeedPins). It writes into
@@ -42,7 +52,10 @@ internal sealed class DockService(App app) : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        NumKeys.Uninstall();
         _window?.Dispose();
         _window = null;
+        // Restoring here covers an app exit while the dock was hidden, so the taskbar is never left gone.
+        SystemTaskbar.Restore();
     }
 }

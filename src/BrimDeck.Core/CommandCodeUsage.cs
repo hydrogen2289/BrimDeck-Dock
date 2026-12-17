@@ -113,6 +113,8 @@ public static class CommandCodeUsage
         var organization = whoami.Get("org").Get("id").Text();
         var creditsRead = Read("/alpha/billing/credits" + Query(("orgId", organization)), true);
         var subscriptionRead = Read("/alpha/billing/subscriptions" + Query(("orgId", organization)), false);
+        // Both are awaited, so a failure of the one is not left unobserved when the other fails first.
+        await Task.WhenAll(creditsRead, subscriptionRead);
         var credits = await creditsRead;
         var subscription = await subscriptionRead;
         var start = subscription.Get("data").Get("currentPeriodStart").Text();

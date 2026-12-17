@@ -8,7 +8,7 @@ namespace BrimDeck;
 
 // A six-digit pairing code, one digit to a cell. As an input it takes digits typed or pasted (spaces and dashes in a pasted code
 // are dropped) and reports the code once it is complete; read-only, it shows a code to be typed on another device.
-internal sealed class SyncCodeBox : FrameworkElement
+internal sealed class SyncCodeBox : RasterTextElement
 {
     public const int Digits = 6;
     private const double CellWidth = 42, CellHeight = 50, Gap = 8, GroupGap = 18, Radius = 8;
@@ -103,7 +103,7 @@ internal sealed class SyncCodeBox : FrameworkElement
             var digit = new FormattedText(_text[i].ToString(), CultureInfo.InvariantCulture, FlowDirection.LeftToRight, typeface, 24, ink, dpi);
             // Centred on the digit's own ink: its width across, and the height of a capital above the baseline.
             double capital = typeface.CapsHeight * 24;
-            drawing.DrawText(digit, new Point(x + (CellWidth - digit.Width) / 2, (CellHeight - capital) / 2 - (digit.Baseline - capital)));
+            GlyphPaint.Draw(drawing, digit, new Point(x + (CellWidth - digit.Width) / 2, (CellHeight - capital) / 2 - (digit.Baseline - capital)), this, paintedBackground: true);
         }
     }
     private FontFamily TextElement_FontFamily() => (FontFamily)GetValue(System.Windows.Documents.TextElement.FontFamilyProperty);

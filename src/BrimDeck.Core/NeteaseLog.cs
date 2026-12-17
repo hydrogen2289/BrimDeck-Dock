@@ -125,7 +125,7 @@ public static partial class NeteaseLog
         return value.ValueKind == JsonValueKind.Object && value.TryGetProperty(key, out result) && result.ValueKind == JsonValueKind.Object;
     }
     private static string Value(JsonElement value) => value.ValueKind == JsonValueKind.String ? value.GetString() ?? "" : "";
-    private static string Text(JsonElement obj, string key) => obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(key, out var value) ? Value(value)[..Math.Min(Value(value).Length, 4096)] : "";
+    private static string Text(JsonElement obj, string key) => obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(key, out var value) && Value(value) is var s ? (s.Length > 4096 ? s[..4096] : s) : "";
     private static string Id(JsonElement obj, string key) => obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(key, out var value) &&
         value.ValueKind is JsonValueKind.String or JsonValueKind.Number && value.ToString() is { Length: > 0 and <= 128 } id ? id : "";
     private static double? Number(JsonElement obj, string key) => obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(key, out var value) ? Number(value) : null;

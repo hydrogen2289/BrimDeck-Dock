@@ -60,7 +60,7 @@ public sealed partial class SettingsWindow
         var frame = new Border { BorderThickness = new Thickness(1), Child = panel };
         frame.SetResourceReference(Border.BorderBrushProperty, "SettingsBorder");
         frame.SetResourceReference(Border.BackgroundProperty, "SettingsSurface"); dialog.Content = frame;
-        _notesDialog = dialog; updates.MarkNotesSeen(); dialog.ShowDialog();
+        _notesDialog = dialog; updates.MarkNotesSeen(); dialog.ShowModal();
     }
 
     // One version: its number, a mark when the last update brought it, then its notes.

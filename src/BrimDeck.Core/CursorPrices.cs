@@ -42,7 +42,7 @@ public sealed class CursorPrices
 
     private readonly string? _path;
     private string _account = "";
-    private bool _loaded, _changed;
+    private bool _loaded, _changed, _fitDirty = true;
     public List<CursorSpendSample> Samples { get; private set; } = [];
     public TokenPrices? Prices { get; private set; }
 
@@ -57,7 +57,7 @@ public sealed class CursorPrices
     {
         var hash = AccountHash(account);
         if (_loaded && hash == _account) return;
-        _loaded = true; _account = hash; Samples = []; Prices = null;
+        _loaded = true; _account = hash; Samples = []; Prices = null; _fitDirty = true;
         if (hash.Length == 0 || _path is null) return;
         try
         {
@@ -90,11 +90,15 @@ public sealed class CursorPrices
     public void Update(IReadOnlyCollection<TokenEntry> entries, Func<DateTimeOffset, DateTimeOffset, bool> covered, DateTimeOffset now)
     {
         if (_account.Length == 0) return;
+        bool samplesChanged = false;
         int before = Samples.Count;
-        Samples.RemoveAll(s => now - s.Last > KeepFor);
-        if (Samples.Count > MaxSamples) Samples.RemoveRange(0, Samples.Count - MaxSamples);
+        int dropped = Samples.RemoveAll(s => now - s.Last > KeepFor);
+        if (dropped > 0) samplesChanged = true;
+        if (Samples.Count > MaxSamples) { Samples.RemoveRange(0, Samples.Count - MaxSamples); samplesChanged = true; }
         _changed |= Samples.Count != before;
-        var times = entries.Select(e => e.Time).Order().ToList();
+        var sorted = CopySorted(entries);
+        var times = new DateTimeOffset[sorted.Length];
+        for (int i = 0; i < sorted.Length; i++) times[i] = sorted[i].Time;
         for (int i = 0; i < Samples.Count; i++)
         {
             var sample = Samples[i];
@@ -108,15 +112,28 @@ public sealed class CursorPrices
             long[]? tokens = null;
             if (cutoff is { } at)
             {
-                var week = entries.Where(e => e.Time >= sample.PeriodStart && e.Time <= at).ToList();
-                tokens = [week.Sum(e => e.Input), week.Sum(e => e.Output), week.Sum(e => e.CacheRead), week.Sum(e => e.CacheWrite + e.CacheWriteHour)];
+                long input = 0, output = 0, cacheRead = 0, cacheWrite = 0;
+                int startIdx = LowerBound(times, sample.PeriodStart);
+                for (int j = startIdx; j < sorted.Length && sorted[j].Time <= at; j++)
+                {
+                    var e = sorted[j];
+                    input += e.Input; output += e.Output; cacheRead += e.CacheRead; cacheWrite += e.CacheWrite + e.CacheWriteHour;
+                }
+                tokens = [input, output, cacheRead, cacheWrite];
             }
             if (newest && cutoff == sample.Cutoff && (tokens is null ? sample.Tokens is null : sample.Tokens is not null && tokens.SequenceEqual(sample.Tokens))) continue;
             Samples[i] = sample with { Checked = !newest, Tokens = tokens, Cutoff = tokens is null ? null : cutoff };
             _changed = true;
+            samplesChanged = true;
         }
-        if (Fit(Samples.Where(s => s.Tokens is not null).Select(s => (s.Tokens!, (double)s.UsedCents)).ToList()) is { } prices && prices != Prices)
-        { Prices = prices; _changed = true; }
+        if (samplesChanged || _fitDirty)
+        {
+            _fitDirty = false;
+            var rows = new List<(long[] Tokens, double Cents)>();
+            foreach (var s in Samples) if (s.Tokens is not null) rows.Add((s.Tokens, (double)s.UsedCents));
+            if (Fit(rows) is { } prices && prices != Prices)
+            { Prices = prices; _changed = true; }
+        }
     }
 
     // The latest moment from First to Last, and no later than latest, that no record came within Settle before: the amount
@@ -135,6 +152,18 @@ public sealed class CursorPrices
         return null;
     }
 
+    // The index of the first time >= the given one.
+    private static int LowerBound(IReadOnlyList<DateTimeOffset> times, DateTimeOffset time)
+    {
+        int low = 0, high = times.Count;
+        while (low < high)
+        {
+            int middle = (low + high) / 2;
+            if (times[middle] < time) low = middle + 1; else high = middle;
+        }
+        return low;
+    }
+
     // The index of the first time after the given one.
     private static int After(IReadOnlyList<DateTimeOffset> times, DateTimeOffset time)
     {
@@ -147,29 +176,63 @@ public sealed class CursorPrices
         return low;
     }
 
+    private static int After(TokenEntry[] entries, DateTimeOffset time)
+    {
+        int low = 0, high = entries.Length;
+        while (low < high)
+        {
+            int middle = (low + high) / 2;
+            if (entries[middle].Time <= time) low = middle + 1; else high = middle;
+        }
+        return low;
+    }
+
+    private static TokenEntry[] CopySorted(IReadOnlyCollection<TokenEntry> entries)
+    {
+        var sorted = new TokenEntry[entries.Count];
+        int i = 0;
+        foreach (var entry in entries) sorted[i++] = entry;
+        Array.Sort(sorted, static (a, b) => a.Time.CompareTo(b.Time));
+        return sorted;
+    }
+
     // The amount of each included record, in USD, by key. Within a week, the amount added between two usable readings (the
     // first from zero at the week's start) is shared out among the records between their moments, in proportion to their
     // cost at the worked-out prices, or to their tokens until there are prices. A record after the week's last usable
     // reading, or in a week without one, is priced at the worked-out prices, and has no amount until there are some.
     public Dictionary<string, decimal> Costs(IReadOnlyCollection<TokenEntry> entries)
     {
-        var costs = new Dictionary<string, decimal>();
+        var costs = new Dictionary<string, decimal>(entries.Count);
+        if (entries.Count == 0) return costs;
+        var sorted = CopySorted(entries);
         foreach (var week in Samples.Where(s => s.Tokens is not null && s.Cutoff is not null).GroupBy(s => s.PeriodStart))
         {
             var marks = week.Select(s => (Time: s.Cutoff!.Value, Cents: (decimal)s.UsedCents)).OrderBy(m => m.Time).Prepend((Time: week.Key.AddTicks(-1), Cents: 0m)).ToList();
             decimal reached = 0;
+            int idx = After(sorted, marks[0].Time);
             for (int k = 1; k < marks.Count; k++)
             {
                 // The amount only grows; a reading below an earlier one adds nothing.
                 decimal added = Math.Max(0, marks[k].Cents - reached);
                 reached = Math.Max(reached, marks[k].Cents);
-                var span = entries.Where(e => e.Time > marks[k - 1].Time && e.Time <= marks[k].Time).ToList();
-                decimal weights = span.Sum(Weight);
+                if (marks[k].Time <= marks[k - 1].Time) continue;
+                while (idx < sorted.Length && sorted[idx].Time <= marks[k - 1].Time) idx++;
+                int lo = idx;
+                while (idx < sorted.Length && sorted[idx].Time <= marks[k].Time) idx++;
+                int hi = idx;
+                if (lo >= hi) continue;
+                decimal weights = 0;
+                for (int j = lo; j < hi; j++) weights += Weight(sorted[j]);
                 if (weights <= 0) continue;
-                foreach (var entry in span) costs[entry.Key] = added / 100 * Weight(entry) / weights;
+                decimal dollars = added / 100;
+                for (int j = lo; j < hi; j++)
+                {
+                    var entry = sorted[j];
+                    costs[entry.Key] = dollars * Weight(entry) / weights;
+                }
             }
         }
-        foreach (var entry in entries)
+        foreach (var entry in sorted)
             if (!costs.ContainsKey(entry.Key) && Cost(entry) is { } cost) costs[entry.Key] = cost;
         return costs;
     }
@@ -204,53 +267,117 @@ public sealed class CursorPrices
     // to whole cents and a small share; otherwise the prices are not fixed and none are given.
     public static TokenPrices? Fit(IReadOnlyList<(long[] Tokens, double Cents)> rows)
     {
-        if (rows.Count == 0 || rows.Max(r => r.Cents) < MinimumCents) return null;
-        var used = Enumerable.Range(0, 4).Where(c => rows.Any(r => r.Tokens[c] > 0)).ToArray();
-        if (used.Length == 0 || rows.Select(r => string.Join(",", r.Tokens)).Distinct().Count() < used.Length + 2) return null;
-        var scale = used.Select(c => (double)rows.Max(r => r.Tokens[c])).ToArray();
-        double[]? best = null; double bestError = double.MaxValue;
-        for (int mask = 1; mask < 1 << used.Length; mask++)
+        if (rows.Count == 0) return null;
+        double maxCents = double.MinValue;
+        long max0 = 0, max1 = 0, max2 = 0, max3 = 0;
+        var distinct = new HashSet<(long, long, long, long)>();
+        for (int r = 0; r < rows.Count; r++)
         {
-            var active = Enumerable.Range(0, used.Length).Where(i => (mask & 1 << i) != 0).ToArray();
-            if (Solve(rows, used, scale, active) is not { } solved || solved.Any(p => p < 0)) continue;
-            var prices = new double[used.Length];
-            for (int i = 0; i < active.Length; i++) prices[active[i]] = solved[i];
-            double error = rows.Sum(r => Math.Pow(Predict(r.Tokens, used, scale, prices) - r.Cents, 2));
-            if (error < bestError) { bestError = error; best = prices; }
+            var (t, c) = rows[r];
+            if (c > maxCents) maxCents = c;
+            if (t[0] > max0) max0 = t[0];
+            if (t[1] > max1) max1 = t[1];
+            if (t[2] > max2) max2 = t[2];
+            if (t[3] > max3) max3 = t[3];
+            distinct.Add((t[0], t[1], t[2], t[3]));
         }
-        if (best is null || rows.Any(r => Math.Abs(Predict(r.Tokens, used, scale, best) - r.Cents) > 1 + 0.03 * r.Cents)) return null;
+        if (maxCents < MinimumCents) return null;
+        Span<long> maxes = [max0, max1, max2, max3];
+        var usedList = new List<int>(4);
+        for (int c = 0; c < 4; c++) if (maxes[c] > 0) usedList.Add(c);
+        int m = usedList.Count;
+        if (m == 0 || distinct.Count < m + 2) return null;
+        var used = usedList.ToArray();
+        var scale = new double[m];
+        for (int i = 0; i < m; i++) scale[i] = maxes[used[i]];
+
+        // Build full m x m normal matrix (X^T X) and X^T y once, then slice per active subset mask.
+        var xtx = new double[m, m];
+        var xty = new double[m];
+        Span<double> x = stackalloc double[4];
+        for (int r = 0; r < rows.Count; r++)
+        {
+            var (tokens, cents) = rows[r];
+            for (int i = 0; i < m; i++) x[i] = tokens[used[i]] / scale[i];
+            for (int i = 0; i < m; i++)
+            {
+                double xi = x[i];
+                for (int j = i; j < m; j++) xtx[i, j] += xi * x[j];
+                xty[i] += xi * cents;
+            }
+        }
+        for (int i = 0; i < m; i++)
+            for (int j = 0; j < i; j++) xtx[i, j] = xtx[j, i];
+
+        double[]? best = null; double bestError = double.MaxValue;
+        Span<int> active = stackalloc int[4];
+        Span<double> solved = stackalloc double[4];
+        var prices = new double[m];
+        for (int mask = 1; mask < 1 << m; mask++)
+        {
+            int k = 0;
+            for (int i = 0; i < m; i++) if ((mask & 1 << i) != 0) active[k++] = i;
+            if (!SolveFromNormal(xtx, xty, active[..k], solved[..k])) continue;
+            bool neg = false;
+            for (int i = 0; i < k; i++) if (solved[i] < 0) { neg = true; break; }
+            if (neg) continue;
+            Array.Clear(prices);
+            for (int i = 0; i < k; i++) prices[active[i]] = solved[i];
+            double error = 0;
+            for (int r = 0; r < rows.Count; r++)
+            {
+                double diff = Predict(rows[r].Tokens, used, scale, prices) - rows[r].Cents;
+                error += diff * diff;
+            }
+            if (error < bestError) { bestError = error; best = (double[])prices.Clone(); }
+        }
+        if (best is null) return null;
+        for (int r = 0; r < rows.Count; r++)
+            if (Math.Abs(Predict(rows[r].Tokens, used, scale, best) - rows[r].Cents) > 1 + 0.03 * rows[r].Cents) return null;
         decimal? Price(int kind) => Array.IndexOf(used, kind) is var i and >= 0 ? (decimal)Math.Round(best[i] / scale[i] / 100 * 1e12) / 1e12m : null;
         return new(Price(0) ?? 0, Price(1) ?? 0, Price(2), Price(3), null);
     }
 
-    private static double Predict(long[] tokens, int[] used, double[] scale, double[] prices) => used.Select((c, i) => tokens[c] / scale[i] * prices[i]).Sum();
+    private static double Predict(long[] tokens, int[] used, double[] scale, double[] prices)
+    {
+        double sum = 0;
+        for (int i = 0; i < used.Length; i++) sum += tokens[used[i]] / scale[i] * prices[i];
+        return sum;
+    }
 
-    // Least squares over the active kinds, with each column scaled to at most 1 and a ridge term of a millionth of the
+    // Least squares over the active kinds from the precomputed normal matrix, with a ridge term of a millionth of the
     // largest diagonal entry.
-    private static double[]? Solve(IReadOnlyList<(long[] Tokens, double Cents)> rows, int[] used, double[] scale, int[] active)
+    private static bool SolveFromNormal(double[,] xtx, double[] xty, ReadOnlySpan<int> active, Span<double> solved)
     {
         int k = active.Length;
-        var a = new double[k, k + 1];
-        foreach (var (tokens, cents) in rows)
+        Span<double> a = stackalloc double[k * (k + 1)];
+        int stride = k + 1;
+        double maxDiag = 0;
+        for (int i = 0; i < k; i++)
         {
-            var x = active.Select(i => tokens[used[i]] / scale[i]).ToArray();
-            for (int i = 0; i < k; i++)
-            {
-                for (int j = 0; j < k; j++) a[i, j] += x[i] * x[j];
-                a[i, k] += x[i] * cents;
-            }
+            int ai = active[i];
+            for (int j = 0; j < k; j++) a[i * stride + j] = xtx[ai, active[j]];
+            a[i * stride + k] = xty[ai];
+            double d = a[i * stride + i];
+            if (d > maxDiag) maxDiag = d;
         }
-        double ridge = 1e-6 * Enumerable.Range(0, k).Max(i => a[i, i]);
-        if (ridge <= 0) return null;
-        for (int i = 0; i < k; i++) a[i, i] += ridge;
+        double ridge = 1e-6 * maxDiag;
+        if (ridge <= 0) return false;
+        for (int i = 0; i < k; i++) a[i * stride + i] += ridge;
         for (int p = 0; p < k; p++)
         {
             int pivot = p;
-            for (int r = p + 1; r < k; r++) if (Math.Abs(a[r, p]) > Math.Abs(a[pivot, p])) pivot = r;
-            for (int c = 0; c <= k; c++) (a[p, c], a[pivot, c]) = (a[pivot, c], a[p, c]);
+            for (int r = p + 1; r < k; r++) if (Math.Abs(a[r * stride + p]) > Math.Abs(a[pivot * stride + p])) pivot = r;
+            if (pivot != p)
+                for (int c = 0; c <= k; c++) (a[p * stride + c], a[pivot * stride + c]) = (a[pivot * stride + c], a[p * stride + c]);
             for (int r = 0; r < k; r++)
-                if (r != p) { double f = a[r, p] / a[p, p]; for (int c = p; c <= k; c++) a[r, c] -= f * a[p, c]; }
+                if (r != p)
+                {
+                    double f = a[r * stride + p] / a[p * stride + p];
+                    for (int c = p; c <= k; c++) a[r * stride + c] -= f * a[p * stride + c];
+                }
         }
-        return Enumerable.Range(0, k).Select(i => a[i, k] / a[i, i]).ToArray();
+        for (int i = 0; i < k; i++) solved[i] = a[i * stride + k] / a[i * stride + i];
+        return true;
     }
 }

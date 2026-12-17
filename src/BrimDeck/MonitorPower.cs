@@ -26,7 +26,7 @@ internal sealed record PowerOptions(PowerStyle Style, int Low, bool Battery, Rea
 // The parts come in as the page opens (PowerOptions.Animate), whether or not a reading is there yet: each rises a few DIP into place as
 // it fades in, the battery a beat after the power; the battery's fill eases to its reading and the curve is drawn from left to right.
 // The figures show each reading as it comes, as the page's other figures do. Before the first reading they are dashes.
-internal sealed class PowerBlock : FrameworkElement
+internal sealed class PowerBlock : RasterTextElement
 {
     // The look of the panel this element is drawn in (PanelLook.Of); the main look outside a panel.
     private PanelLook Look => PanelLook.Of(this);
@@ -49,6 +49,7 @@ internal sealed class PowerBlock : FrameworkElement
     private string _spoken = "";
     // The watts that reach the top of the curve, worked out once per reading.
     private double _top = 10;
+    private readonly DrawingCache<(IReadOnlyList<double>, double, double, double, PowerCurve, string)> _curve = new();
 
     public PowerBlock(MonitorColors colors, PowerOptions options, double body, double caption, double row)
     {
@@ -112,7 +113,7 @@ internal sealed class PowerBlock : FrameworkElement
     // is listed as not read, and can be chosen to see why).
     private bool Has(PowerView view) => view switch
     {
-        PowerView.Cpu => _cpu.History.Count > 0 || _power.OrDefault is { } s && PowerResolver.PartWatts(s, "cpu") is not null,
+        PowerView.Cpu => _cpu.History.Count > 0 || _power.OrDefault is { } s && (s.MissingCpuReason.Length > 0 || PowerResolver.PartWatts(s, "cpu") is not null),
         PowerView.Gpu => _gpu.History.Count > 0 || _power.OrDefault is { } g && (PowerResolver.PartWatts(g, "gpu") is not null || g.Missing.Count > 0),
         _ => true
     };
@@ -143,7 +144,7 @@ internal sealed class PowerBlock : FrameworkElement
         for (int i = 0; i < rows; i++) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         void Put(string text, int row, int column, bool dim, HorizontalAlignment align, Thickness margin, int span = 1)
         {
-            var block = new TextBlock { Text = text, HorizontalAlignment = align, Margin = margin, Opacity = dim ? .65 : 1 };
+            var block = new BrowserLabel { Text = text, HorizontalAlignment = align, Margin = margin, Opacity = dim ? .65 : 1 };
             System.Windows.Documents.Typography.SetNumeralAlignment(block, FontNumeralAlignment.Tabular);
             Grid.SetRow(block, row); Grid.SetColumn(block, column); Grid.SetColumnSpan(block, span);
             grid.Children.Add(block);
@@ -165,7 +166,7 @@ internal sealed class PowerBlock : FrameworkElement
         var content = new StackPanel();
         content.Children.Add(grid);
         for (int n = 0; n < table.Notes.Count; n++)
-            content.Children.Add(new TextBlock
+            content.Children.Add(new BrowserLabel
             {
                 Text = table.Notes[n], TextWrapping = TextWrapping.Wrap, MaxWidth = 420,
                 HorizontalAlignment = HorizontalAlignment.Left, Opacity = .65,
@@ -247,29 +248,34 @@ internal sealed class PowerBlock : FrameworkElement
     protected override void OnRender(DrawingContext drawing)
     {
         double w = ActualWidth, ppd = MonitorDraw.PixelsPerDip(this), now = Eased.Now;
+        using var pixels = MonitorDraw.On(this, ppd);
         drawing.DrawRectangle(Brushes.Transparent, null, new Rect(0, 0, w, ActualHeight));
         var c = ColumnsAt(ppd);
         double appear = Math.Clamp(_appear.At(now), 0, 1);
         if (appear <= .001) return;
         // Each part rises into its place as it fades in, the battery a beat after the power.
         double first = Clamp01(appear), second = Clamp01((appear - .22) / .78);
-        void Row(double t, Action draw)
-        {
-            if (t <= .001) return;
-            if (t >= .999) { draw(); return; }
-            drawing.PushOpacity(t); drawing.PushTransform(new TranslateTransform(0, (1 - t) * 6));
-            draw();
-            drawing.Pop(); drawing.Pop();
-        }
         var line = new Rect(0, 0, w, _row);
         double end = w;
         if (Shared)
         {
             var places = BatteryPlaces(line, c, ppd);
             _batteryLeft = places.Left; end = Math.Max(0, places.Left - Gap);
-            Row(second, () => Battery(drawing, line, ppd, places, now));
+            if (second > .001)
+            {
+                bool partial = second < .999;
+                if (partial) { drawing.PushOpacity(second); drawing.PushTransform(MonitorDraw.Offset(0, (1 - second) * 6)); }
+                Battery(drawing, line, ppd, places, now);
+                if (partial) { drawing.Pop(); drawing.Pop(); }
+            }
         }
-        Row(first, () => Power(drawing, new Rect(0, 0, end, _row), ppd, c, now));
+        if (first > .001)
+        {
+            bool partial = first < .999;
+            if (partial) { drawing.PushOpacity(first); drawing.PushTransform(MonitorDraw.Offset(0, (1 - first) * 6)); }
+            Power(drawing, new Rect(0, 0, end, _row), ppd, c, now);
+            if (partial) { drawing.Pop(); drawing.Pop(); }
+        }
     }
 
     private double BaselineOf(Rect line) => Math.Round(line.Y + line.Height / 2 + _body * .38);
@@ -279,15 +285,15 @@ internal sealed class PowerBlock : FrameworkElement
     {
         double baseline = BaselineOf(line);
         var number = MonitorDraw.Text(figure, _body + 1, color, ppd, strong: true);
-        MonitorDraw.Baseline(drawing, number, right - number.WidthIncludingTrailingWhitespace, baseline);
-        if (unit.Length > 0) MonitorDraw.Baseline(drawing, MonitorDraw.Text(unit, _caption, Look.Tertiary, ppd), unitX, baseline);
+        MonitorDraw.BaselineKept(drawing, number, right - number.WidthIncludingTrailingWhitespace, baseline);
+        if (unit.Length > 0) MonitorDraw.BaselineKept(drawing, MonitorDraw.Text(unit, _caption, Look.Tertiary, ppd), unitX, baseline);
     }
 
     // A short text whose right edge is the line's.
     private void RightText(DrawingContext drawing, string text, string color, Rect line, double ppd)
     {
         var formatted = MonitorDraw.Text(text, _caption, color, ppd);
-        MonitorDraw.Baseline(drawing, formatted, line.Right - formatted.WidthIncludingTrailingWhitespace, BaselineOf(line));
+        MonitorDraw.BaselineKept(drawing, formatted, line.Right - formatted.WidthIncludingTrailingWhitespace, BaselineOf(line));
     }
 
     // The power: the bolt, the watts of the view, its name, its curve and its mean.
@@ -301,7 +307,7 @@ internal sealed class PowerBlock : FrameworkElement
             known ? Skin.Draw : Look.Tertiary, Skin, ppd);
         double right = line.X + c.Figure + c.Number;
         FigureAt(drawing, watts is { } figure ? PowerFormat.Compact(figure, 9999) : "—", watts is null ? "" : "W", Look.Primary, line, ppd, right, right + 3);
-        MonitorDraw.Baseline(drawing, MonitorDraw.Text(PowerText.ViewName(_view), _caption, Look.Secondary, ppd), line.X + c.Label, BaselineOf(line));
+        MonitorDraw.BaselineKept(drawing, MonitorDraw.Text(PowerText.ViewName(_view), _caption, Look.Secondary, ppd), line.X + c.Label, BaselineOf(line));
         if (!known) return;
         double curveLeft = line.X + c.Middle, curveRight = line.Right;
         // The mean keeps its room from the start, so the curve does not shrink when it appears; a line too short for both has the curve only.
@@ -314,8 +320,10 @@ internal sealed class PowerBlock : FrameworkElement
         {
             // Drawn from the left as the page opens.
             double reveal = Clamp01(_reveal.At(now));
-            if (reveal < .999) drawing.PushClip(new RectangleGeometry(new Rect(curveLeft, line.Y, (curveRight - curveLeft) * reveal, line.Height)));
-            PowerGlyphs.Curve(drawing, new Rect(curveLeft, line.Y + 2, curveRight - curveLeft, line.Height - 4), history, _top, Skin);
+            double cw = curveRight - curveLeft, ch = line.Height - 4;
+            if (reveal < .999) drawing.PushClip(new RectangleGeometry(new Rect(curveLeft, line.Y, cw * reveal, line.Height)));
+            MonitorDraw.Place(drawing, new Point(curveLeft, line.Y + 2), _curve.Get((history, cw, ch, _top, Skin.Look.Curve, Skin.Draw), context =>
+                PowerGlyphs.Curve(context, new Rect(0, 0, cw, ch), history, _top, Skin)));
             if (reveal < .999) drawing.Pop();
         }
     }
@@ -328,7 +336,7 @@ internal sealed class PowerBlock : FrameworkElement
         bool known = _battery.TryGet(out var battery);
         var visual = known ? BatteryVisual.Of(battery!, _options.Low) : new BatteryVisual(0, BatteryState.Discharging, false, MemoryLevel.Normal);
         double share = Clamp01(_fill.At(now));
-        if (place.Text.Length > 0) MonitorDraw.Baseline(drawing, MonitorDraw.Text(place.Text, _caption, Look.Secondary, ppd), place.Words, BaselineOf(line));
+        if (place.Text.Length > 0) MonitorDraw.BaselineKept(drawing, MonitorDraw.Text(place.Text, _caption, Look.Secondary, ppd), place.Words, BaselineOf(line));
         PowerGlyphs.Battery(drawing, new Rect(place.Drawing, Math.Round((mid - height / 2) * ppd) / ppd, BatteryWidth(ppd), height), visual, Skin, ppd, share, compact: false, unknown: !known);
         FigureAt(drawing, known ? MonitorFormat.Percent(battery!.Percent / 100) : "—", known ? "%" : "", known ? _colors.Level(visual.Level, Look.Primary) : Look.Primary, line, ppd, place.NumberRight, place.Unit);
     }

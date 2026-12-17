@@ -29,18 +29,10 @@ public partial class MainWindow
         double round = Look.Corner(6);
         return new CornerRadius(above ? 0 : round, above ? 0 : round, below ? 0 : round, below ? 0 : round);
     }
-    // order: the list's entries from top to bottom.
-    private void JoinPicked(Border row, Guid id, IEnumerable<Guid> order)
+    private void JoinPicked(Border row, Guid id, Guid? aboveId, Guid? belowId)
     {
         if (!_picked.Contains(id)) return;
-        Guid? before = null; bool above = false, below = false, found = false;
-        foreach (var other in order)
-        {
-            if (found) { below = _picked.Contains(other); break; }
-            if (other == id) { found = true; above = before is { } last && _picked.Contains(last); }
-            before = other;
-        }
-        row.CornerRadius = RowCorners(above, below);
+        row.CornerRadius = RowCorners(aboveId is { } a && _picked.Contains(a), belowId is { } b && _picked.Contains(b));
     }
 
     // Keeps what is chosen to the side given.

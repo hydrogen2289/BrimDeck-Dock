@@ -23,7 +23,7 @@ internal sealed partial class MonitorView
     private bool _cpuTrend, _gpuTrend;
 
     public MonitorView(IReadOnlyList<ExpandedGridTile> tiles, int columns, MonitorLayout layout, MonitorColors colors, MonitorMain main, ProcessSort sort,
-        MonitorProcessView processView, Action<ProcessSort> sortChanged, Action<bool> hold, Action<GpuSample> gpuChanged, bool temperatures,
+        Action<ProcessSort> sortChanged, Action<bool> hold, Action<GpuSample> gpuChanged, bool temperatures,
         PowerOptions power, CoreDisplay coreDisplay = CoreDisplay.Auto, bool free = false, int matrixColumns = 0,
         FrameworkElement? emptyMessage = null)
     {
@@ -53,7 +53,7 @@ internal sealed partial class MonitorView
 
         foreach (var tile in tiles)
         {
-            var reading = GridReading(tile, layout, colors, sort, processView, sortChanged, hold, gpuChanged, temperatures,
+            var reading = GridReading(tile, layout, colors, sort, sortChanged, hold, gpuChanged, temperatures,
                 power, coreDisplay, free, matrixColumns);
             // A reading sits in the middle of its tile's height, so readings side by side in a row line up however many lines each has.
             if (tile.Item is not (ExpandedItem.Cpu or ExpandedItem.Gpu or ExpandedItem.Processes))
@@ -104,7 +104,7 @@ internal sealed partial class MonitorView
     }
 
     private FrameworkElement GridReading(ExpandedGridTile tile, MonitorLayout layout, MonitorColors colors, ProcessSort sort,
-        MonitorProcessView processView, Action<ProcessSort> sortChanged, Action<bool> hold, Action<GpuSample> gpuChanged, bool temperatures,
+        Action<ProcessSort> sortChanged, Action<bool> hold, Action<GpuSample> gpuChanged, bool temperatures,
         PowerOptions power, CoreDisplay coreDisplay, bool free, int matrixColumns)
     {
         switch (tile.Item)
@@ -131,12 +131,12 @@ internal sealed partial class MonitorView
                 { VerticalAlignment = VerticalAlignment.Top };
             case ExpandedItem.Storage when tile.Letter is { } letter:
             {
-                var drive = new StorageBlock(colors, layout.Body, layout.Caption, layout.StorageRow, 1, 1, temperatures, free, alignCardBaseline: true)
+                var drive = new StorageBlock(colors, layout.Body, layout.Caption, layout.StorageRow, 1, 1, free, alignCardBaseline: true, temperatures: temperatures)
                 { VerticalAlignment = VerticalAlignment.Top };
                 _driveCards.Add((letter, drive));
                 var host = new Grid();
                 host.Children.Add(drive);
-                var missing = new TextBlock
+                var missing = new BrowserLabel
                 {
                     Text = Loc.T($"{letter} 暂无读数", $"{letter} · No drive reading"),
                     FontSize = layout.Caption,
@@ -154,10 +154,10 @@ internal sealed partial class MonitorView
                 return _power = new PowerBlock(colors, power, layout.Body, layout.Caption, layout.StorageRow)
                 { VerticalAlignment = VerticalAlignment.Top };
             case ExpandedItem.Processes:
-                _list = new ProcessListView(layout, sort, processView, sortChanged, hold, Open);
+                _list = new ProcessListView(layout, sort, sortChanged, hold, Open);
                 return _list!;
             default:
-                return new TextBlock { Text = Loc.T("暂无读数", "No reading"), Foreground = UI.Brush(Look.Tertiary),
+                return new BrowserLabel { Text = Loc.T("暂无读数", "No reading"), Foreground = UI.Brush(Look.Tertiary),
                     FontSize = layout.Caption, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
         }
     }
@@ -186,7 +186,7 @@ internal sealed partial class MonitorView
             if (graph)
             {
                 var cores = _cpuGraph = new ColumnGraph(double.PositiveInfinity, layout.Caption, labels: false,
-                    name: Loc.T("CPU 各核心占用", "CPU usage by core"), display: coreDisplay, matrixColumns: matrixColumns)
+                    name: Loc.T("CPU 各核心占用", "CPU usage by core"), display: coreDisplay, matrixColumns: matrixColumns, fill: true)
                 { Margin = new Thickness(0, 4, 0, 2) };
                 Grid.SetRow(cores, 1);
                 content.Children.Add(cores);

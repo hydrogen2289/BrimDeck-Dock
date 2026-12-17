@@ -1,7 +1,8 @@
 namespace BrimDeck.Core;
 
-// Dispatch only confirms that a command was sent. Keep its visual target separate
-// from native progress until the player reports the new position.
+// Dispatch only confirms that a command was sent: the target leads the player until it reports the move. It plays on from the
+// target while the report is on its way, so a sweep driven by this keeps moving, and falls back to native progress once the
+// player confirms the position.
 public sealed class MediaSeekPreview
 {
     public sealed record Request(MediaTrack Track, TimeSpan Target, DateTimeOffset StartedAt);
@@ -39,8 +40,11 @@ public sealed class MediaSeekPreview
     public TimeSpan Position(MediaTrack track, DateTimeOffset now)
     {
         Observe(track, now);
-        return Pending is { } request
-            ? TimeSpan.FromSeconds(Math.Clamp((request.Target - track.Start).TotalSeconds, 0, track.Duration.TotalSeconds))
-            : track.Position(now);
+        if (Pending is not { } request) return track.Position(now);
+        // The target plays on from where it was set, at the player's own rate, so a lyric sweep carried by this keeps moving while
+        // the player has yet to report the move. A sample that confirms it takes over within Observe's tolerance, without a step back.
+        double rate = double.IsFinite(track.Rate) ? Math.Max(0, track.Rate) : 1;
+        double lead = track.State == MediaState.Playing ? Math.Max(0, (now - request.StartedAt).TotalSeconds) * rate : 0;
+        return TimeSpan.FromSeconds(Math.Clamp((request.Target - track.Start).TotalSeconds + lead, 0, track.Duration.TotalSeconds));
     }
 }

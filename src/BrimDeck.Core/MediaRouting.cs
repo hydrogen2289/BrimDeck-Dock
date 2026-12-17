@@ -123,6 +123,10 @@ public static class MediaRouting
     // span (to 0.28 seconds within seven seconds, measured), and the position is taken from its middle; taking each report
     // as it came would leave the position up to a second behind and move the progress bar back and forth. A report outside
     // the span is a seek or a new start, and begins a new span.
+    // A report that falls outside the span by no more than WholeSecondJitter widens the span to reach it instead of beginning a
+    // new one, which would move the position by up to half a second; the span stays at most a second wide. How far Apple
+    // Music's stamps stray was not measured. A seek that moves the start by just over a second is taken the same way.
+    public static readonly TimeSpan WholeSecondJitter = TimeSpan.FromMilliseconds(150);
     public sealed record WholeSecondStart(MediaTrack Song, DateTimeOffset Earliest, DateTimeOffset Latest);
     public static (MediaTrack Track, WholeSecondStart? Start) FromWholeSeconds(WholeSecondStart? known, MediaTrack read)
     {
@@ -130,13 +134,72 @@ public static class MediaRouting
         if (read is not { State: MediaState.Playing, HasTimeline: true, Rate: 1 } || reported.Ticks % TimeSpan.TicksPerSecond != 0) return (read, null);
         var latest = read.PositionAt - reported;
         var earliest = latest - TimeSpan.FromSeconds(1);
-        if (known is not null && known.Song.Duration == read.Duration && SameSong(known.Song, read) && known.Earliest < latest && earliest < known.Latest)
+        if (known is not null && known.Song.Duration == read.Duration && SameSong(known.Song, read))
         {
-            if (known.Earliest > earliest) earliest = known.Earliest;
-            if (known.Latest < latest) latest = known.Latest;
+            if (known.Earliest < latest && earliest < known.Latest)
+            {
+                if (known.Earliest > earliest) earliest = known.Earliest;
+                if (known.Latest < latest) latest = known.Latest;
+            }
+            else if (latest <= known.Earliest && known.Earliest - latest <= WholeSecondJitter)
+            {
+                earliest = latest;
+                latest = known.Latest - earliest > TimeSpan.FromSeconds(1) ? earliest + TimeSpan.FromSeconds(1) : known.Latest;
+            }
+            else if (earliest >= known.Latest && earliest - known.Latest <= WholeSecondJitter)
+            {
+                latest = earliest;
+                earliest = latest - known.Earliest > TimeSpan.FromSeconds(1) ? latest - TimeSpan.FromSeconds(1) : known.Earliest;
+            }
         }
         var middle = earliest + (latest - earliest) / 2;
         return (read with { ReportedPosition = read.Start + (read.PositionAt - middle) }, new(read, earliest, latest));
+    }
+
+    // One of the player's audio sessions as the level meter reads it: its process, whether it is active, and its peak meter.
+    public readonly record struct AudioSessionCandidate(uint ProcessId, string ProcessName, bool Active, float Peak = 0)
+    {
+        public bool Sounds => Peak > SoundingPeak;
+    }
+    // A session's peak meter above this is taken as sound (NaN is not).
+    public const float SoundingPeak = 0.005f;
+
+    // The process whose sound is captured: one that sounds, then one that is active, then the process the player's sound is
+    // known to come from (MediaAppTarget.ProcessName: AMPLibraryAgent for Apple Music, not its window's AppleMusic), in that
+    // order; the first listed among equals. Null when there is none.
+    public static uint? PickAudioSession(IReadOnlyList<AudioSessionCandidate> sessions, string preferredProcess)
+    {
+        int Rank(AudioSessionCandidate s) => (s.Sounds ? 4 : 0) + (s.Active ? 2 : 0)
+            + (preferredProcess.Length > 0 && string.Equals(s.ProcessName, preferredProcess, StringComparison.OrdinalIgnoreCase) ? 1 : 0);
+        uint? best = null; int bestRank = -1;
+        foreach (var s in sessions)
+            if (Rank(s) is var rank && rank > bestRank) { best = s.ProcessId; bestRank = rank; }
+        return best;
+    }
+
+    public enum AudioCaptureAction { Keep, Switch, FallbackToPeak }
+    // Unreadable: the captured process's own session sounds while its capture hears nothing, so capturing it again would not help.
+    public readonly record struct SilentCaptureDecision(AudioCaptureAction Action, uint? ProcessId = null, bool Unreadable = false);
+
+    // What the level meter does while the capture hears nothing (captured null: the session peaks drive the bars). A session
+    // that sounds in another process not found unreadable before is captured instead, so a sound that comes from a process other
+    // than the one chosen (or from a session opened later) is found. When only the captured process or unreadable ones sound,
+    // the session peaks drive the bars. When nothing sounds (paused, or between songs) the capture stays.
+    public static SilentCaptureDecision EvaluateSilentCapture(IReadOnlyList<AudioSessionCandidate> sessions, uint? captured, IReadOnlySet<uint> unreadable,
+        string preferredProcess)
+    {
+        bool capturedSounds = false, sounds = false;
+        var others = new List<AudioSessionCandidate>();
+        foreach (var s in sessions)
+        {
+            if (!s.Sounds) continue;
+            sounds = true;
+            if (s.ProcessId == captured) capturedSounds = true;
+            else if (!unreadable.Contains(s.ProcessId)) others.Add(s);
+        }
+        if (PickAudioSession(others, preferredProcess) is { } next) return new(AudioCaptureAction.Switch, next, capturedSounds);
+        if (sounds && captured is not null) return new(AudioCaptureAction.FallbackToPeak, null, capturedSounds);
+        return new(AudioCaptureAction.Keep);
     }
 
     // Apple Music reports a pause right after its position is changed and plays on half a second later (measured: Paused

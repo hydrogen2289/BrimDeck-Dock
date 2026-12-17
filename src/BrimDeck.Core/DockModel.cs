@@ -18,8 +18,9 @@ public enum DockShape { Notch, Island }
 // the window's own bottom edge); Always tucks whenever the pointer leaves. Saved as numbers; append only.
 public enum DockAutoHide { Off, Maximized, Always }
 
-// The dock's fixed measures, in DIPs. Thickness is the one the user chooses (DeckSettings.DockThickness); the cell
-// and icon follow it so the proportions of the default (48 thick, a 36 cell, a 23 icon) hold at every size.
+// The dock's fixed measures, in DIPs. They follow PixelPerch's own (src/taskbar/bar.rs and layout.rs): the buttons and
+// icons keep their size whatever thickness is chosen; the thickness only makes the strip taller and the air around
+// them larger, as it does in PixelPerch.
 public static class DockMetrics
 {
     public const double ThicknessDefault = 48, ThicknessMin = 32, ThicknessMax = 72;
@@ -28,8 +29,30 @@ public static class DockMetrics
     public const double CornerRadius = 14, ShoulderRadius = 10;
     // Clear room at each end of the row, inside the surface.
     public const double EndPadding = 6;
-    // The running indicator under an icon: a short pill, longer and in the accent color for the foreground app.
+    // One button: Start, Search and each application cell are 36 DIP wide (PixelPerch's BUTTON_W), and the app icon
+    // inside is 20 DIP (ICON), the search glyph 19 DIP (SEARCH_ICON).
+    public const double ButtonWidth = 36;
+    public const double DividerWidth = 13;
+    public const double IconSize = 20, SearchIconSize = 19;
+    // The tail after the divider: the tray and the speaker/network/quick-settings buttons are 30 DIP wide with 15 DIP
+    // glyphs (TRAY_W, MIC_ICON); the language is 48 DIP, the battery 62 (16 DIP icon and its percentage), the clock
+    // 74, the network's speed readout 46 beside its button, and the show-desktop strip 22 at the very end.
+    public const double TailWidth = 30, LangWidth = 48, BatteryWidth = 62, ClockWidth = 74, SpeedWidth = 46, DesktopWidth = 22;
+    public const double StatusIconSize = 15, TrayIconSize = 16, BatteryIconSize = 16;
+    // Text: the clock's two lines, the language's two lines and the battery's percentage are 12 DIP (TEXT_SIZE, on a
+    // 16 DIP line, LINE_H); the speed readout's two lines are 11 DIP (SPEED_TEXT); the badge's count is 9 DIP.
+    public const double ClockTextSize = 12, LineHeight = 16, SpeedTextSize = 11, BadgeTextSize = 9, BadgeHeight = 13;
+    // The Start button: four 7.25 DIP panes with a 1.5 DIP gap in a 16 DIP square (LOGO, LOGO_GAP), rounded 1.5 DIP.
+    public const double LogoSize = 16, LogoGap = 1.5, LogoRadius = 1.5;
+    // The square behind an icon (HIGHLIGHT, HIGHLIGHT_RADIUS): 28 DIP with 7 DIP corners; a two-line part (the clock
+    // and the language) may use 2 * LINE_H + 2 = 34 DIP.
+    public const double HighlightSize = 28, HighlightRadius = 7, TwoLineHighlight = 34;
+    // The running indicator under an icon: a short 6 DIP pill, longer (16 DIP) and in the accent colour for the
+    // foreground app; 3 DIP thick.
     public const double IndicatorWidth = 6, IndicatorForegroundWidth = 16, IndicatorHeight = 3;
+    // The frame around the badge's count (its red) and the glass's least solidity: PixelPerch never lets the dock's
+    // glass go below 20% solid (its OPACITY_MIN), so at full transparency it still reads as a tinted panel.
+    public const double MinimumGlass = 0.2;
     // How much the icon under the pointer grows, and over how many cells the growth falls away (DockModel.Magnify).
     public const double MagnifyPeak = 0.35, MagnifyReachCells = 2;
     // The strip a tucked dock leaves at the edge, and how long the pointer must push into it to reveal the dock.
@@ -37,10 +60,35 @@ public static class DockMetrics
     public const int RevealPushMilliseconds = 120;
     public const int MaximumPinned = 64;
 
-    public static double Cell(double thickness) => Math.Clamp(thickness - 12, 24, 60);
-    public static double Icon(double cell) => Math.Round(cell * 0.64);
+    // The button width and icon size no longer follow the thickness (kept as the shape the rest of the code and the
+    // tests call them through).
+    public static double Cell(double thickness) => ButtonWidth;
+    public static double Icon(double cell) => IconSize;
     public static double FitThickness(double thickness) =>
         double.IsFinite(thickness) ? Math.Clamp(Math.Round(thickness), ThicknessMin, ThicknessMax) : ThicknessDefault;
+
+    // The dock surface's opacity for the transparency setting (0 opaque .. 100 most see-through): 1 - p, never below
+    // PixelPerch's 20% solid. 50 gives the 50% dark glass of PixelPerch's default theme (tint #1C1C1E at 0x80).
+    public static double GlassOpacity(int transparency) =>
+        Math.Clamp(1 - Math.Clamp(transparency, 0, 100) / 100.0, MinimumGlass, 1);
+
+    // How far above the cell's bottom the running pill sits: midway between the cell's edge and the icon's highlight,
+    // as PixelPerch's pill_rect puts it. The highlight is the 28 DIP square, narrowed on a narrow cell and squashed
+    // on a thin dock.
+    public static double PillInset(double thickness, double cellWidth)
+    {
+        double highlight = Math.Min(HighlightSize, Math.Min(Math.Max(0, cellWidth - 4), Math.Max(0, thickness - 8)));
+        return ((thickness - highlight) / 2 - IndicatorHeight) / 2;
+    }
+
+    // The battery's glyph (Segoe Fluent Icons): ten steps from empty to full (E850..E85A, E83F for full), a bolt
+    // beside the steps while charging (E85A.., E83E at nine tenths, EA93 full), as PixelPerch picks it.
+    public static char BatteryGlyph(int percent, bool charging)
+    {
+        int tenth = (int)Math.Min(10, Math.Round(Math.Clamp(percent, 0, 100) / 10.0, MidpointRounding.AwayFromZero));
+        if (charging) return tenth == 10 ? '\uEA93' : tenth == 9 ? '\uE83E' : (char)(0xE85A + tenth);
+        return tenth == 10 ? '\uE83F' : (char)(0xE850 + tenth);
+    }
 }
 
 // One pinned application as the native layer resolved it. Target is what settings keep and what launching uses: an

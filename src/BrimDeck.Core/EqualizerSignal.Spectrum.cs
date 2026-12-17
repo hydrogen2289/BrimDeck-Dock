@@ -100,7 +100,18 @@ public sealed partial class EqualizerSignal
         if (fromFlow) for (int i = 0; i < _bars; i++) _state[i] = Sample(now - i * BarDelay);
         // Without input for a while the player has gone quiet, and nothing but silence needs no analysis at all: let the bars fall.
         bool heard = !double.IsNaN(_lastInput) && now - _lastInput < IdleSeconds && Analyse(now, dt);
-        if (!heard) Fall(dt);
+        if (!heard)
+        {
+            bool any = false;
+            for (int i = 0; i < _bars; i++) if (_state[i] > 0) { any = true; break; }
+            if (any) Fall(dt);
+            else if (!entering && _publishedBars == _bars)
+            {
+                // Already settled at silence: keep _publishedAt fresh without copying or recalculating.
+                lock (_gate) { _publishedAt = now; }
+                return;
+            }
+        }
         lock (_gate)
         {
             Array.Copy(_state, _published, _bars); _publishedBars = _bars; _publishedAt = now; _running = (int)EqualizerMode.Spectrum;

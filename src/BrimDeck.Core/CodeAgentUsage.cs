@@ -113,6 +113,7 @@ public enum CreditPeriod { Busy, Normal, Idle }
 public sealed class CreditHours
 {
     private readonly Dictionary<(CreditPeriod Period, bool Weekend), List<(double From, double To)>> _hours = [];
+    private double[] _weekdayBoundaries = [], _weekendBoundaries = [];
     public IReadOnlyDictionary<CreditPeriod, double> Rates { get; }
 
     private CreditHours(Dictionary<CreditPeriod, double> rates) => Rates = rates;
@@ -133,7 +134,23 @@ public sealed class CreditHours
                         hours.Add((from, to));
                     }
         }
-        return result._hours.Keys.Any(key => key.Period == CreditPeriod.Busy) ? result : null;
+        if (!result._hours.Keys.Any(key => key.Period == CreditPeriod.Busy)) return null;
+        result._weekdayBoundaries = BuildBoundaries(result, false);
+        result._weekendBoundaries = BuildBoundaries(result, true);
+        return result;
+    }
+
+    private static double[] BuildBoundaries(CreditHours hours, bool weekend)
+    {
+        var set = new SortedSet<double> { 0 };
+        foreach (var period in new[] { CreditPeriod.Busy, CreditPeriod.Normal })
+            if (hours._hours.TryGetValue((period, weekend), out var ranges))
+                foreach (var (from, to) in ranges)
+                {
+                    if (from >= 0 && from < 24) set.Add(from);
+                    if (to > 0 && to < 24) set.Add(to);
+                }
+        return [.. set];
     }
 
     public IReadOnlyList<(double From, double To)> Ranges(CreditPeriod period, bool weekend) =>
@@ -142,22 +159,40 @@ public sealed class CreditHours
     public CreditPeriod At(DateTimeOffset time)
     {
         var china = time.ToOffset(CodeAgentUsage.ServiceOffset);
-        bool weekend = china.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday;
-        double hour = china.TimeOfDay.TotalHours;
-        foreach (var period in new[] { CreditPeriod.Busy, CreditPeriod.Normal })
-            if (Ranges(period, weekend).Any(range => hour >= range.From && hour < range.To)) return period;
+        return AtHour(china.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday, china.TimeOfDay.TotalHours);
+    }
+
+    private CreditPeriod AtHour(bool weekend, double hour)
+    {
+        if (_hours.TryGetValue((CreditPeriod.Busy, weekend), out var busy))
+            for (int i = 0; i < busy.Count; i++) if (hour >= busy[i].From && hour < busy[i].To) return CreditPeriod.Busy;
+        if (_hours.TryGetValue((CreditPeriod.Normal, weekend), out var normal))
+            for (int i = 0; i < normal.Count; i++) if (hour >= normal[i].From && hour < normal[i].To) return CreditPeriod.Normal;
         return CreditPeriod.Idle;
     }
 
-    // The next time at which the period changes, looked for on the quarter hour (the definition uses whole hours) over the next
-    // eight days; null when it never changes.
+    // The next time at which the period changes over the next eight days, jumping directly across range boundaries in O(ranges);
+    // null when it never changes.
     public DateTimeOffset? NextChange(DateTimeOffset time)
     {
-        var now = At(time);
         var china = time.ToOffset(CodeAgentUsage.ServiceOffset);
-        var step = new DateTimeOffset(china.Year, china.Month, china.Day, china.Hour, china.Minute / 15 * 15, 0, china.Offset).AddMinutes(15);
-        for (var at = step; at < time.AddDays(8); at = at.AddMinutes(15))
-            if (At(at) != now) return at;
+        var now = AtHour(china.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday, china.TimeOfDay.TotalHours);
+        var limit = time.AddDays(8);
+        var dayStart = new DateTimeOffset(china.Year, china.Month, china.Day, 0, 0, 0, china.Offset);
+        for (int day = 0; day <= 8; day++)
+        {
+            var date = dayStart.AddDays(day);
+            bool weekend = date.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday;
+            var boundaries = weekend ? _weekendBoundaries : _weekdayBoundaries;
+            for (int i = 0; i < boundaries.Length; i++)
+            {
+                double h = boundaries[i];
+                var candidate = date.AddHours(h);
+                if (candidate <= time) continue;
+                if (candidate >= limit) return null;
+                if (AtHour(weekend, h) != now) return candidate;
+            }
+        }
         return null;
     }
 

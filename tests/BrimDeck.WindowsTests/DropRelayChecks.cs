@@ -7,9 +7,7 @@ using System.Windows.Threading;
 using BrimDeck.Native;
 
 // Files dragged over a lens of TaskbarMirror (DeckSettings.ForceTopmost, or a lifted taskbar) must reach the panel it shows (issue
-// 361): the lens is registered as a drop target with WPF's own drop target for the panel's window (DropRelay). Here a plain window
-// stands for the lens; OLE's calls on the registered target are made directly with a point on screen over an element of the WPF
-// window, which must see the drag and the drop. No real drag, file or input is involved.
+// 361): the lens is registered as a drop target with WPF's own drop target for the panel's window (DropRelay).
 internal static class DropRelayChecks
 {
     public static void Run(Action<string, bool> check)
@@ -24,11 +22,9 @@ internal static class DropRelayChecks
             var panel = new WindowInteropHelper(window).Handle;
             // WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE; WS_POPUP, never shown.
             lens = CreateWindowEx(0x80 | 0x08000000, "STATIC", "lens", 0x80000000, 0, 0, 10, 10, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
-            check("drop relay: a stand-in lens window is made", lens != IntPtr.Zero);
+            bool registered = lens != IntPtr.Zero && DropRelay.Register(lens, panel) && !DropRelay.Register(lens, panel);
+            check("drop relay: stand-in lens registers once with OLE", registered);
             if (lens == IntPtr.Zero) return;
-
-            check("drop relay: the lens is registered as a drop target", DropRelay.Register(lens, panel));
-            check("drop relay: OLE holds that registration", !DropRelay.Register(lens, panel));
 
             object? made = DropRelay.Make(panel);
             var calls = made?.GetType().GetInterfaces().FirstOrDefault(type => type.GUID == new Guid("00000122-0000-0000-C000-000000000046"));
@@ -45,14 +41,29 @@ internal static class DropRelayChecks
 
             object[] enter = [data, 1, point, (int)DragDropEffects.Copy]; // MK_LBUTTON
             calls.GetMethod("OleDragEnter")!.Invoke(made, enter);
-            check("drop relay: the element under the point sees the files come in", entered == 1);
-            check("drop relay: the element's answer goes back to the drag", (int)enter[3] == (int)DragDropEffects.Copy);
             object[] drop = [data, 0, point, (int)DragDropEffects.Copy];
             calls.GetMethod("OleDrop")!.Invoke(made, drop);
-            check("drop relay: the element under the point takes the files", dropped == 1 && files is [@"C:\nowhere\file.txt"]);
-
             DropRelay.Revoke(lens);
-            check("drop relay: revoking ends the registration", DropRelay.Register(lens, panel));
+            check("drop relay: OLE enter/drop reach the target with effect and files, and revoke releases registration",
+                entered == 1 && (int)enter[3] == (int)DragDropEffects.Copy && dropped == 1
+                && files is [@"C:\nowhere\file.txt"] && DropRelay.Register(lens, panel));
+
+            // The drop helper's drag (DropHelper), raised on the window by its point on screen (DropRelay.Forward).
+            var forward = DropRelay.Forward.For(panel);
+            check("drop relay: a drag from the drop helper can be raised on the window", forward is not null);
+            if (forward is null) return;
+            entered = 0; dropped = 0; files = null;
+            int over = 0, left = 0;
+            target.DragOver += (_, e) => { over++; e.Effects = DragDropEffects.Copy; e.Handled = true; };
+            target.DragLeave += (_, _) => left++;
+            var helped = new DataObject(DataFormats.FileDrop, new[] { @"C:\nowhere\序号" });
+            bool enteredOk = forward.Enter(helped, 1, point, (int)DragDropEffects.Copy) == (int)DragDropEffects.Copy && entered == 1;
+            bool overOk = forward.Over(1, point, (int)DragDropEffects.Copy) == (int)DragDropEffects.Copy && over == 1;
+            forward.Leave();
+            check("drop relay: helper enter, over and leave reach the element", enteredOk && overOk && left == 1);
+            forward.Enter(helped, 1, point, (int)DragDropEffects.Copy);
+            forward.Drop(helped, 0, point, (int)DragDropEffects.Copy);
+            check("drop relay: helper drop delivers Unicode file paths to the element", dropped == 1 && files is [@"C:\nowhere\序号"]);
         }
         finally
         {

@@ -14,6 +14,7 @@ namespace BrimDeck;
 // the width, side by side, and appear only when the next step is the user's. Icons come from Windows' own icon font.
 internal abstract class FileTransferDialog : Window
 {
+    protected override System.Windows.Automation.Peers.AutomationPeer OnCreateAutomationPeer() => new TitledWindowPeer(this);
     internal enum Badge { None, Done, Failed }
 
     protected const string PhoneGlyph = "", LaptopGlyph = "", DesktopGlyph = "", QrGlyph = "",
@@ -24,6 +25,13 @@ internal abstract class FileTransferDialog : Window
     // The part that changes with the state, under the subject.
     protected readonly StackPanel Stage = new();
     private readonly ContentControl _hero = new() { Focusable = false, HorizontalAlignment = HorizontalAlignment.Stretch };
+    private FrameworkElement? _iconOwner;
+    private Action? _iconHandler;
+    private Grid? _progressTrack;
+    private Border? _progressFill;
+    private TextBlock? _progressWhat, _progressMuch;
+    private double _progressShare;
+    protected bool HasProgress => _progressTrack is not null;
 
     protected FileTransferDialog(SettingsTheme theme, string title)
     {
@@ -36,8 +44,19 @@ internal abstract class FileTransferDialog : Window
         FontFamily = UI.PanelFont; Background = UI.Brush(Palette.Surface); Foreground = UI.Brush(Palette.Primary);
         Native.SettingsChrome.Apply(this); ResizeMode = ResizeMode.NoResize;
         SourceInitialized += (_, _) => Native.SettingsChrome.SetTheme(this, Palette.Dark);
+        Closed += (_, _) => UnsubscribeIcon();
         TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
         Content = Frame(title);
+    }
+
+    private void UnsubscribeIcon()
+    {
+        if (_iconHandler is { } handler)
+        {
+            ShelfFiles.IconsChanged -= handler;
+            _iconHandler = null;
+        }
+        _iconOwner = null;
     }
 
     private FrameworkElement Frame(string title)
@@ -66,7 +85,7 @@ internal abstract class FileTransferDialog : Window
         var chrome = new FrameworkElementFactory(typeof(Border), "Chrome");
         chrome.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
         chrome.SetValue(Border.BackgroundProperty, Brushes.Transparent);
-        var glyph = new FrameworkElementFactory(typeof(TextBlock), "Glyph");
+        var glyph = new FrameworkElementFactory(typeof(BrowserLabel), "Glyph");
         glyph.SetValue(TextBlock.TextProperty, "");
         glyph.SetValue(TextBlock.FontFamilyProperty, Icons);
         glyph.SetValue(TextBlock.FontSizeProperty, 10.0);
@@ -89,7 +108,7 @@ internal abstract class FileTransferDialog : Window
         return close;
     }
 
-    protected static TextBlock Glyph(string glyph, double size, string color) => new()
+    protected static TextBlock Glyph(string glyph, double size, string color) => new BrowserLabel()
     {
         Text = glyph, FontFamily = Icons, FontSize = size, Foreground = UI.Brush(color),
         HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
@@ -110,6 +129,7 @@ internal abstract class FileTransferDialog : Window
     // The middle of the window: a picture with its name and a line under it.
     protected void Hero(FrameworkElement picture, string name, string? meta, Badge badge = Badge.None)
     {
+        if (_iconOwner is not null && !ReferenceEquals(_iconOwner, picture)) UnsubscribeIcon();
         var hero = new StackPanel { HorizontalAlignment = HorizontalAlignment.Stretch };
         var holder = new Grid { Width = 72, Height = 72, HorizontalAlignment = HorizontalAlignment.Center };
         holder.Children.Add(picture);
@@ -136,18 +156,23 @@ internal abstract class FileTransferDialog : Window
     // The file's own large picture (a thumbnail for pictures), at 64 units; with several files, a count on its corner.
     protected FrameworkElement FilePicture(string path, int count = 1)
     {
+        UnsubscribeIcon();
         var grid = new Grid { Width = 72, Height = 72 };
         var image = new Image { Width = 64, Height = 64, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
         RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.HighQuality);
         void Load()
         {
-            if (ShelfFiles.Large(path, 128) is { } large) image.Source = large;
+            if (ShelfFiles.Large(path, 128) is { } large)
+            {
+                if (!ReferenceEquals(image.Source, large)) image.Source = large;
+            }
             else if (image.Source == null && ShelfFiles.Icon(path) is { } small) image.Source = small;
         }
         Load();
         void Arrived() => Dispatcher.InvokeAsync(Load);
-        ShelfFiles.Changed += Arrived;
-        Closed += (_, _) => ShelfFiles.Changed -= Arrived;
+        _iconOwner = grid;
+        _iconHandler = Arrived;
+        ShelfFiles.IconsChanged += Arrived;
         grid.Children.Add(image);
         if (count > 1)
         {
@@ -175,7 +200,11 @@ internal abstract class FileTransferDialog : Window
 
     // ---- The state ----
 
-    protected void Clear() => Stage.Children.Clear();
+    protected void Clear()
+    {
+        _progressTrack = null; _progressFill = null; _progressWhat = null; _progressMuch = null;
+        Stage.Children.Clear();
+    }
 
     protected TextBlock Say(string text, string? color = null, double size = 12.5)
     {
@@ -185,26 +214,37 @@ internal abstract class FileTransferDialog : Window
         return line;
     }
 
-    // A thin bar with what is happening on the left and how far on the right under it.
+    // A thin bar with what is happening on the left and how far on the right under it; updates in place on progress ticks.
     protected void Progress(string label, double share)
     {
         share = Math.Clamp(share, 0, 1);
-        var track = new Grid { Height = 6 };
+        _progressShare = share;
+        string percent = Math.Round(share * 100) + "%";
+        if (_progressTrack is not null && _progressFill is not null && _progressWhat is not null && _progressMuch is not null)
+        {
+            _progressWhat.Text = label;
+            _progressMuch.Text = percent;
+            if (_progressTrack.ActualWidth > 0)
+                _progressFill.Width = Math.Max(share > 0 ? 6 : 0, _progressTrack.ActualWidth * share);
+            AutomationProperties.SetName(_progressTrack, label + " " + percent);
+            return;
+        }
+        var track = _progressTrack = new Grid { Height = 6 };
         track.Children.Add(new Border { CornerRadius = new CornerRadius(3), Background = UI.Brush(Palette.Inset) });
-        var fill = new Border { CornerRadius = new CornerRadius(3), HorizontalAlignment = HorizontalAlignment.Left };
+        var fill = _progressFill = new Border { CornerRadius = new CornerRadius(3), HorizontalAlignment = HorizontalAlignment.Left };
         fill.SetResourceReference(Border.BackgroundProperty, "SettingsAccent");
-        track.SizeChanged += (_, e) => fill.Width = Math.Max(share > 0 ? 6 : 0, e.NewSize.Width * share);
+        track.SizeChanged += (_, e) => fill.Width = Math.Max(_progressShare > 0 ? 6 : 0, e.NewSize.Width * _progressShare);
         track.Children.Add(fill);
         Stage.Children.Add(track);
         var under = new Grid { Margin = new Thickness(0, 8, 0, 0) };
         under.ColumnDefinitions.Add(new ColumnDefinition());
         under.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        var what = UI.Line(label, 12, Palette.Secondary); what.TextTrimming = TextTrimming.CharacterEllipsis; what.Margin = new Thickness(0, 0, 12, 0);
-        var much = UI.Line(Math.Round(share * 100) + "%", 12, Palette.Primary); much.FontWeight = FontWeights.SemiBold;
+        var what = _progressWhat = UI.Line(label, 12, Palette.Secondary); what.TextTrimming = TextTrimming.CharacterEllipsis; what.Margin = new Thickness(0, 0, 12, 0);
+        var much = _progressMuch = UI.Line(percent, 12, Palette.Primary); much.FontWeight = FontWeights.SemiBold;
         Grid.SetColumn(much, 1);
         under.Children.Add(what); under.Children.Add(much);
         Stage.Children.Add(under);
-        AutomationProperties.SetName(track, label + " " + much.Text);
+        AutomationProperties.SetName(track, label + " " + percent);
     }
 
     // Where the files go: a folder glyph and the folder's name, the full path on hover.

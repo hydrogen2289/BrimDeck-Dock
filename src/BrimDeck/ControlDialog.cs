@@ -13,6 +13,7 @@ namespace BrimDeck;
 // neutral surfaces, the accent only on the primary action. DialogResult is true once confirmed.
 internal abstract class ControlDialog : Window
 {
+    protected override System.Windows.Automation.Peers.AutomationPeer OnCreateAutomationPeer() => new TitledWindowPeer(this);
     protected readonly SettingsPalette Palette;
     protected readonly StackPanel Body = new();
 
@@ -54,19 +55,22 @@ internal abstract class ControlDialog : Window
             Child = new System.Windows.Shapes.Path { Data = Geometry.Parse("M 7,1 A 6,6 0 1 1 6.99,1 M 7,6.5 V 10 M 7,4 V 4.1"), Width = 14, Height = 14,
                 Stroke = UI.Brush(Palette.Tertiary), StrokeThickness = 1.2, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round,
                 VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center } };
-        info.ToolTip = new ToolTip { Content = new TextBlock { Text = how, TextWrapping = TextWrapping.Wrap, MaxWidth = 320 } };
+        info.ToolTip = new ToolTip { Content = new BrowserLabel { Text = how, TextWrapping = TextWrapping.Wrap, MaxWidth = 320 } };
         ToolTipService.SetInitialShowDelay(info, 0);
         AutomationProperties.SetName(info, Loc.T("修改方式说明", "How the file is changed")); AutomationProperties.SetHelpText(info, how);
         Body.Children.Add(new HelpHeading(label, info) { HorizontalAlignment = HorizontalAlignment.Left });
     }
 
-    // The notice about the debugging port: a shield and a heading on an inset surface. Its text is added into the panel returned.
-    protected StackPanel AddNotice(string heading)
+    // The notice about the debugging port (a shield), or about what may go wrong (warning: a triangle): the mark and a heading
+    // on an inset surface. Its text is added into the panel returned.
+    protected StackPanel AddNotice(string heading, bool warning = false)
     {
         var notice = new StackPanel();
         var head = new StackPanel { Orientation = Orientation.Horizontal };
-        head.Children.Add(new System.Windows.Shapes.Path { Width = 15, Height = 15, Stretch = Stretch.Uniform,
-            Data = Geometry.Parse("M8,1.5 L13.5,3.6 V7.4 C13.5,10.7 11.2,13.3 8,14.5 C4.8,13.3 2.5,10.7 2.5,7.4 V3.6 Z M5.6,8 L7.4,9.8 L10.6,6.4"),
+        // The triangle is drawn in its 16 × 16 box as it is, so that it stays centered on the heading's line.
+        head.Children.Add(new System.Windows.Shapes.Path { Width = warning ? 16 : 15, Height = warning ? 16 : 15, Stretch = warning ? Stretch.None : Stretch.Uniform,
+            Data = Geometry.Parse(warning ? "M8,1.8 L14.6,13.6 H1.4 Z M8,6.2 V9.4 M8,11.5 V11.6"
+                : "M8,1.5 L13.5,3.6 V7.4 C13.5,10.7 11.2,13.3 8,14.5 C4.8,13.3 2.5,10.7 2.5,7.4 V3.6 Z M5.6,8 L7.4,9.8 L10.6,6.4"),
             Stroke = UI.Brush(Palette.Secondary), StrokeThickness = 1.4, StrokeLineJoin = PenLineJoin.Round,
             StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center });
         head.Children.Add(Text(heading, 13.5, Palette.Primary, true)); notice.Children.Add(head);

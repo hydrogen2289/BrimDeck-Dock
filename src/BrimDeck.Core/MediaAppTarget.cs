@@ -23,9 +23,16 @@ public static class MediaAppTarget
     // a one-word id is a process name; an id with dots is the application's own choice and says nothing about its
     // executable, so cutting "BroNekoX.QueMusic" at its last dot would look for a "BroNekoX" process. Such applications,
     // and packaged ones, are matched by the id Windows resolves for their processes instead (see Plays and Belongs).
+    // A packaged id ("PackageFamilyName!App") has no path separator, so a path keeps its executable even when a folder's
+    // name has a "!" in it ("D:\Apps!\QQMusic.exe").
     public static string ProcessName(string appId)
     {
-        string lower = appId.ToLowerInvariant();
+        bool path = appId.Contains('\\') || appId.Contains('/');
+        bool isExe = appId.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && (path || !appId.Contains('!'));
+        if (!isExe && path) return "";
+        string name = isExe ? Path.GetFileNameWithoutExtension(appId) : appId;
+        string lower = name.ToLowerInvariant();
+        if (lower is "cloudy" or "io.github.nya-owo.cloud-nya") return "Cloudy";
         if (lower.Contains("cloudmusic") || lower.Contains("netease")) return "cloudmusic";
         if (lower.Contains("qqmusic")) return "QQMusic";
         if (lower.Contains("msedge")) return "msedge";
@@ -33,10 +40,18 @@ public static class MediaAppTarget
         // Apple Music's sound comes from its AMPLibraryAgent.exe, not AppleMusic.exe (measured in the audio sessions); its
         // window is matched by package family.
         if (lower.Contains("applemusic")) return "AMPLibraryAgent";
+        if (isExe) return name;
         if (appId.Contains('!')) return "";
-        if (lower.EndsWith(".exe", StringComparison.Ordinal)) return Path.GetFileNameWithoutExtension(appId);
-        return appId.Contains('.') || appId.Contains('\\') ? "" : appId;
+        return appId.Contains('.') ? "" : appId;
     }
+
+    // Whether a media session, by its AppUserModelID, is the session of the player read through its own connection (named by
+    // its process name: "QQMusic", "cloudmusic", "kugou"). The connection's entry stands for the session, which is not listed
+    // again. It is the rule that names the session's player (ProcessName), so a session shown under the player's name is never
+    // left beside the connection's entry: an id other than the executable's file name ("QQMusic", "Tencent.QQMusic") listed the
+    // same song twice (issue #401).
+    public static bool SessionOf(string appId, string player) =>
+        player.Length > 0 && string.Equals(ProcessName(appId), player, StringComparison.OrdinalIgnoreCase);
 
     // Whether a process with an audio session is the owner's: its known process, a process Windows identifies by the same
     // application id or package, or a process of the executable the id names. Every one of the owner's processes counts,
@@ -54,6 +69,7 @@ public static class MediaAppTarget
     public static string DisplayName(string appId, Func<string, string?> registered)
     {
         string lower = appId.ToLowerInvariant();
+        if (ProcessName(appId) == "Cloudy") return "Cloudy";
         if (lower.Contains("cloudmusic") || lower.Contains("netease")) return "网易云音乐";
         if (lower.Contains("qqmusic")) return "QQ 音乐";
         if (lower == "kugou") return "酷狗音乐";
@@ -64,6 +80,8 @@ public static class MediaAppTarget
         if (lower.Contains("qiyi")) return "爱奇艺";
         // QueMusic's lyrics are read from its local files, which needs its name whether or not Windows lists it.
         if (lower == "bronekox.quemusic") return "QueMusic";
+        // Soda Music's lyrics are found through its own queue file, which needs its name whatever its session id is.
+        if (appId == "汽水音乐" || lower.Contains("sodamusic")) return "汽水音乐";
         string id = appId.Split('!')[0];
         if (lower.EndsWith(".exe", StringComparison.Ordinal)) return Path.GetFileNameWithoutExtension(id);
         return registered(appId) is { Length: > 0 } name ? name : id;

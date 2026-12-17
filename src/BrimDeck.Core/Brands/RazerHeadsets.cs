@@ -30,18 +30,19 @@ namespace BrimDeck.Core;
 //   XOR checksum at 62 (domain 0x80 receiver/dongle, 0x00 USB cable; answer 02 02 <60..> .. 80 <domain|80> <cmd> <01|02>
 //   <len> <value>). Kraken V4 (056C) answers one frame at a time so only level (0x21) is asked on 0xFF14; V2 HyperSpeed,
 //   V4 Pro and Kitty V3 Pro also ask charging (0x2A). V4 Pro and Kitty V3 Pro expose Report 02 on 0xFF00 or 0xFF14.
-// - BlackShark V3 X HyperSpeed (057D PC rx, 0A5B Xbox rx): Feature Report 0x07 (07 00 03 ... 02 07 80 00 ... CRC at 62,
-//   XOR of bytes 3..60); answer gives level 1..100 at [10] (verified on 0A5B at 92 %).
+// - BlackShark V3 X HyperSpeed (057D PC rx, 0A5B Xbox rx, 1021 PlayStation rx): Feature Report 0x07 (07 00 03 ... 02 07 80
+//   00 ... CRC at 62, XOR of bytes 3..60); answer gives level 1..100 at [10] (verified on 0A5B at 92 %). 1021 shares the
+//   device type of 057D and 0A5B in Synapse's device bundles (OpenSynapse's table of them; AGPL, facts only).
 // Not taken: the Barracuda X 2022 (0552) speaks Airoha RACE behind an app-mode switch with no documented undo and gives only a
 // voltage; 0536, which HaloBattery lists for PA after a report (its issue #256, still open) without an answer from it. The
-// BlackShark V3 / V3 Pro (057A, 0579, 0577, 0576), read at most every five minutes, are in RazerBlackSharkV3.
+// BlackShark V3 / V3 Pro and their PlayStation and Xbox models, read at most every five minutes, are in RazerBlackSharkV3.
 [BrandFamilies]
 public static class RazerHeadsets
 {
     public const int Vendor = 0x1532;
     public static readonly int[] Status2020 = [0x0528, 0x051C];
     public static readonly int[] Pa = [0x0555, 0x0556, 0x0583];
-    public static readonly int[] V3x = [0x057D, 0x0A5B];
+    public static readonly int[] V3x = [0x057D, 0x0A5B, 0x1021];
     public const int BarracudaPro = 0x053A, KrakenV4 = 0x056C;
     private const byte Battery = 0x21;
 

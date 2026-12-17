@@ -76,6 +76,18 @@ internal static class PasteInput
         return sent == inputs.Length;
     }
 
+    // Types the text into the window in front as characters (KEYEVENTF_UNICODE: each UTF-16 unit arrives as VK_PACKET and then
+    // WM_CHAR, an emoji beyond the basic plane as its two halves), without the clipboard. Used by the clipboard page's "表情" and
+    // "符号" (ShelfService.Type).
+    public static bool SendText(string text)
+    {
+        if (text.Length == 0) return true;
+        INPUT Unit(char unit, uint flags) => new() { Type = 1, Data = new INPUTUNION { Keyboard = new KEYBDINPUT { Scan = unit, Flags = 4 | flags } } };
+        var inputs = new INPUT[text.Length * 2];
+        for (int i = 0; i < text.Length; i++) { inputs[2 * i] = Unit(text[i], 0); inputs[2 * i + 1] = Unit(text[i], 2); }
+        return SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>()) == inputs.Length;
+    }
+
     [StructLayout(LayoutKind.Sequential)] private struct INPUT { public uint Type; public INPUTUNION Data; }
     [StructLayout(LayoutKind.Explicit)] private struct INPUTUNION { [FieldOffset(0)] public MOUSEINPUT Mouse; [FieldOffset(0)] public KEYBDINPUT Keyboard; }
     [StructLayout(LayoutKind.Sequential)] private struct MOUSEINPUT { public int X, Y; public uint MouseData, Flags, Time; public UIntPtr ExtraInfo; }

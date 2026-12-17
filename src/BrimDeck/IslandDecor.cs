@@ -34,6 +34,7 @@ internal sealed class IslandDecor
     public IslandDecor(PanelDecor decor) => _decor = decor;
 
     public static IslandDecor? For(PanelPalette palette) => palette.Effects.Decor is { } decor ? new IslandDecor(decor) : null;
+    internal static void ClearCaches() => CausticTiles.Clear();
 
     public void Draw(DrawingContext dc, Size size, Geometry outline)
     {
@@ -184,7 +185,7 @@ internal sealed class IslandDecor
             for (int i = 10; i >= 0; i--) g.LineTo(Stem(i / 10.0) + new Vector(0, .012 * (1 - i / 10.0)), true, true);
         }
         geometry.Freeze();
-        var drawing = new GeometryDrawing(Frozen(new SolidColorBrush(color)), null, geometry);
+        var drawing = new GeometryDrawing(UI.Brush(color), null, geometry);
         drawing.Freeze();
         return drawing;
     }

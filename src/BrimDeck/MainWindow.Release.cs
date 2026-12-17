@@ -10,7 +10,7 @@ public partial class MainWindow
     // The page on screen is never one of them: with every page off the usage page stays, to say so. False when nothing was held.
     internal bool ReleaseHiddenPages()
     {
-        bool released = false;
+        bool released = ReleaseUnusedMusicWash();
         foreach (var page in DeckPages.Order)
         {
             if (DeckPages.Shown(Settings, page) || page == CurrentPage) continue;
@@ -23,12 +23,18 @@ public partial class MainWindow
                     held |= _usageBuilt is not null;
                     ModelToolbar.Children.Clear(); ApplicationPages.Children.Clear();
                     _usageBuilt = null; _usageForm = ""; _modelScroll = null;
+                    ReleaseUsagePageState();
                     break;
                 case DeckPage.Music:
+                    ReleaseVolume();
                     _musicControls = null; _musicFullControl = null; _musicSmtcHint = null; _musicControlButtons.Clear();
+                    _musicVolume = null;
                     _musicSeek = null; _musicElapsed = null; _musicDuration = null; _musicEqualizer = null; _musicTitle = null; _musicMessage = null; _musicInfo = null;
-                    _lyricCurrent = null; _lyricPrevious = null; _lyricNext = null; _lyricsAbove = []; _lyricsBelow = [];
-                    _musicRenderKey = ""; _musicSong = ""; _musicForm = ""; _musicCoverShown = null; _musicHadLyrics = false;
+                    _lyricCurrent = null; _lyricNext = null; _lyricBefore.Clear(); _lyricAfter.Clear(); _lyricView = null; _lyricStack = null; _lyricLeaving = null;
+                    _lyricRest = null; _lyricShift = null; _lyricCurrShift = null; _lyricRestShift = null; _lyricMeetsBars = null;
+                    _musicSplitInfo = null; _musicSplitLyrics = null; _musicSplitGrip = null; _musicSplitTitles = null;
+                    _musicRenderKey = ""; _musicSong = null; _musicForm = ""; _musicCoverShown = null; _coverFadeAt = 0; _coverFadeUnder = null; _musicHadLyrics = false;
+                    ReleaseMusicPageState();
                     break;
                 case DeckPage.Monitor:
                     held |= _monitorView is not null;
@@ -41,12 +47,37 @@ public partial class MainWindow
                     break;
                 case DeckPage.Clipboard:
                     held |= _shelfBuilt is not null;
-                    ShelfToolbar.Children.Clear(); _shelfRows.Clear(); _shelfTabs.Clear(); _fileFrame = null; _searchBox = null; _editBox = null;
+                    ClearShelfRows();
+                    ShelfToolbar.Children.Clear(); _deck = null; _shelfBuiltFront = null; _searchBox = null; _editBox = null;
+                    if (_shelfNotice is { } shelfNotice)
+                    {
+                        _shelfNoticeTimer?.Stop(); _shelfNoticeTimer = null; _shelfNotice = null;
+                        ContentCanvas.Children.Remove(shelfNotice);
+                    }
                     _shelfBuilt = null; _shelfStale = true;
+                    ReleaseShelfPageState();
+                    break;
+                case DeckPage.Weather:
+                    held |= ReleaseWeatherView();
+                    break;
+                case DeckPage.Agenda:
+                    held |= _agenda is not null;
+                    ReleaseAgendaPage();
+                    break;
+                case DeckPage.Notices:
+                    held |= _pageRows.Count > 0 || _pageEmpty is not null;
+                    ClearNoticeColumns();
+                    _pageListed.Clear(); _rowsFocus = null; _pageKey = ""; _noticeLayout = default;
+                    _sessionNotices.Clear(); _sessionPlaces.Clear(); _sessionsUnread.Clear(); _conversations.Clear();
+                    _agendaReads.Clear(); _agendaAdded = null; _stripChip = null;
+                    NoticeToolbar.Children.Clear(); _noticeSearchHost = null; _noticeSearchBox = null; _noticeSearchHint = null; _noticeSearchClear = null; _noticeFilter = null; _noticeFilterKey = "";
+                    ReleaseNoticeFilterMeasurements();
+                    ReleaseNoticePageState();
                     break;
             }
             released |= held;
         }
+        ReleaseNoticeWindowIfDisabled();
         // A picture of a page that was leaving is not kept either.
         if (released) _handover.Drop();
         return released;

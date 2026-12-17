@@ -95,10 +95,18 @@ internal sealed class WeTypeReceiveWindow : FileTransferDialog
             else
                 Hero(FilePicture(picture), value.FileName, Shelf.Size(value.Total));
         }
-        Clear();
-        Progress(SenderName is { } sender ? Loc.T($"来自 {sender}", $"From {sender}") : Loc.T("正在接收", "Receiving"),
-            value.Total == 0 ? 1 : (double)value.Sent / value.Total);
-        Where(folder);
+        string label = SenderName is { } sender ? Loc.T($"来自 {sender}", $"From {sender}") : Loc.T("正在接收", "Receiving");
+        double share = value.Total == 0 ? 1 : (double)value.Sent / value.Total;
+        if (!HasProgress)
+        {
+            Clear();
+            Progress(label, share);
+            Where(folder);
+        }
+        else
+        {
+            Progress(label, share);
+        }
     }
 
     internal void ShowSaved(IReadOnlyList<string> paths)

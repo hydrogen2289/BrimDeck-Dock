@@ -26,35 +26,13 @@ public sealed class DoubaoQuotaAccount(string folder)
     public string? Read(ProviderId id)
     {
         var path = FilePath(id);
-        lock (_gate)
-        {
-            byte[]? plain = null;
-            try
-            {
-                if (!File.Exists(path)) return null;
-                plain = ProtectedData.Unprotect(File.ReadAllBytes(path), null, DataProtectionScope.CurrentUser);
-                return Encoding.UTF8.GetString(plain);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException) { return null; }
-            finally { if (plain is not null) CryptographicOperations.ZeroMemory(plain); }
-        }
+        lock (_gate) return ProtectedFile.ReadText(path);
     }
 
     public void Save(ProviderId id, string session)
     {
         var path = FilePath(id);
-        lock (_gate)
-        {
-            var plain = Encoding.UTF8.GetBytes(session);
-            try
-            {
-                Directory.CreateDirectory(folder);
-                var temp = path + ".tmp";
-                File.WriteAllBytes(temp, ProtectedData.Protect(plain, null, DataProtectionScope.CurrentUser));
-                File.Move(temp, path, true);
-            }
-            finally { CryptographicOperations.ZeroMemory(plain); }
-        }
+        lock (_gate) ProtectedFile.WriteText(path, session);
         Changed?.Invoke(id);
     }
 

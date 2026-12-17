@@ -15,7 +15,6 @@ internal static class LyricMatchTests
 
     private static object Row(string title, string artist, double duration, string lyric) => new { trackName = title, artistName = artist, duration, syncedLyrics = lyric };
 
-    // LRCLIB's search answers with the given songs; its exact lookup and the other providers with nothing.
     private static async Task<(Lyrics Lyrics, List<Uri> Requested)> Searched(MediaTrack track, params object[] rows)
     {
         using var handler = new Handler(uri => uri.Host == "lrclib.net" && uri.AbsolutePath == "/api/search"
@@ -31,34 +30,34 @@ internal static class LyricMatchTests
         string Current(Lyrics lyrics) => lyrics.At(1.5).Current;
 
         var original = await Searched(track, Row("Song (Live)", "Artist", 200, "[00:01]live"), Row("Song", "Artist", 201, "[00:01]original"));
-        check("The song's own title is taken before another version of it", Current(original.Lyrics) == "original");
         var version = await Searched(track with { Title = "Song - Remastered 2011 (feat. Guest)" }, Row("Song (Live)", "Artist", 200, "[00:01]live"));
-        check("A title differing only in a note at its end is the same song", Current(version.Lyrics) == "live");
-        check("Another title, or a dash that is part of the name, does not match",
-            (await Searched(track, Row("Song Two", "Artist", 200, "[00:01]x"))).Lyrics.Lines.Count == 0
+        check("Title matching prefers exact title, allows trailing version notes, and rejects distinct titles or name dashes",
+            Current(original.Lyrics) == "original" && Current(version.Lyrics) == "live"
+            && (await Searched(track, Row("Song Two", "Artist", 200, "[00:01]x"))).Lyrics.Lines.Count == 0
             && (await Searched(track with { Title = "Back - Home" }, Row("Back", "Artist", 200, "[00:01]x"))).Lyrics.Lines.Count == 0);
-        check("An accompaniment as long as the song is not taken for it",
+
+        check("Accompaniment tracks match only when requested, and >2s duration differences are rejected",
             (await Searched(track, Row("Song (伴奏)", "Artist", 200, "[00:01]x"), Row("Song (Instrumental)", "Artist", 200, "[00:01]x"))).Lyrics.Lines.Count == 0
-            && Current((await Searched(track with { Title = "Song (伴奏)" }, Row("Song (伴奏)", "Artist", 200, "[00:01]accompaniment"))).Lyrics) == "accompaniment");
-        check("Another song of the same length by the same artist is not taken", (await Searched(track, Row("Other", "Artist", 200, "[00:01]x"))).Lyrics.Lines.Count == 0);
-        check("Lengths more than two seconds apart are another recording", (await Searched(track, Row("Song", "Artist", 203, "[00:01]x"))).Lyrics.Lines.Count == 0);
+            && Current((await Searched(track with { Title = "Song (伴奏)" }, Row("Song (伴奏)", "Artist", 200, "[00:01]accompaniment"))).Lyrics) == "accompaniment"
+            && (await Searched(track, Row("Song", "Artist", 203, "[00:01]x"))).Lyrics.Lines.Count == 0);
 
         var chinese = new MediaTrack { Source = "Spotify", Title = "晴天", Artist = "周杰伦", End = TimeSpan.FromSeconds(269) };
-        check("Traditional and simplified names are the same name", Current((await Searched(chinese, Row("晴天", "周杰倫", 270, "[00:01]故事的小黄花"))).Lyrics) == "故事的小黄花");
         var duet = track with { Artist = "Artist / Guest" };
         var shared = await Searched(duet, Row("Song", "Artist", 200, "[00:01]lead"), Row("Song", "Guest & Artist", 200, "[00:01]both"));
-        check("One artist in common is enough, and the song with all of them is taken first", Current(shared.Lyrics) == "both"
+        check("Artist matching handles Traditional/Simplified, duet overlap preference, and short/long artist forms",
+            Current((await Searched(chinese, Row("晴天", "周杰倫", 270, "[00:01]故事的小黄花"))).Lyrics) == "故事的小黄花"
+            && Current(shared.Lyrics) == "both"
             && Current((await Searched(duet, Row("Song", "Artist", 200, "[00:01]lead"))).Lyrics) == "lead"
-            && (await Searched(duet, Row("Song", "Someone", 200, "[00:01]x"))).Lyrics.Lines.Count == 0);
-        check("A shorter or longer way of writing an artist is the same artist",
-            Current((await Searched(track with { Artist = "G.E.M. 邓紫棋" }, Row("Song", "邓紫棋", 200, "[00:01]gem"))).Lyrics) == "gem");
+            && (await Searched(duet, Row("Song", "Someone", 200, "[00:01]x"))).Lyrics.Lines.Count == 0
+            && Current((await Searched(track with { Artist = "G.E.M. 邓紫棋" }, Row("Song", "邓紫棋", 200, "[00:01]gem"))).Lyrics) == "gem");
 
         var anonymous = track with { Artist = "" };
         var found = await Searched(anonymous, Row("Song", "Whoever", 200, "[00:01]anonymous"));
-        check("A track without an artist is found by its title and length, by a search only", Current(found.Lyrics) == "anonymous"
-            && found.Requested.All(uri => uri.AbsolutePath != "/api/get") && found.Requested.Any(uri => uri.AbsolutePath == "/api/search"));
         var unknown = await Searched(anonymous with { End = TimeSpan.Zero }, Row("Song", "Whoever", 200, "[00:01]x"));
-        check("A track without an artist or a length is not looked up", unknown.Lyrics.Lines.Count == 0 && unknown.Requested.Count == 0);
+        check("Artistless tracks search by title and duration only, and skip lookup when both artist and duration are missing",
+            Current(found.Lyrics) == "anonymous" && found.Requested.All(uri => uri.AbsolutePath != "/api/get")
+            && found.Requested.Any(uri => uri.AbsolutePath == "/api/search")
+            && unknown.Lyrics.Lines.Count == 0 && unknown.Requested.Count == 0);
     }
 
     private const string Hash = "0123456789abcdef0123456789abcdef";
@@ -93,11 +92,11 @@ internal static class LyricMatchTests
             var hashed = new MediaTrack { Source = "酷狗音乐", Title = "名字写法不同", Artist = "别名", End = TimeSpan.FromSeconds(200), SongId = "kugou:" + Hash };
             var named = new MediaTrack { Source = "酷狗音乐", Title = "测试歌", Artist = "歌手", End = TimeSpan.FromSeconds(200) };
 
-            check("A KRC file decodes, and anything else is not one", LyricsService.DecodeKrc(KrcFile(Krc)) == Krc
-                && LyricsService.DecodeKrc("krc1broken"u8.ToArray()) is null && LyricsService.DecodeKrc([]) is null);
             var parsed = LyricsService.ParseKrc(Krc, 200);
-            check("KRC lines become whole lines at their start, with a pause shown only when it is long",
-                parsed.At(1.5).Current == "第一句" && parsed.At(3.2).Current == "第一句" && parsed.At(4).Current == "第二句" && parsed.At(6).Current == "♪" && parsed.At(12.5).Current == "第三句");
+            check("KRC decodes valid files, rejects invalid bytes, and parses lines with long-pause gaps",
+                LyricsService.DecodeKrc(KrcFile(Krc)) == Krc && LyricsService.DecodeKrc("krc1broken"u8.ToArray()) is null && LyricsService.DecodeKrc([]) is null
+                && parsed.At(1.5).Current == "第一句" && parsed.At(3.2).Current == "第一句" && parsed.At(4).Current == "第二句"
+                && parsed.At(6).Current == "♪" && parsed.At(12.5).Current == "第三句");
 
             using (var service = new LyricsService(http, kugouLyricFolder: () => folder))
             {
@@ -108,24 +107,29 @@ internal static class LyricMatchTests
                 bool raised = await Task.WhenAny(written.Task, Task.Delay(5000)) == written.Task;
                 int requests = handler.Requested.Count;
                 var local = await service.FindAsync(hashed, true, default);
-                check("Without KuGou's file the lyrics come from KuGou online; the file is noticed and then taken instead",
-                    first.Source == "酷狗音乐" && raised && local.Source == LyricsService.KugouLocalSource && local.At(1.5).Current == "第一句" && handler.Requested.Count == requests);
+                check("KuGou falls back online until local KRC is written, then notifies and serves locally without network",
+                    first.Source == "酷狗音乐" && raised && local.Source == LyricsService.KugouLocalSource
+                    && local.At(1.5).Current == "第一句" && handler.Requested.Count == requests);
             }
             using (var service = new LyricsService(http, kugouLyricFolder: () => folder))
             {
                 handler.Requested.Clear();
-                check("A song without its hash takes the file of its title and artist, offline",
-                    (await service.FindAsync(named, true, default)).Source == LyricsService.KugouLocalSource && handler.Requested.Count == 0);
-                check("A song with another hash, or another version of the title, does not take the file",
-                    (await service.FindAsync(hashed with { SongId = "kugou:" + new string('f', 32) }, true, default)).Source == "酷狗音乐"
+                check("Local KRC matches by title/artist offline and rejects mismatched hash or title variants",
+                    (await service.FindAsync(named, true, default)).Source == LyricsService.KugouLocalSource && handler.Requested.Count == 0
+                    && (await service.FindAsync(hashed with { SongId = "kugou:" + new string('f', 32) }, true, default)).Source == "酷狗音乐"
                     && (await service.FindAsync(named with { Title = "测试歌 (Live)" }, true, default)).Source != LyricsService.KugouLocalSource);
             }
             await File.WriteAllBytesAsync(Path.Combine(folder, $"歌手 - 测试歌-{Hash}-1-0000000A.krc"), KrcFile(Krc.Replace("[total:0]", "[total:150000]")));
+            bool mismatchByName, matchByHash, noFolder;
             using (var service = new LyricsService(http, kugouLyricFolder: () => folder))
-                check("A file recording another length is not taken by name, but is by its hash",
-                    (await service.FindAsync(named, true, default)).Source == "酷狗音乐" && (await service.FindAsync(hashed, true, default)).Source == LyricsService.KugouLocalSource);
+            {
+                mismatchByName = (await service.FindAsync(named, true, default)).Source == "酷狗音乐";
+                matchByHash = (await service.FindAsync(hashed, true, default)).Source == LyricsService.KugouLocalSource;
+            }
             using (var service = new LyricsService(http))
-                check("Without KuGou's folder no file is read", (await service.FindAsync(hashed, true, default)).Source == "酷狗音乐");
+                noFolder = (await service.FindAsync(hashed, true, default)).Source == "酷狗音乐";
+            check("Mismatched KRC duration rejects name match while accepting hash match, and missing folder falls back online",
+                mismatchByName && matchByHash && noFolder);
         }
         finally { Directory.Delete(folder, true); }
     }

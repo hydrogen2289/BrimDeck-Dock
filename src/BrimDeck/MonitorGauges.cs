@@ -18,7 +18,7 @@ namespace BrimDeck;
 // end, which is also the curve's top, so it shows how far the frames stay below what the display can show (a game drawing faster
 // than its display raises the top to its highest reading). A dash while there is no reading, as without permission to read
 // Windows' frame events.
-internal sealed class FramesBlock : FrameworkElement
+internal sealed class FramesBlock : RasterTextElement
 {
     // The look of the panel this element is drawn in (PanelLook.Of); the main look outside a panel.
     private PanelLook Look => PanelLook.Of(this);
@@ -70,6 +70,7 @@ internal sealed class FramesBlock : FrameworkElement
     protected override void OnRender(DrawingContext drawing)
     {
         double w = ActualWidth, h = ActualHeight, ppd = MonitorDraw.PixelsPerDip(this);
+        using var pixels = MonitorDraw.On(this, ppd);
         drawing.DrawRectangle(Brushes.Transparent, null, new Rect(0, 0, w, h));
         // The glyph in the room a dial takes, as the network line's arrows are, so the figures line up with memory's.
         double badge = Math.Round(_body + 5), glyph = Math.Round(badge * .72), baseline = Math.Round(h / 2 + _body * .38), gap = Math.Round(_body * .8);
@@ -118,7 +119,7 @@ internal sealed class FramesBlock : FrameworkElement
 // it, on one baseline: "(C) 47 % 3.41 GHz". Aligned right, the dial still leads and the whole line ends at the right edge. As a
 // button it lights its dial under the pointer and takes clicks.
 // The main gauge fills the room after its figure (and its detail) with the last minute's trend (Trend), a soft line in its own color.
-internal sealed class FigureGauge : FrameworkElement
+internal sealed class FigureGauge : RasterTextElement
 {
     // The look of the panel this element is drawn in (PanelLook.Of); the main look outside a panel.
     private PanelLook Look => PanelLook.Of(this);
@@ -133,6 +134,9 @@ internal sealed class FigureGauge : FrameworkElement
     // The graphics memory's share after the detail ("显存 26%"), in its own level's color, apart from the temperature's.
     private string _memory = "", _memoryColor = PanelTheme.Main.Tertiary;
     private readonly DrawingCache<(string, string, string, string, string, string, string, double, double, double)> _text = new();
+    private (string, string, string, string, string, string, string, double, double, double) _layoutKey;
+    private PixelGrid? _layoutGrid;
+    private (double X, double Start, double End, double Baseline, double TailWidth, double NumberW, double UnitW) _layoutCache;
     private readonly DrawingCache<(IReadOnlyList<double>, double, double)> _trend = new();
     private IReadOnlyList<double> _history = [];
 
@@ -183,7 +187,7 @@ internal sealed class FigureGauge : FrameworkElement
         _number = number; _unit = unit; _detail = detail; _detailColor = detailColor; _memory = memory; _memoryColor = memoryColor; _hasShare = share is not null;
         if (tip != _tip) { _tip = tip; ToolTip = tip.Length > 0 ? tip : null; }
         if (share is { } value && _share.Set(value, motion)) Motion.Start(this, Step);
-        else if (changed || share is not null) InvalidateVisual();
+        else if (changed) InvalidateVisual();
     }
     private bool Step(double now) { InvalidateVisual(); return _share.Moving(now) || _hover.Moving(now); }
     // A dial's ring and letter for its size, in the collapsed strip's proportions (a ring an eighth of the dial thinned a little,
@@ -197,20 +201,52 @@ internal sealed class FigureGauge : FrameworkElement
     protected override void OnRender(DrawingContext drawing)
     {
         double ppd = MonitorDraw.PixelsPerDip(this), h = ActualHeight, w = ActualWidth, now = Eased.Now;
+        using var pixels = MonitorDraw.On(this, ppd);
         drawing.DrawRectangle(Brushes.Transparent, null, new Rect(0, 0, w, h));
         double badge = Math.Round(_figure + 3), gap = Math.Round(_figure * .4);
-        var number = MonitorDraw.Text(_number, _figure, Look.Primary, ppd, display: true);
-        var unit = MonitorDraw.Text(_unit, _small, Look.Secondary, ppd);
-        var detail = MonitorDraw.Text(_detail, _small, _detailColor, ppd);
-        // The memory's share follows the detail after a dot in the tertiary color, so the dot takes neither one's level.
-        string joiner = _detail.Length > 0 && _memory.Length > 0 ? " · " : "", tertiary = Look.Tertiary;
-        var join = MonitorDraw.Text(joiner, _small, tertiary, ppd);
-        var memory = MonitorDraw.Text(_memory, _small, _memoryColor, ppd);
-        bool tail = _detail.Length > 0 || _memory.Length > 0;
-        double tailWidth = tail ? gap + detail.WidthIncludingTrailingWhitespace + join.WidthIncludingTrailingWhitespace + memory.WidthIncludingTrailingWhitespace : 0;
-        double width = badge + gap + number.WidthIncludingTrailingWhitespace + (_unit.Length > 0 ? 2 + unit.WidthIncludingTrailingWhitespace : 0) + tailWidth;
-        double x = _right ? Math.Max(0, w - width) : 0, baseline = Math.Round(h / 2 + number.Baseline - number.Height / 2 + _figure * .05);
-        var center = new Point(x + badge / 2, h / 2);
+        string tertiary = Look.Tertiary;
+        var textKey = (_number, _unit, _detail, _detailColor, _memory, _memoryColor, tertiary, w, h, ppd);
+        Drawing textDrawing;
+        // The kept text is drawn again on other pixels too (DrawingCache), never left empty by the branch below.
+        if (textKey != _layoutKey || _layoutGrid != MonitorDraw.CurrentGrid)
+        {
+            _layoutGrid = MonitorDraw.CurrentGrid;
+            var number = MonitorDraw.Text(_number, _figure, Look.Primary, ppd, display: true);
+            var unit = MonitorDraw.Text(_unit, _small, Look.Secondary, ppd);
+            var detail = MonitorDraw.Text(_detail, _small, _detailColor, ppd);
+            string joiner = _detail.Length > 0 && _memory.Length > 0 ? " · " : "";
+            var join = MonitorDraw.Text(joiner, _small, tertiary, ppd);
+            var memory = MonitorDraw.Text(_memory, _small, _memoryColor, ppd);
+            bool tail = _detail.Length > 0 || _memory.Length > 0;
+            double tailWidth = tail ? gap + detail.WidthIncludingTrailingWhitespace + join.WidthIncludingTrailingWhitespace + memory.WidthIncludingTrailingWhitespace : 0;
+            double numberW = number.WidthIncludingTrailingWhitespace;
+            double unitW = _unit.Length > 0 ? 2 + unit.WidthIncludingTrailingWhitespace : 0;
+            double width = badge + gap + numberW + unitW + tailWidth;
+            double x = _right ? Math.Max(0, w - width) : 0;
+            double baseline = Math.Round(h / 2 + number.Baseline - number.Height / 2 + _figure * .05);
+            double start = x + badge + gap;
+            double end = start + numberW + unitW + tailWidth + gap * 1.5;
+            _layoutCache = (x, start, end, baseline, tailWidth, numberW, unitW);
+            _layoutKey = textKey;
+            textDrawing = _text.Get(textKey, context =>
+            {
+                double cx = start;
+                MonitorDraw.Baseline(context, number, cx, baseline); cx += numberW;
+                if (_unit.Length > 0) { MonitorDraw.Baseline(context, unit, cx + 2, baseline); cx += unitW; }
+                if (!tail) return;
+                cx += gap;
+                cx = Part(context, detail, _detail, _detailColor, cx, w, baseline, ppd);
+                if (joiner.Length > 0 && w - cx <= join.WidthIncludingTrailingWhitespace + 12) return;
+                cx = Part(context, join, joiner, tertiary, cx, w, baseline, ppd);
+                Part(context, memory, _memory, _memoryColor, cx, w, baseline, ppd);
+            });
+        }
+        else
+        {
+            textDrawing = _text.Get(textKey, static _ => { });
+        }
+        var (lx, _, lend, _, _, _, _) = _layoutCache;
+        var center = new Point(lx + badge / 2, h / 2);
         double hover = _button ? PressFeedback.FillShown(Math.Clamp(_hover.At(now), 0, 1), _pressed) : 0;
         if (hover > .01)
         {
@@ -219,31 +255,14 @@ internal sealed class FigureGauge : FrameworkElement
             drawing.Pop();
         }
         MonitorDraw.Dial(drawing, center, badge, DialRing(badge), DialLetter(badge), _hasShare ? _share.At(now) : null, _color, _letter, ppd, look: Look);
-        // The figures change once per reading; while the arc moves they are placed as they were drawn.
-        double start = x + badge + gap;
         if (_history.Count >= 3 && !_right)
         {
-            // From after the figures (and any detail) to the right edge, half the line's height, centred on it.
-            double end = start + number.WidthIncludingTrailingWhitespace + (_unit.Length > 0 ? 2 + unit.WidthIncludingTrailingWhitespace : 0)
-                + tailWidth + gap * 1.5;
-            var area = new Rect(end, Math.Round(h * .2), Math.Max(0, w - end - 6), Math.Round(h * .6));
+            var area = new Rect(lend, Math.Round(h * .2), Math.Max(0, w - lend - 6), Math.Round(h * .6));
             if (area.Width >= 48)
                 MonitorDraw.Place(drawing, area.TopLeft, _trend.Get((_history, area.Width, area.Height), context =>
                     MonitorDraw.Sparkline(context, new Rect(0, 0, area.Width, area.Height), _history, 1, _color, .14, 1.3)));
         }
-        drawing.DrawDrawing(_text.Get((_number, _unit, _detail, _detailColor, _memory, _memoryColor, tertiary, w, h, ppd), context =>
-        {
-            double x = start;
-            MonitorDraw.Baseline(context, number, x, baseline); x += number.WidthIncludingTrailingWhitespace;
-            if (_unit.Length > 0) { MonitorDraw.Baseline(context, unit, x + 2, baseline); x += 2 + unit.WidthIncludingTrailingWhitespace; }
-            if (!tail) return;
-            // A long detail is cut to the room left, with an ellipsis; the memory's share after it only where its dot and some of it fit.
-            x += gap;
-            x = Part(context, detail, _detail, _detailColor, x, w, baseline, ppd);
-            if (joiner.Length > 0 && w - x <= join.WidthIncludingTrailingWhitespace + 12) return;
-            x = Part(context, join, joiner, tertiary, x, w, baseline, ppd);
-            Part(context, memory, _memory, _memoryColor, x, w, baseline, ppd);
-        }));
+        drawing.DrawDrawing(textDrawing);
     }
 
     // A piece of the detail at x, whole or cut with an ellipsis to the room before end; where it ends (end once cut, x when empty
@@ -277,11 +296,14 @@ internal sealed class FigureGauge : FrameworkElement
 // One column of a graph: its value (0..1), an optional tick (0..1, the core's frequency), its color and group (a gap separates
 // groups), its tooltip, and under it, where the panel is tall enough, a figure and a smaller line. Hot is the color the dot matrix
 // takes at the core's level (the warning or critical color of a busy core); without it the matrix uses Color.
-internal sealed record GraphColumn(double Value, double? Tick, string Color, int Group, string Tip, string? Label = null, string? Sub = null, string? Hot = null);
+internal sealed record GraphColumn(double Value, double? Tick, string Color, int Group, string Tip, string? Label = null, string? Sub = null, string? Hot = null, Func<string>? Describe = null)
+{
+    public string TooltipText => Describe is not null ? Describe() : Tip;
+}
 
 // Columns side by side, ftop's core columns: the fill is the value, the tick the frequency. Used for the processor's cores, the
 // graphics adapter's engines, and small for the gauge shown beside the main one. As a button the whole graph takes clicks.
-internal sealed class ColumnGraph : FrameworkElement
+internal sealed class ColumnGraph : RasterTextElement
 {
     // The look of the panel this element is drawn in (PanelLook.Of); the main look outside a panel.
     private PanelLook Look => PanelLook.Of(this);
@@ -290,10 +312,14 @@ internal sealed class ColumnGraph : FrameworkElement
     private readonly bool _labels, _button;
     private readonly CoreDisplay _display;
     private readonly int _matrixColumns;
-    // The dot matrix's cells: one frozen brush per color and brightness step, made on first use.
-    private readonly Dictionary<(string Color, int Step), Brush> _cellBrushes = [];
+    private readonly bool _fill;
     private MatrixGrid _grid;
     private (int, double, double, double) _gridKey;
+    private (int, double, int) _geoKey;
+    private double[] _geoX = [];
+    private double _geoWidth;
+    private int[] _lastSteps = [];
+    private bool _renderedMatrix;
     private IReadOnlyList<GraphColumn> _columns = [];
     private Eased[] _values = [], _ticks = [];
     private bool[] _hasTick = [];
@@ -307,9 +333,13 @@ internal sealed class ColumnGraph : FrameworkElement
 
     // name: what the graph shows, for screen readers ("CPU 各核心占用").
     // display: columns, or a dot matrix of the cores as chosen in the settings (CoreDisplay); only the processor's graph takes it.
-    public ColumnGraph(double maxColumn, double label, bool labels, double gap = 3, string? button = null, string name = "", CoreDisplay display = CoreDisplay.Columns, int matrixColumns = 0)
+    // fill: the dot matrix fills the whole graph with cells stretched to rectangles (CoreMatrix.Fill), for a grid tile the user sized;
+    // otherwise its cells are squares of at most MaxCell.
+    public ColumnGraph(double maxColumn, double label, bool labels, double gap = 3, string? button = null, string name = "", CoreDisplay display = CoreDisplay.Columns, int matrixColumns = 0,
+        bool fill = false)
     {
         _maxColumn = maxColumn; _label = label; _labels = labels; _gap = gap; _button = button is not null; _name = name; _action = button ?? ""; _display = display; _matrixColumns = matrixColumns;
+        _fill = fill;
         ClipToBounds = true; SnapsToDevicePixels = true;
         if (button is not null) { Cursor = Cursors.Hand; AutomationProperties.SetName(this, button); }
         else ToolTipService.SetPlacement(this, System.Windows.Controls.Primitives.PlacementMode.Mouse);
@@ -317,9 +347,16 @@ internal sealed class ColumnGraph : FrameworkElement
 
     public void Set(IReadOnlyList<GraphColumn> columns, bool motion)
     {
-        bool same = columns.Count == _columns.Count && columns.Select(c => c.Group).SequenceEqual(_columns.Select(c => c.Group));
-        if (!same) { _values = new Eased[columns.Count]; _ticks = new Eased[columns.Count]; _hasTick = new bool[columns.Count]; motion = false; }
-        if (!same || _labels && Enumerable.Range(0, columns.Count).Any(i => columns[i].Label != _columns[i].Label || columns[i].Sub != _columns[i].Sub)) _labelsVersion++;
+        bool same = columns.Count == _columns.Count;
+        if (same)
+            for (int i = 0; i < columns.Count; i++)
+                if (columns[i].Group != _columns[i].Group) { same = false; break; }
+        if (!same) { _values = new Eased[columns.Count]; _ticks = new Eased[columns.Count]; _hasTick = new bool[columns.Count]; _lastSteps = new int[columns.Count]; Array.Fill(_lastSteps, -1); motion = false; }
+        bool labelsChanged = !same;
+        if (!labelsChanged && _labels)
+            for (int i = 0; i < columns.Count; i++)
+                if (columns[i].Label != _columns[i].Label || columns[i].Sub != _columns[i].Sub) { labelsChanged = true; break; }
+        if (labelsChanged) _labelsVersion++;
         bool moving = false;
         for (int i = 0; i < columns.Count; i++)
         {
@@ -329,12 +366,27 @@ internal sealed class ColumnGraph : FrameworkElement
             _hasTick[i] = tick;
         }
         _columns = columns;
-        if (_tipIndex >= 0 && _tipIndex < columns.Count && _tip.IsOpen) _tip.Content = columns[_tipIndex].Tip;
+        if (_tipIndex >= 0 && _tipIndex < columns.Count && _tip.IsOpen) _tip.Content = columns[_tipIndex].TooltipText;
         if (moving) Motion.Start(this, Step); else InvalidateVisual();
         // Once per reading, not per frame: the columns a screen reader lists are these.
         DrawnPeer.Refresh(this);
     }
-    private bool Step(double now) { InvalidateVisual(); return _values.Any(v => v.Moving(now)) || _ticks.Any(t => t.Moving(now)); }
+    private bool Step(double now)
+    {
+        bool moving = false;
+        for (int i = 0; i < _values.Length; i++) if (_values[i].Moving(now)) { moving = true; break; }
+        if (!moving)
+            for (int i = 0; i < _ticks.Length; i++) if (_ticks[i].Moving(now)) { moving = true; break; }
+        if (_renderedMatrix && _lastSteps.Length == _values.Length)
+        {
+            bool changed = false;
+            for (int i = 0; i < _values.Length; i++)
+                if (CoreMatrix.Step(_values[i].At(now)) != _lastSteps[i]) { changed = true; break; }
+            if (changed || !moving) InvalidateVisual();
+        }
+        else InvalidateVisual();
+        return moving;
+    }
 
     protected override Size MeasureOverride(Size availableSize) => new(0, 0);
 
@@ -352,13 +404,13 @@ internal sealed class ColumnGraph : FrameworkElement
             for (int i = 0; i < grid.Count; i++)
             {
                 var (x, y) = grid.Origin(i);
-                yield return new DrawnPart(i.ToString(), _columns[i].Tip.Replace("\n", Loc.T("，", ", ")), new Rect(x, y, grid.Cell, grid.Cell));
+                yield return new DrawnPart(i.ToString(), _columns[i].TooltipText.Replace("\n", Loc.T("，", ", ")), new Rect(x, y, grid.Cell, grid.Tall));
             }
             yield break;
         }
         var (xs, column) = Geometry(ActualWidth);
         for (int i = 0; i < xs.Length; i++)
-            yield return new DrawnPart(i.ToString(), _columns[i].Tip.Replace("\n", Loc.T("，", ", ")), new Rect(xs[i], 0, column, ActualHeight));
+            yield return new DrawnPart(i.ToString(), _columns[i].TooltipText.Replace("\n", Loc.T("，", ", ")), new Rect(xs[i], 0, column, ActualHeight));
     }
 
     // Whether the cores are drawn as the dot matrix: as the setting says, and with Auto once the columns would be thinner than
@@ -376,39 +428,35 @@ internal sealed class ColumnGraph : FrameworkElement
     private MatrixGrid Grid(double width, double height, double ppd)
     {
         var key = (_columns.Count, width, height, ppd);
-        if (_grid.Count != _columns.Count || key != _gridKey) { _grid = CoreMatrix.Fit(_columns.Count, width, height, ppd, MaxCell, preferredColumns: _matrixColumns); _gridKey = key; }
+        if (_grid.Count != _columns.Count || key != _gridKey) { _grid = _fill ? CoreMatrix.Fill(_columns.Count, width, height, ppd, _matrixColumns) : CoreMatrix.Fit(_columns.Count, width, height, ppd, MaxCell, preferredColumns: _matrixColumns); _gridKey = key; }
         return _grid;
     }
     // A few cores in a wide graph stay squares of a sensible size.
     private const double MaxCell = 14;
 
-    private Brush CellBrush(string color, int step)
-    {
-        if (!_cellBrushes.TryGetValue((color, step), out var brush))
-        {
-            var c = (Color)ColorConverter.ConvertFromString(color);
-            c.A = (byte)Math.Round(c.A * CoreMatrix.Alpha(step) / 255d);
-            var made = new SolidColorBrush(c); made.Freeze();
-            _cellBrushes[(color, step)] = brush = made;
-        }
-        return brush;
-    }
-
     // The room under the columns for their figures. With the figure line alone, the line's baseline sits on the graph's bottom
     // edge, level with the foot of the graph beside it (the engines' names and the small cores); a second line needs room for both.
-    private double LabelHeight(double ppd) => !_labels ? 0
-        : _columns.Any(c => c.Sub is { Length: > 0 }) ? Math.Ceiling(_label * 2.5)
-        : 3 + Math.Ceiling(MonitorDraw.Text("3D", _label, Look.Primary, ppd, strong: true).Baseline);
+    private double LabelHeight(double ppd)
+    {
+        if (!_labels) return 0;
+        for (int i = 0; i < _columns.Count; i++)
+            if (_columns[i].Sub is { Length: > 0 }) return Math.Ceiling(_label * 2.5);
+        return 3 + Math.Ceiling(MonitorDraw.Text("3D", _label, Look.Primary, ppd, strong: true).Baseline);
+    }
 
     private (double[] X, double Width) Geometry(double width)
     {
         int count = _columns.Count;
         if (count == 0) return ([], 0);
+        var key = (count, width, _labelsVersion);
+        if (key == _geoKey && _geoX.Length == count) return (_geoX, _geoWidth);
         double gaps = 0;
         for (int i = 1; i < count; i++) gaps += Gap(i);
         double column = Math.Clamp((width - gaps) / count, 1, _maxColumn);
-        var x = new double[count];
+        var x = _geoX.Length == count ? _geoX : new double[count];
+        x[0] = 0;
         for (int i = 1; i < count; i++) x[i] = x[i - 1] + column + Gap(i);
+        _geoX = x; _geoWidth = column; _geoKey = key;
         return (x, column);
     }
     private double Gap(int index) => _columns[index].Group != _columns[index - 1].Group ? _gap * 2.4 : _columns.Count > 48 ? Math.Min(_gap, 1.5) : _gap;
@@ -416,14 +464,15 @@ internal sealed class ColumnGraph : FrameworkElement
     protected override void OnRender(DrawingContext drawing)
     {
         double w = ActualWidth, ppd = MonitorDraw.PixelsPerDip(this), h = ActualHeight - LabelHeight(ppd), now = Eased.Now;
+        using var pixels = MonitorDraw.On(this, ppd);
         if (_button) drawing.DrawRectangle(Brushes.Transparent, null, new Rect(0, 0, w, ActualHeight));
-        if (_columns.Count > 0 && h > 4 && UseMatrix(w, ppd)) { Matrix(drawing, w, ppd, now); return; }
+        if (_columns.Count > 0 && h > 4 && UseMatrix(w, ppd)) { _renderedMatrix = true; Matrix(drawing, w, ppd, now); return; }
+        _renderedMatrix = false;
         var (xs, column) = Geometry(w);
         if (xs.Length == 0 || h <= 4) return;
         double radius = Math.Min(column / 2, 5);
         drawing.DrawDrawing(_fixed.Get((_labelsVersion, w, ActualHeight, ppd), context => Fixed(context, xs, column, h, radius, ppd)));
-        var tick = new Pen(UI.Brush(Look.Current["textPrimary"].WithAlpha(0xB3).ToString()), Math.Max(1, Math.Min(1.6, column / 6)));
-        tick.Freeze();
+        var tick = MonitorDraw.TickPen(Look, Math.Max(1, Math.Min(1.6, column / 6)));
         for (int i = 0; i < xs.Length; i++)
         {
             var c = _columns[i];
@@ -442,21 +491,24 @@ internal sealed class ColumnGraph : FrameworkElement
     private void Matrix(DrawingContext drawing, double w, double ppd, double now)
     {
         var grid = Grid(w, ActualHeight, ppd);
-        double radius = grid.Cell >= 5 ? grid.Cell * .18 : 0;
+        double side = Math.Min(grid.Cell, grid.Tall), radius = side >= 5 ? side * .18 : 0;
         drawing.DrawDrawing(_fixed.Get((_labelsVersion, w, ActualHeight, ppd), context =>
         {
             var track = UI.Brush(Look.Fill);
             for (int i = 0; i < grid.Count; i++)
             {
                 var (x, y) = grid.Origin(i);
-                context.DrawRoundedRectangle(track, null, new Rect(x, y, grid.Cell, grid.Cell), radius, radius);
+                context.DrawRoundedRectangle(track, null, new Rect(x, y, grid.Cell, grid.Tall), radius, radius);
             }
         }));
+        if (_lastSteps.Length != grid.Count) _lastSteps = new int[grid.Count];
         for (int i = 0; i < grid.Count; i++)
         {
             var c = _columns[i];
             var (x, y) = grid.Origin(i);
-            drawing.DrawRoundedRectangle(CellBrush(c.Hot ?? c.Color, CoreMatrix.Step(_values[i].At(now))), null, new Rect(x, y, grid.Cell, grid.Cell), radius, radius);
+            int step = CoreMatrix.Step(_values[i].At(now));
+            _lastSteps[i] = step;
+            drawing.DrawRoundedRectangle(MonitorDraw.CellBrush(c.Hot ?? c.Color, step), null, new Rect(x, y, grid.Cell, grid.Tall), radius, radius);
         }
     }
 
@@ -470,9 +522,9 @@ internal sealed class ColumnGraph : FrameworkElement
             drawing.DrawRoundedRectangle(track, null, new Rect(xs[i], 0, column, h), radius, radius);
             if (!_labels) continue;
             if (c.Label is { Length: > 0 } label && MonitorDraw.Text(label, _label, Look.Primary, ppd, strong: true) is var top && top.Width <= column + 4)
-                drawing.DrawText(top, new Point(xs[i] + (column - top.Width) / 2, h + 3));
+                GlyphPaint.Draw(drawing, top, new Point(xs[i] + (column - top.Width) / 2, h + 3), this);
             if (c.Sub is { Length: > 0 } sub && MonitorDraw.Text(sub, _label - 1.5, Look.Tertiary, ppd) is var bottom && bottom.Width <= column + 6)
-                drawing.DrawText(bottom, new Point(xs[i] + (column - bottom.Width) / 2, h + 3 + _label * 1.25));
+                GlyphPaint.Draw(drawing, bottom, new Point(xs[i] + (column - bottom.Width) / 2, h + 3 + _label * 1.25), this);
         }
     }
 
@@ -493,7 +545,7 @@ internal sealed class ColumnGraph : FrameworkElement
         }
         if (index == _tipIndex) return;
         _tipIndex = index;
-        _tip.Content = index < 0 ? null : _columns[index].Tip;
+        _tip.Content = index < 0 ? null : _columns[index].TooltipText;
         ToolTip = index < 0 ? null : _tip;
     }
     protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e) { base.OnMouseLeftButtonUp(e); if (_button) { e.Handled = true; Clicked?.Invoke(); } }
@@ -502,7 +554,7 @@ internal sealed class ColumnGraph : FrameworkElement
 // One wide column, as ftop draws the GPU beside the cores: the fill is usage, the line its memory in use against its size, which
 // is also written at the top ("显存 18%", or the share alone where the column is too narrow for the words, or nothing where it is too short),
 // so the memory shows without pointing at the block.
-internal sealed class BlockGauge : FrameworkElement
+internal sealed class BlockGauge : RasterTextElement
 {
     // The look of the panel this element is drawn in (PanelLook.Of); the main look outside a panel.
     private PanelLook Look => PanelLook.Of(this);
@@ -558,6 +610,7 @@ internal sealed class BlockGauge : FrameworkElement
         if (_label.Length > 0 && _caption > 0 && h >= _caption * 3 + 8)
         {
             double ppd = MonitorDraw.PixelsPerDip(this);
+            using var pixels = MonitorDraw.On(this, ppd);
             var label = (_words.Get((_label, _short, w, _caption, ppd, Look.Secondary), context =>
             {
                 var text = MonitorDraw.Text(_label, _caption, Look.Secondary, ppd);
@@ -568,7 +621,7 @@ internal sealed class BlockGauge : FrameworkElement
             words = label.Bounds;
         }
         if (!_hasTick || w < 10) return;
-        var pen = new Pen(UI.Brush(Look.Current["textPrimary"].WithAlpha(0xB3).ToString()), 1.6); pen.Freeze();
+        var pen = MonitorDraw.TickPen(Look, 1.6);
         double y = Math.Round((1 - Math.Clamp(_tick.At(now), 0, 1)) * (h - 2)) + 1;
         double left = w * .2, right = w * .8;
         // A tick that falls on the label does not run through its letters: the line leaves a gap of the label's width there.
@@ -588,7 +641,7 @@ internal sealed class BlockGauge : FrameworkElement
 // level; under it a thin line, the committed memory against its limit. The words and the other figures are in the tooltip.
 // Short of room (compact), the figure and the bar share one line. Showing what is free (DeckSettings.MonitorShowFree), the arc, the
 // figure and the bar show the memory available, the cache within it lighter; the color still follows the memory in use.
-internal sealed class MemoryBlock : FrameworkElement
+internal sealed class MemoryBlock : RasterTextElement
 {
     // The look of the panel this element is drawn in (PanelLook.Of); the main look outside a panel.
     private PanelLook Look => PanelLook.Of(this);
@@ -597,6 +650,11 @@ internal sealed class MemoryBlock : FrameworkElement
     private readonly double _body, _caption;
     private Eased _used, _cached, _commit;
     private MemorySample? _memory;
+    private string _figureText = "—", _unitText = "";
+    private readonly DrawingCache<(string, string, double, double, string, string)> _text = new();
+    private (string, string, double, double, string, string) _textKey;
+    private PixelGrid? _textGrid;
+    private double _textEndX;
 
     public MemoryBlock(MonitorColors colors, bool compact, double body, double caption, bool free = false, bool compactBar = false)
     {
@@ -615,14 +673,17 @@ internal sealed class MemoryBlock : FrameworkElement
         {
             moving |= _used.Set(memory.UsedFraction, motion); moving |= _cached.Set(memory.CachedFraction, motion); moving |= _commit.Set(memory.CommitFraction, motion);
             _memory = memory;
+            _figureText = MonitorFormat.Gigabytes(_free ? memory.Free : memory.Used);
+            _unitText = "/ " + MonitorFormat.GigabytesCompact(memory.Total) + " GB";
             ToolTip = (_free ? Loc.T("物理内存剩余 ", "Physical memory free ") + MonitorFormat.Percent(memory.FreeFraction)
                     : Loc.T("物理内存 ", "Physical memory ") + MonitorFormat.Percent(memory.UsedFraction)) + "% · " + Level(memory.Level)
                 + "\n" + Loc.T("缓存 ", "Cached ") + MonitorFormat.Gigabytes(memory.Cached)
                 + " GB\n" + Loc.T("已提交 ", "Committed ") + MonitorFormat.Gigabytes(memory.CommitUsed) + " / " + MonitorFormat.Gigabytes(memory.CommitLimit) + " GB" + Loc.T("（下方细线）", " (the thin line)");
         }
-        else { _memory = null; ToolTip = Loc.T("暂无读数：", "No reading: ") + reading.Reason; }
-        if (moving) Motion.Start(this, now => { InvalidateVisual(); return _used.Moving(now) || _cached.Moving(now) || _commit.Moving(now); }); else InvalidateVisual();
+        else { _memory = null; _figureText = "—"; _unitText = ""; ToolTip = Loc.T("暂无读数：", "No reading: ") + reading.Reason; }
+        if (moving) Motion.Start(this, Step); else InvalidateVisual();
     }
+    private bool Step(double now) { InvalidateVisual(); return _used.Moving(now) || _cached.Moving(now) || _commit.Moving(now); }
 
     protected override Size MeasureOverride(Size availableSize) => new(0, Height);
 
@@ -632,17 +693,34 @@ internal sealed class MemoryBlock : FrameworkElement
     protected override void OnRender(DrawingContext drawing)
     {
         double w = ActualWidth, ppd = MonitorDraw.PixelsPerDip(this), now = Eased.Now, line = ExpandedCards.LineHeight(_body), badge = Math.Round(_body + 5);
+        using var pixels = MonitorDraw.On(this, ppd);
         drawing.DrawRectangle(Brushes.Transparent, null, new Rect(0, 0, w, ActualHeight));
         string color = _memory is null ? Look.Tertiary : _colors.Memory;
         MonitorDraw.Dial(drawing, new Point(badge / 2, line / 2), badge, FigureGauge.DialRing(badge), FigureGauge.DialLetter(badge), _memory is null ? null : Shown(_used.At(now)), color, "M", ppd, look: Look);
         double x = badge + Math.Round(_body * .5), baseline = Math.Round(line / 2 + _body * .38);
-        var figure = MonitorDraw.Text(_memory is { } mem ? MonitorFormat.Gigabytes(_free ? mem.Free : mem.Used) : "—", _body + 1, Look.Primary, ppd, strong: true);
-        MonitorDraw.Baseline(drawing, figure, x, baseline); x += figure.WidthIncludingTrailingWhitespace;
-        if (_memory is { } total)
+        var key = (_figureText, _unitText, line, ppd, Look.Primary, Look.Tertiary);
+        Drawing textDrawing;
+        if (key != _textKey || _textGrid != MonitorDraw.CurrentGrid)
         {
-            var unit = MonitorDraw.Text("/ " + MonitorFormat.GigabytesCompact(total.Total) + " GB", _caption, Look.Tertiary, ppd);
-            MonitorDraw.Baseline(drawing, unit, x + 3, baseline); x += 3 + unit.WidthIncludingTrailingWhitespace;
+            _textGrid = MonitorDraw.CurrentGrid;
+            var figure = MonitorDraw.Text(_figureText, _body + 1, Look.Primary, ppd, strong: true);
+            double endX = x + figure.WidthIncludingTrailingWhitespace;
+            FormattedText? unit = _unitText.Length > 0 ? MonitorDraw.Text(_unitText, _caption, Look.Tertiary, ppd) : null;
+            if (unit is not null) endX += 3 + unit.WidthIncludingTrailingWhitespace;
+            _textEndX = endX;
+            _textKey = key;
+            textDrawing = _text.Get(key, context =>
+            {
+                MonitorDraw.Baseline(context, figure, x, baseline);
+                if (unit is not null) MonitorDraw.Baseline(context, unit, x + figure.WidthIncludingTrailingWhitespace + 3, baseline);
+            });
         }
+        else
+        {
+            textDrawing = _text.Get(key, static _ => { });
+        }
+        drawing.DrawDrawing(textDrawing);
+        x = _textEndX;
         if (_compact)
         {
             // One line: the bar fills what the figures leave, with the commit charge as a thin line just under it, so it shows at
@@ -697,7 +775,7 @@ internal sealed class MemoryBlock : FrameworkElement
 // Download and upload: a badge with the arrow, the rate, and the last minute as a soft line, each scaled to its own highest
 // reading: after the rate on a line (Lines, and Blocks too: a block of its own under the rate took twice the height for a line that
 // says little more, and the core columns use it better), or not at all where both share a line with memory (Line).
-internal sealed class NetworkBlock : FrameworkElement
+internal sealed class NetworkBlock : RasterTextElement
 {
     // The look of the panel this element is drawn in (PanelLook.Of); the main look outside a panel.
     private PanelLook Look => PanelLook.Of(this);
@@ -713,6 +791,9 @@ internal sealed class NetworkBlock : FrameworkElement
     private NetworkSample? _rates;
     private IReadOnlyList<double> _down = [], _up = [];
     private string _reason = "";
+    private readonly DrawingCache<(IReadOnlyList<double>, double, double, string)> _downCurve = new(), _upCurve = new();
+    private (double Ppd, string Primary, string Tertiary) _steadyKey;
+    private double _steadyWidest;
 
     public NetworkBlock(MonitorColors colors, MetricsMode mode, double body, double caption, bool download = true, bool upload = true, bool uploadFirst = false, bool steady = false)
     {
@@ -741,22 +822,24 @@ internal sealed class NetworkBlock : FrameworkElement
     protected override void OnRender(DrawingContext drawing)
     {
         double w = ActualWidth, ppd = MonitorDraw.PixelsPerDip(this), line = ExpandedCards.LineHeight(_body), half = Math.Floor((w - 12) / 2);
+        using var pixels = MonitorDraw.On(this, ppd);
         drawing.DrawRectangle(Brushes.Transparent, null, new Rect(0, 0, w, ActualHeight));
         if (_download && _upload)
         {
             double downAt = _uploadFirst ? half + 12 : 0, upAt = _uploadFirst ? 0 : half + 12;
-            Half(drawing, downAt, half, line, MonitorGlyph.Down, _rates?.DownBytesPerSecond, _rates?.DownTotalBytes, _down, _colors.Download, ppd);
-            Half(drawing, upAt, half, line, MonitorGlyph.Up, _rates?.UpBytesPerSecond, _rates?.UpTotalBytes, _up, _colors.Upload, ppd);
+            Half(drawing, downAt, half, line, MonitorGlyph.Down, _rates?.DownBytesPerSecond, _rates?.DownTotalBytes, _down, _colors.Download, ppd, _downCurve);
+            Half(drawing, upAt, half, line, MonitorGlyph.Up, _rates?.UpBytesPerSecond, _rates?.UpTotalBytes, _up, _colors.Upload, ppd, _upCurve);
         }
-        else if (_download) Half(drawing, 0, w, line, MonitorGlyph.Down, _rates?.DownBytesPerSecond, _rates?.DownTotalBytes, _down, _colors.Download, ppd);
-        else Half(drawing, 0, w, line, MonitorGlyph.Up, _rates?.UpBytesPerSecond, _rates?.UpTotalBytes, _up, _colors.Upload, ppd);
+        else if (_download) Half(drawing, 0, w, line, MonitorGlyph.Down, _rates?.DownBytesPerSecond, _rates?.DownTotalBytes, _down, _colors.Download, ppd, _downCurve);
+        else Half(drawing, 0, w, line, MonitorGlyph.Up, _rates?.UpBytesPerSecond, _rates?.UpTotalBytes, _up, _colors.Upload, ppd, _upCurve);
     }
 
     // total: the traffic over the period chosen (TrafficPeriods), at the end of the half in the caption's type where there is room for it (with
     // its label if that fits, else the figure alone), and the curve ends before it. Steady (a grid tile): the rate keeps the room of
     // its widest text and the curve comes before the total, which shows only where a curve still fits beside it, so a narrow tile
     // keeps its curve and nothing appears or goes as the rate changes.
-    private void Half(DrawingContext drawing, double left, double width, double line, MonitorGlyph glyph, double? rate, double? total, IReadOnlyList<double> history, string color, double ppd)
+    private void Half(DrawingContext drawing, double left, double width, double line, MonitorGlyph glyph, double? rate, double? total, IReadOnlyList<double> history, string color, double ppd,
+        DrawingCache<(IReadOnlyList<double>, double, double, string)> cache)
     {
         double badge = Math.Round(_body + 5), baseline = Math.Round(line / 2 + _body * .38);
         // The arrow in the room a dial takes, as large against it as the collapsed strip draws it, so the figures line up with memory's.
@@ -765,29 +848,37 @@ internal sealed class NetworkBlock : FrameworkElement
         double x = left + badge + Math.Round(_body * .5);
         var q = rate is { } r ? MonitorFormat.Rate(r) : new MonitorFormat.Quantity("—", "");
         var number = MonitorDraw.Text(q.Number, _body + 1, Look.Primary, ppd, strong: true);
-        MonitorDraw.Baseline(drawing, number, x, baseline);
+        MonitorDraw.BaselineKept(drawing, number, x, baseline);
         x += number.WidthIncludingTrailingWhitespace;
-        if (q.Unit.Length > 0) { var unit = MonitorDraw.Text(q.Unit, _caption, Look.Tertiary, ppd); MonitorDraw.Baseline(drawing, unit, x + 3, baseline); x += 3 + unit.WidthIncludingTrailingWhitespace; }
+        if (q.Unit.Length > 0) { var unit = MonitorDraw.Text(q.Unit, _caption, Look.Tertiary, ppd); MonitorDraw.BaselineKept(drawing, unit, x + 3, baseline); x += 3 + unit.WidthIncludingTrailingWhitespace; }
         bool curve = _mode != MetricsMode.Line;
         if (_steady)
         {
-            double widest = new[] { "888", "88.8" }.Max(sample => MonitorDraw.Text(sample, _body + 1, Look.Primary, ppd, strong: true).WidthIncludingTrailingWhitespace)
-                + 3 + MonitorDraw.Text("MB/s", _caption, Look.Tertiary, ppd).WidthIncludingTrailingWhitespace;
-            x = Math.Max(x, left + badge + Math.Round(_body * .5) + Math.Ceiling(widest));
+            var skey = (ppd, Look.Primary, Look.Tertiary);
+            if (skey != _steadyKey)
+            {
+                _steadyKey = skey;
+                double w1 = MonitorDraw.Text("888", _body + 1, Look.Primary, ppd, strong: true).WidthIncludingTrailingWhitespace;
+                double w2 = MonitorDraw.Text("88.8", _body + 1, Look.Primary, ppd, strong: true).WidthIncludingTrailingWhitespace;
+                _steadyWidest = Math.Ceiling(Math.Max(w1, w2) + 3 + MonitorDraw.Text("MB/s", _caption, Look.Tertiary, ppd).WidthIncludingTrailingWhitespace);
+            }
+            x = Math.Max(x, left + badge + Math.Round(_body * .5) + _steadyWidest);
         }
         // Where the curve starts: after the rate, and no earlier than a set share of the half, so curves one above another line up.
         double start = Math.Max(x + 10, left + width * .45), reserved = 0;
         if (total is { } moved)
         {
             var figure = MonitorFormat.Total(moved).Text;
-            foreach (var label in new[] { TrafficPeriods.Name(_rates?.TotalPeriod ?? TrafficPeriod.Today) + " " + figure, figure })
+            string prefix = TrafficPeriods.Name(_rates?.TotalPeriod ?? TrafficPeriod.Today) + " ";
+            for (int pass = 0; pass < 2; pass++)
             {
+                string label = pass == 0 ? prefix + figure : figure;
                 var drawn = MonitorDraw.Text(label, _caption, Look.Tertiary, ppd);
                 double drawnWidth = Math.Ceiling(drawn.WidthIncludingTrailingWhitespace);
                 // Steady: the room is the widest figure's, so tiles of one width show the same parts and their curves end together.
-                double room = _steady ? Math.Max(drawnWidth, Math.Ceiling(MonitorDraw.Text(label.Replace(figure, "8.88 MB"), _caption, Look.Tertiary, ppd).WidthIncludingTrailingWhitespace)) : drawnWidth;
+                double room = _steady ? Math.Max(drawnWidth, Math.Ceiling(MonitorDraw.Text(pass == 0 ? prefix + "8.88 MB" : "8.88 MB", _caption, Look.Tertiary, ppd).WidthIncludingTrailingWhitespace)) : drawnWidth;
                 if ((_steady && curve ? start + 24 : x) + 8 + room > left + width) continue;
-                MonitorDraw.Baseline(drawing, drawn, left + width - drawnWidth, baseline);
+                MonitorDraw.BaselineKept(drawing, drawn, left + width - drawnWidth, baseline);
                 reserved = room + 8;
                 break;
             }
@@ -797,7 +888,9 @@ internal sealed class NetworkBlock : FrameworkElement
         // line less 4), so the page's small curves are one size. Measured before a Rect is made: a Rect does not take a negative size,
         // and a narrow half leaves none.
         double areaWidth = left + width - reserved - start, areaHeight = Math.Min(line - 4, Math.Ceiling(_body * 1.5) - 4), areaTop = Math.Round((line - areaHeight) / 2);
-        if (areaWidth >= 24 && areaHeight >= 6) Sparkline(drawing, new Rect(start, areaTop, areaWidth, areaHeight), history, color);
+        if (areaWidth >= 24 && areaHeight >= 6)
+            MonitorDraw.Place(drawing, new Point(start, areaTop), cache.Get((history, areaWidth, areaHeight, color), context =>
+                Sparkline(context, new Rect(0, 0, areaWidth, areaHeight), history, color)));
     }
 
     // The readings as a smooth line over a faint fill, newest at the right; scaled to the highest reading, at least 64 KB/s, so
@@ -808,13 +901,19 @@ internal sealed class NetworkBlock : FrameworkElement
 
 }
 
-// The internal drives' volumes, an entry each (Storage.Rows) in lines tighter than the process list's rows (MonitorLayout.StorageRow),
-// filled left to right in one or two columns: a drive glyph, the volume's letter, its space in use (or free, DeckSettings.MonitorShowFree)
-// against its size, a bar of that space as memory's bar draws it, and, where its physical drive reports one, that drive's
-// temperature at the end in its level's color (volumes on one drive show the same). The parts line up from entry to entry; the
-// temperature takes room only while an entry has one, so no entry ends in a gap. With more volumes than places the last entry
-// holds the others ("+2"). The bars ease to each reading, and the entries fade in when the first reading arrives.
-internal sealed class StorageBlock : FrameworkElement
+// The internal drives, an entry each (Storage.Rows) in lines tighter than the process list's rows (MonitorLayout.StorageRow), filled
+// left to right in one or two columns, laid out as the network line above them: a box for each of the drive's letters in the room of
+// a dial, its outline tracing the drive's busy share (MonitorDraw.DriveBox); what the drive reads and writes each second, each after
+// an arrow on a line centred in a dial's room; a bar of its space in use (or free, DeckSettings.MonitorShowFree), a part for each
+// volume as large as the volume; that share; and, where the page shows temperatures, the drive's temperature at the end. Shares and
+// the temperature take their level's color at the warning and critical levels. The parts line up from entry to entry. A narrow cell
+// leaves out, in turn, the wide spacing of the rates, the bar, the rates' long units ("110 MB/s" becomes "110M"), the temperature
+// and the share: the temperature, a reading of its own, outlasts the bar, which only draws the share again; a cell too narrow for the rates even then (a grid tile a quarter of a small page wide) shows the share in their
+// place, or the boxes alone. With more drives than places the last entry holds the others ("+2"), the busiest
+// one's share and their rates summed, its bar a part for each drive. The tooltip lists each drive's space, temperature, rates and
+// busy share (StorageTip). The bars ease to each reading, and the entries fade in when the first reading arrives; a rate not read
+// yet shows a dash.
+internal sealed class StorageBlock : RasterTextElement
 {
     // The look of the panel this element is drawn in (PanelLook.Of); the main look outside a panel.
     private PanelLook Look => PanelLook.Of(this);
@@ -823,23 +922,27 @@ internal sealed class StorageBlock : FrameworkElement
     private readonly MonitorColors _colors;
     private readonly double _body, _caption, _row, _baselineOffset;
     private readonly int _columns, _room;
-    private readonly bool _temperatures, _free;
+    private readonly bool _free, _temperatures;
     private IReadOnlyList<StorageRow> _rows = [];
-    private Eased[] _used = [];
-    private Eased _shown, _heat;
+    // Each entry's bar, a part each.
+    private Eased[][] _space = [];
+    private Eased _shown;
+    private readonly StorageTip _tip;
 
-    // lines and columns: the places the page keeps for the volumes; temperatures: whether entries carry temperatures; free: the
-    // entries show the space free in place of the space in use.
-    public StorageBlock(MonitorColors colors, double body, double caption, double row, int lines, int columns, bool temperatures, bool free = false, bool alignCardBaseline = false)
+    // lines and columns: the places the page keeps for the drives; free: the entries show the space free in place of the space in use;
+    // temperatures: the page shows temperatures, so an entry ends with its drive's where there is room.
+    public StorageBlock(MonitorColors colors, double body, double caption, double row, int lines, int columns, bool free = false, bool alignCardBaseline = false, bool temperatures = false)
     {
         _colors = colors; _body = body; _caption = caption; _row = row; _columns = Math.Max(1, columns);
         _baselineOffset = body * (alignCardBaseline ? .38 : .36);
-        _room = Math.Max(1, lines) * _columns; _temperatures = temperatures; _free = free;
+        _room = Math.Max(1, lines) * _columns; _free = free; _temperatures = temperatures;
+        _tip = new StorageTip(free);
         Height = Math.Max(1, lines) * row;
         SnapsToDevicePixels = true;
+        ToolTipOpening += (_, _) => _tip.EnsureBuilt();
     }
 
-    // For screen readers: a list of the volumes' entries, each read as its line shows it; the entries lie as OnRender places them,
+    // For screen readers: a list of the drives' entries, each read as its line shows it; the entries lie as OnRender places them,
     // filled left to right across the columns.
     protected override AutomationPeer OnCreateAutomationPeer() => new DrawnPeer(this, AutomationControlType.List, () => Loc.T("硬盘", "Drives"), parts: Parts);
     private IEnumerable<DrawnPart> Parts()
@@ -850,26 +953,42 @@ internal sealed class StorageBlock : FrameworkElement
             yield return new DrawnPart(i + " " + _rows[i].Label, Spoken(_rows[i]),
                 new Rect(i % _columns * (cell + ColumnGap), i / _columns * _row, Math.Max(0, cell), _row));
     }
-    // An entry as its line shows it: "C: · 246 / 300 GB · 44 °C", or "C: · 剩余 54 / 300 GB".
+    // An entry as its line shows it: "C: D: · 利用率 12% · 读取 2.8 MB/s · 写入 1.0 MB/s · 已用 34% · 41°C", or "· 剩余 66%".
     private string Spoken(StorageRow row)
     {
-        var (shown, total, unit) = Storage.Sizes(row.Shown(_free), row.Total);
-        return $"{row.Label} · {FreeWord}{shown} / {total} {unit}" + (row.Celsius is { } celsius ? " · " + Temperatures.Detail(celsius) : "");
+        string text = row.Label;
+        if (row.Activity is { } activity)
+            text += $" · {Loc.T("利用率", "active")} {MonitorFormat.Percent(activity.Busy)}% · {Loc.T("读取", "read")} {MonitorFormat.Rate(activity.ReadBytesPerSecond).Text} · {Loc.T("写入", "write")} {MonitorFormat.Rate(activity.WriteBytesPerSecond).Text}";
+        if (row.Total > 0) text += $" · {(_free ? Loc.T("剩余", "free") : Loc.T("已用", "used"))} {MonitorFormat.Percent(row.ShownFraction(_free))}%";
+        if (_temperatures && Heat(row) is { } heat) text += $" · {Temperatures.Format(heat.Celsius)}°C";
+        return text;
     }
-    // Before the space free in the tooltip and for screen readers; the line itself shows the figures alone.
-    private string FreeWord => _free ? Loc.T("剩余 ", "free ") : "";
+
+    // An entry's boxes: one per letter of its drive ("C", "D"), or one for the others ("+2", "C +1").
+    private static IEnumerable<string> Boxes(StorageRow row) =>
+        row.Others ? [row.Label.Replace(":", "", StringComparison.Ordinal)] : row.Drives[0].Volumes.Select(volume => CompactSources.Tag(volume.Letter));
+    // The parts of an entry's bar: its drive's volumes, or the drives it holds; each with its size and its share in use.
+    private static IEnumerable<(ulong Total, double Used)> Segments(StorageRow row) =>
+        row.Others ? row.Drives.Select(drive => (drive.Total, drive.UsedFraction)) : row.Drives[0].Volumes.Select(volume => (volume.Total, volume.UsedFraction));
+    private static DiskTemperature? Heat(StorageRow row) => row.Others ? null : row.Drives[0].Temperature;
 
     public void Set(IReadOnlyList<StorageDrive> drives, bool motion)
     {
-        var rows = Storage.Rows(drives, _room, _temperatures);
+        var rows = Storage.Rows(drives, _room);
         // New entries start from an empty bar, so a first reading grows into place as the page's other values do.
-        if (rows.Count != _used.Length) _used = new Eased[rows.Count];
+        if (rows.Count != _space.Length) _space = new Eased[rows.Count][];
         bool moving = false;
-        for (int i = 0; i < rows.Count; i++) moving |= _used[i].Set(rows[i].ShownFraction(_free), motion);
+        for (int i = 0; i < rows.Count; i++)
+        {
+            var parts = Segments(rows[i]).ToList();
+            if (_space[i]?.Length != parts.Count) _space[i] = new Eased[parts.Count];
+            for (int k = 0; k < parts.Count; k++) moving |= _space[i][k].Set(_free ? 1 - parts[k].Used : parts[k].Used, motion);
+        }
         if (rows.Count > 0) _rows = rows;
         moving |= _shown.Set(rows.Count > 0 ? 1 : 0, motion);
-        moving |= _heat.Set(rows.Any(row => row.Celsius is not null) ? 1 : 0, motion);
-        ToolTip = rows.Count == 0 ? null : string.Join("\n", drives.Select(Describe));
+        // One tooltip whose content follows the readings, so an open tooltip stays open and shows the new figures.
+        _tip.Set(drives);
+        ToolTip = rows.Count == 0 ? null : _tip.Tip;
         if (moving) Motion.Start(this, Step); else InvalidateVisual();
         // Once per reading, not per frame: the entries a screen reader lists are these.
         DrawnPeer.Refresh(this);
@@ -877,81 +996,259 @@ internal sealed class StorageBlock : FrameworkElement
     private bool Step(double now)
     {
         InvalidateVisual();
-        if (_shown.Moving(now) || _heat.Moving(now)) return true;
-        foreach (var used in _used) if (used.Moving(now)) return true;
+        if (_shown.Moving(now)) return true;
+        foreach (var parts in _space) foreach (var part in parts ?? []) if (part.Moving(now)) return true;
         return false;
     }
 
-    // "C: D: · YMTC YMSS2ED06D25MC · 212 / 477 GB · 44 °C", then each volume of a split drive on a line of its own. Showing what is
-    // free: "· 剩余 265 / 477 GB".
-    private string Describe(StorageDrive drive)
-    {
-        var (shown, total, unit) = Storage.Sizes(_free ? drive.Total - Math.Min(drive.Used, drive.Total) : drive.Used, drive.Total);
-        string text = drive.Letters + (drive.Model.Length > 0 ? " · " + drive.Model : "") + $" · {FreeWord}{shown} / {total} {unit}";
-        if (drive.Temperature is { } heat)
-            text += " · " + Temperatures.Detail(heat.Celsius) + (heat.Warning is { } warning ? Loc.T($"（警告 {Temperatures.Format(warning)} °C）", $" (warning at {Temperatures.Format(warning)} °C)") : "");
-        if (drive.Volumes.Count > 1)
-            foreach (var volume in drive.Volumes)
-            {
-                var (u, t, n) = Storage.Sizes(_free ? volume.Total - volume.Used : volume.Used, volume.Total);
-                text += $"\n    {volume.Letter}{(volume.Label.Length > 0 ? " " + volume.Label : "")} · {FreeWord}{u} / {t} {n}";
-            }
-        return text;
-    }
-
     protected override Size MeasureOverride(Size availableSize) => new(0, Height);
+
+    // What a line shows at its width (LineParts): the rates spaced as the network line's (Loose) or close to their arrows, with their long
+    // units or one letter (Short), the bar, the share and the temperature; Rates off, no rates at all.
+    private readonly record struct LineParts(bool Loose, bool Short, bool Bar, bool Share, bool Heat, bool Rates = true);
+
+    private (double Ppd, string Primary) _metricsKey;
+    private (double Full, double Brief, double Share, double Heat) _metrics;
 
     protected override void OnRender(DrawingContext drawing)
     {
         double now = Eased.Now, opacity = Math.Clamp(_shown.At(now), 0, 1);
         if (_rows.Count == 0 || opacity <= .001) return;
-        double w = ActualWidth, ppd = MonitorDraw.PixelsPerDip(this), badge = Math.Round(_body + 5), space = Math.Round(_body * .7);
+        double w = ActualWidth, ppd = MonitorDraw.PixelsPerDip(this);
+        using var pixels = MonitorDraw.On(this, ppd);
         drawing.DrawRectangle(Brushes.Transparent, null, new Rect(0, 0, w, ActualHeight));
         if (opacity < .999) drawing.PushOpacity(opacity);
-        // The columns: the letters, the figures (as wide as the widest size can be), and the temperature, as wide as its widest.
-        var texts = _rows.Select(row =>
+        // As the network line: a dial's room (badge), the arrow in it, the figure half the type's size after it.
+        double badge = Math.Round(_body + 5), arrow = Math.Round(badge * 9 / 16), after = Math.Round(_body * .5), figure = _body + 1;
+        double boxHeight = Math.Round(_body * 1.25), stroke = _body * .135, letter = _body * .62, boxGap = Math.Round(_body / 4);
+        double BoxesWidth(StorageRow row)
         {
-            var (used, total, unit) = Storage.Sizes(row.Shown(_free), row.Total);
-            return (Label: MonitorDraw.Text(row.Label, _body, Look.Secondary, ppd), Used: MonitorDraw.Text(used, _body + 1, Look.Primary, ppd, strong: true),
-                Size: MonitorDraw.Text($" / {total} {unit}", _caption, Look.Tertiary, ppd), Widest: MonitorDraw.Text(total, _body + 1, Look.Primary, ppd, strong: true));
-        }).ToList();
-        double labels = texts.Max(t => t.Label.WidthIncludingTrailingWhitespace), figures = texts.Max(t => t.Widest.WidthIncludingTrailingWhitespace + t.Size.WidthIncludingTrailingWhitespace);
-        var unitText = MonitorDraw.Text("°C", _caption, Look.Tertiary, ppd);
-        double heatWidth = (MonitorDraw.Text("100", _body, Look.Primary, ppd, strong: true).WidthIncludingTrailingWhitespace + 2 + unitText.WidthIncludingTrailingWhitespace + space)
-            * Math.Clamp(_heat.At(now), 0, 1);
-        double glyph = Math.Round(badge * 9 / 16), labelX = badge + Math.Round(_body * .5), figureX = labelX + labels + space, barX = figureX + figures + space;
-        double cell = Math.Floor((w - ColumnGap * (_columns - 1)) / _columns);
-        // A narrow cell (a grid tile a quarter of the page wide) leaves out the temperature first, then the total and the bar, so
-        // nothing is drawn over anything else.
-        if (cell < barX + 16 + heatWidth) heatWidth = 0;
-        bool sizes = cell >= barX - space;
-        double barEnd = sizes ? Math.Max(barX, cell - heatWidth) : barX;
+            if (row.Others) return MonitorDraw.DriveBoxWidth(row.Label.Replace(":", "", StringComparison.Ordinal), boxHeight, stroke, letter, ppd);
+            var vols = row.Drives[0].Volumes;
+            double sum = 0;
+            for (int k = 0; k < vols.Count; k++) sum += (k > 0 ? boxGap : 0) + MonitorDraw.DriveBoxWidth(CompactSources.Tag(vols[k].Letter), boxHeight, stroke, letter, ppd);
+            return sum;
+        }
+        double maxBoxes = badge;
+        bool anyHeat = false;
         for (int i = 0; i < _rows.Count; i++)
         {
-            var row = _rows[i]; var t = texts[i];
+            maxBoxes = Math.Max(maxBoxes, BoxesWidth(_rows[i]));
+            if (_temperatures && Heat(_rows[i]) is not null) anyHeat = true;
+        }
+        double rates = maxBoxes + after;
+        var mkey = (ppd, Look.Primary);
+        if (mkey != _metricsKey)
+        {
+            double Wide(string text, bool strong = false, double? size = null) => MonitorDraw.Text(text, size ?? _caption, Look.Primary, ppd, strong).WidthIncludingTrailingWhitespace;
+            double full = Math.Ceiling(Wide("999.9", true, figure) + 3 + Math.Max(Wide("KB/s"), Math.Max(Wide("MB/s"), Wide("GB/s"))));
+            double brief = Math.Ceiling(Math.Max(Wide("999", true, figure), Math.Max(Wide("99.9", true, figure), Wide("9.99", true, figure))) + 1.5 + Math.Max(Wide("K"), Math.Max(Wide("M"), Wide("G"))));
+            double shareW = Math.Ceiling(Wide("100%", true, _body)), heatW = Math.Ceiling(Wide("100", true, _body) + 2 + Wide("°C"));
+            _metrics = (full, brief, shareW, heatW);
+            _metricsKey = mkey;
+        }
+        var (fullWidth, briefWidth, share, heat) = _metrics;
+        double Slot(LineParts layout) => (layout.Loose ? badge + after : arrow + 3) + (layout.Short ? briefWidth : fullWidth);
+        double Between(LineParts layout) => layout.Loose ? Math.Round(_body) : Math.Round(_body * 2 / 3);
+        double Need(LineParts layout) => rates + (layout.Rates ? 2 * Slot(layout) + Between(layout) : 0) + (layout.Bar ? Math.Round(_body) + BarLeast : 0)
+            + (layout.Share ? after + share : 0) + (layout.Heat ? Math.Round(_body) + heat : 0);
+        double cell = Math.Floor((w - ColumnGap * (_columns - 1)) / _columns);
+        var shown = new LineParts(true, false, true, true, anyHeat);
+        if (Need(shown) > cell) shown = shown with { Loose = false };
+        if (Need(shown) > cell) shown = shown with { Bar = false };
+        if (Need(shown) > cell) shown = shown with { Short = true };
+        if (Need(shown) > cell) shown = shown with { Heat = false };
+        if (Need(shown) > cell) shown = shown with { Share = false };
+        if (Need(shown) > cell) shown = shown with { Rates = false, Share = true };
+        if (Need(shown) > cell) shown = shown with { Share = false };
+        for (int i = 0; i < _rows.Count; i++)
+        {
+            var row = _rows[i];
             double left = i % _columns * (cell + ColumnGap), top = i / _columns * _row, baseline = Math.Round(top + _row / 2 + _baselineOffset), middle = top + _row / 2;
-            MonitorDraw.Arrow(drawing, new Point(left + (badge - glyph) / 2, middle - glyph / 2), glyph, Math.Max(1, glyph * .13), MonitorGlyph.Drive, Look.Secondary);
-            MonitorDraw.Baseline(drawing, t.Label, left + labelX, baseline);
-            MonitorDraw.Baseline(drawing, t.Used, left + figureX, baseline);
-            if (sizes) MonitorDraw.Baseline(drawing, t.Size, left + figureX + t.Used.WidthIncludingTrailingWhitespace, baseline);
-            if (barEnd - barX >= 16) Bar(drawing, new Rect(left + barX, Math.Round(middle - 2), barEnd - barX, 4), row, i, now);
-            if (row.Celsius is { } celsius && heatWidth > 1)
+            // The boxes: in the middle of a dial's room while every line has one box narrower than it; else every line's from its left,
+            // so a line's first box stands under the line above's.
+            double boxes = BoxesWidth(row), x = left + (maxBoxes <= badge ? (badge - boxes) / 2 : 0);
+            var busy = row.Activity?.Busy;
+            string busyColor = busy is { } b ? _colors.Level(ReadingLevels.OfShare(b), _colors.Storage) : Look.Tertiary;
+            if (row.Others)
             {
-                var number = MonitorDraw.Text(Temperatures.Format(celsius), _body, _colors.Level(row.Level, Look.Primary), ppd, strong: true);
-                double right = left + cell - unitText.WidthIncludingTrailingWhitespace;
-                MonitorDraw.Baseline(drawing, unitText, right, baseline);
-                MonitorDraw.Baseline(drawing, number, right - 2 - number.WidthIncludingTrailingWhitespace, baseline);
+                string text = row.Label.Replace(":", "", StringComparison.Ordinal);
+                double width = MonitorDraw.DriveBoxWidth(text, boxHeight, stroke, letter, ppd);
+                MonitorDraw.DriveBox(drawing, new Rect(x, middle - boxHeight / 2, width, boxHeight), stroke, letter, busy, busyColor, text, ppd, Look);
+            }
+            else
+            {
+                var vols = row.Drives[0].Volumes;
+                for (int k = 0; k < vols.Count; k++)
+                {
+                    string text = CompactSources.Tag(vols[k].Letter);
+                    double width = MonitorDraw.DriveBoxWidth(text, boxHeight, stroke, letter, ppd);
+                    MonitorDraw.DriveBox(drawing, new Rect(x, middle - boxHeight / 2, width, boxHeight), stroke, letter, busy, busyColor, text, ppd, Look);
+                    x += width + boxGap;
+                }
+            }
+            double read = left + rates, write = read + Slot(shown) + Between(shown);
+            if (shown.Rates)
+            {
+                Rate(drawing, read, middle, baseline, MonitorGlyph.DriveRead, _colors.Upload, row.Activity?.ReadBytesPerSecond, shown, badge, arrow, after, ppd);
+                Rate(drawing, write, middle, baseline, MonitorGlyph.DriveWrite, _colors.Download, row.Activity?.WriteBytesPerSecond, shown, badge, arrow, after, ppd);
+            }
+            double end = left + cell;
+            if (shown.Heat)
+            {
+                if (Heat(row) is { } disk)
+                {
+                    var unit = MonitorDraw.Text("°C", _caption, Look.Tertiary, ppd);
+                    MonitorDraw.BaselineKept(drawing, unit, end - unit.WidthIncludingTrailingWhitespace, baseline);
+                    var degrees = MonitorDraw.Text(Temperatures.Format(disk.Celsius), _body, _colors.Level(Temperatures.OfDisk(disk), Look.Primary), ppd, strong: true);
+                    MonitorDraw.BaselineKept(drawing, degrees, end - unit.WidthIncludingTrailingWhitespace - 2 - degrees.WidthIncludingTrailingWhitespace, baseline);
+                }
+                end -= heat + Math.Round(_body);
+            }
+            if (shown.Share)
+            {
+                string text = row.Total > 0 ? MonitorFormat.Percent(row.ShownFraction(_free)) + "%" : "—";
+                var drawn = MonitorDraw.Text(text, _body, _colors.Level(row.Level, Look.Primary), ppd, strong: true);
+                MonitorDraw.BaselineKept(drawing, drawn, end - drawn.WidthIncludingTrailingWhitespace, baseline);
+                end -= share + after;
+            }
+            if (shown.Bar)
+            {
+                double start = write + Slot(shown) + Math.Round(_body);
+                Bar(drawing, new Rect(start, Math.Round(middle - 2), Math.Max(0, end - start), 4), row, i, now);
             }
         }
         if (opacity < .999) drawing.Pop();
     }
+    // The bar's least length: shorter, it leaves the line.
+    private const double BarLeast = 40;
 
-    // The space in use (or free), as memory's bar is drawn.
+    // A rate: its arrow in the room of a dial (or right before the figure on a narrow line), then the number as the page's figures and
+    // the unit small and light on its baseline, "2.8 MB/s" or "110M"; a dash while there is no reading.
+    private void Rate(DrawingContext drawing, double x, double middle, double baseline, MonitorGlyph glyph, string color, double? bytesPerSecond, LineParts layout,
+        double badge, double arrow, double after, double ppd)
+    {
+        MonitorDraw.Arrow(drawing, new Point(layout.Loose ? x + (badge - arrow) / 2 : x, middle - arrow / 2), arrow, Math.Max(1, arrow * .155), glyph, color);
+        x += layout.Loose ? badge + after : arrow + 3;
+        if (bytesPerSecond is not { } value) { MonitorDraw.BaselineKept(drawing, MonitorDraw.Text("—", _body + 1, Look.Tertiary, ppd), x, baseline); return; }
+        var quantity = layout.Short ? MonitorFormat.CompactRate(value) : MonitorFormat.Rate(value);
+        var number = MonitorDraw.Text(quantity.Number, _body + 1, Look.Primary, ppd, strong: true);
+        MonitorDraw.BaselineKept(drawing, number, x, baseline);
+        MonitorDraw.BaselineKept(drawing, MonitorDraw.Text(quantity.Unit, _caption, Look.Tertiary, ppd), x + number.WidthIncludingTrailingWhitespace + (layout.Short ? 1.5 : 3), baseline);
+    }
+
+    // The space in use (or free), as memory's bar is drawn, a part for each volume (or drive), as long as its size, two apart.
     private void Bar(DrawingContext drawing, Rect r, StorageRow row, int index, double now)
     {
-        double radius = r.Height / 2;
-        drawing.DrawRoundedRectangle(UI.Brush(Look.Track), null, r, radius, radius);
-        double used = Math.Clamp(index < _used.Length ? _used[index].At(now) : row.ShownFraction(_free), 0, 1) * r.Width;
-        if (used > .5) drawing.DrawRoundedRectangle(UI.Brush(_colors.Storage), null, new Rect(r.X, r.Y, Math.Max(r.Height, used), r.Height), radius, radius);
+        int count = row.Others ? row.Drives.Count : row.Drives[0].Volumes.Count;
+        if (count == 0 || r.Width <= 0) return;
+        double total = 0;
+        if (row.Others) for (int k = 0; k < count; k++) total += row.Drives[k].Total;
+        else { var vols = row.Drives[0].Volumes; for (int k = 0; k < count; k++) total += vols[k].Total; }
+        double radius = r.Height / 2, gap = 2, room = r.Width - gap * (count - 1), x = r.X;
+        var trackBrush = UI.Brush(Look.Track);
+        for (int k = 0; k < count; k++)
+        {
+            ulong partTotal; double partUsed;
+            if (row.Others) { partTotal = row.Drives[k].Total; partUsed = row.Drives[k].UsedFraction; }
+            else { var v = row.Drives[0].Volumes[k]; partTotal = v.Total; partUsed = v.UsedFraction; }
+            double width = total > 0 ? room * partTotal / total : room / count;
+            drawing.DrawRoundedRectangle(trackBrush, null, new Rect(x, r.Y, Math.Max(0, width), r.Height), radius, radius);
+            var eased = index < _space.Length && _space[index] is { } shares && k < shares.Length ? shares[k].At(now) : _free ? 1 - partUsed : partUsed;
+            double space = Math.Clamp(eased, 0, 1) * width;
+            if (space > .5) drawing.DrawRoundedRectangle(UI.Brush(_colors.Level(ReadingLevels.OfShare(partUsed), _colors.Storage)), null, new Rect(x, r.Y, Math.Min(width, Math.Max(r.Height, space)), r.Height), radius, radius);
+            x += width + gap;
+        }
+    }
+}
+
+// The storage block's tooltip: each drive in turn, its letters and model as a heading, then its figures in two aligned columns,
+// a name in the secondary color and its value: the space in use (or free) with its share, each volume of a split drive under it,
+// the temperature (with the level the drive warns at), what it reads and writes each second and its busy share. A figure the
+// drive cannot have (a temperature from a hard disk, the rates of a volume spanning drives) is left out; one not read yet shows a
+// dash. The content is made again only when a figure changes.
+internal sealed class StorageTip
+{
+    private readonly bool _free;
+    private string _key = "";
+    private IReadOnlyList<StorageDrive> _drives = [];
+    public ToolTip Tip { get; } = new();
+
+    public StorageTip(bool free) => _free = free;
+
+    private sealed record Line(string Name, string Value, bool Volume = false);
+
+    public void Set(IReadOnlyList<StorageDrive> drives)
+    {
+        _drives = drives;
+        if (Tip.IsOpen) EnsureBuilt();
+    }
+
+    public void EnsureBuilt()
+    {
+        var drives = _drives;
+        var entries = drives.Select(drive => (Drive: drive, Lines: Lines(drive))).ToList();
+        string key = string.Join("\n", entries.Select(entry => entry.Drive.Letters + entry.Drive.Model + string.Concat(entry.Lines.Select(line => "|" + line.Name + line.Value))));
+        if (key == _key && Tip.Content is not null) return;
+        _key = key;
+        var stack = new StackPanel();
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var (drive, lines) = entries[i];
+            var heading = new BrowserLabel { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, i == 0 ? 0 : 10, 0, 3) };
+            heading.Inlines.Add(new System.Windows.Documents.Run(drive.Letters) { FontWeight = FontWeights.SemiBold });
+            if (drive.Model.Length > 0)
+            {
+                var model = new System.Windows.Documents.Run("  " + drive.Model);
+                model.SetResourceReference(System.Windows.Documents.TextElement.ForegroundProperty, "PanelSecondary");
+                heading.Inlines.Add(model);
+            }
+            stack.Children.Add(heading);
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            for (int k = 0; k < lines.Count; k++)
+            {
+                grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                var line = lines[k];
+                var name = new BrowserLabel { Text = line.Name, Margin = new Thickness(line.Volume ? 10 : 0, 0, 14, 0) };
+                name.SetResourceReference(TextBlock.ForegroundProperty, line.Volume ? "PanelTertiary" : "PanelSecondary");
+                var value = new BrowserLabel { Text = line.Value };
+                if (line.Volume) value.SetResourceReference(TextBlock.ForegroundProperty, "PanelSecondary");
+                Grid.SetRow(name, k); Grid.SetRow(value, k); Grid.SetColumn(value, 1);
+                grid.Children.Add(name); grid.Children.Add(value);
+            }
+            stack.Children.Add(grid);
+        }
+        Tip.Content = stack;
+    }
+
+    private List<Line> Lines(StorageDrive drive)
+    {
+        var lines = new List<Line>(8);
+        string spaceName = _free ? Loc.T("剩余空间", "Free") : Loc.T("已用空间", "Used");
+        lines.Add(new Line(spaceName, Space(drive.Used, drive.Total, drive.UsedFraction)));
+        if (drive.Volumes.Count > 1)
+            foreach (var volume in drive.Volumes)
+                lines.Add(new Line(volume.Letter + (volume.Label.Length > 0 ? " " + volume.Label : ""), Space(volume.Used, volume.Total, volume.UsedFraction), Volume: true));
+        if (drive.Temperature is { } heat)
+            lines.Add(new Line(Loc.T("温度", "Temperature"), Temperatures.Detail(heat.Celsius)
+                + (heat.Warning is { } warning ? Loc.T($"（{Temperatures.Format(warning)}°C 时警告）", $" (warns at {Temperatures.Format(warning)}°C)") : "")));
+        if (drive.Number >= 0)
+        {
+            var activity = drive.Activity;
+            lines.Add(new Line(Loc.T("读取", "Read"), activity is null ? "—" : MonitorFormat.Rate(activity.ReadBytesPerSecond).Text));
+            lines.Add(new Line(Loc.T("写入", "Write"), activity is null ? "—" : MonitorFormat.Rate(activity.WriteBytesPerSecond).Text));
+            lines.Add(new Line(Loc.T("利用率", "Active time"), activity is null ? "—" : MonitorFormat.Percent(activity.Busy) + "%"));
+        }
+        return lines;
+    }
+
+    // "163 / 477 GB · 34%", or what is free: "314 / 477 GB · 66%".
+    private string Space(ulong used, ulong total, double usedFraction)
+    {
+        var (shown, all, unit) = Storage.Sizes(_free ? total - Math.Min(used, total) : used, total);
+        double share = total > 0 ? _free ? 1 - usedFraction : usedFraction : 0;
+        return $"{shown} / {all} {unit} · {MonitorFormat.Percent(share)}%";
     }
 }

@@ -33,7 +33,11 @@
     "textTertiary": "#8CEBEBF5",    // Reset times, notes and other small text. At least 4.5:1.
     "accent": "#0A84FF",            // Keyboard focus and chosen dates. At least 3:1.
     "onAccent": "#000000",          // Text on the accent (a chosen date, a notice's main button). At least 4.5:1 against the accent.
-    "danger": "#F2777F",            // Errors and the paused sync button. At least 4.5:1.
+    "danger": "#EC7B7B",            // Errors and the paused sync button. At least 4.5:1.
+    "success": "#6CC892",           // The notices page: an incoming call and a success. At least 4.5:1.
+    "caution": "#E2BD6E",           // The notices page: a warning. At least 4.5:1.
+    "working": "#6FA0F2",           // A coding agent at work, on the notices page and the collapsed panel. At least 4.5:1.
+    "reminder": "#6FA0F2",          // Reminders and countdowns: an event under way or about to start, a timer's time. At least 4.5:1.
     "liked": "#EC4141",             // The heart of a liked song. At least 3:1.
     "clock": "#F5F5F7",             // The clock when its color is "Theme default" ("default" below). At least 4.5:1.
     "equalizer": "#9EEBEBF5",       // The equalizer when it does not follow the cover. At least 3:1.
@@ -76,7 +80,7 @@
   },
 
   // The clock that suits the theme. Choosing the theme in settings switches the clock to it; the clock can still be changed after.
-  // style: minimal, stacked, digits, dots, segment, neon, serif, wide, condensed, pixel, rounded
+  // style: minimal, digits, dots, segment, neon, serif, wide, condensed, pixel, rounded
   // color: default (the "clock" color above), amber, cyan, pink, lime, custom, gradient, cover (the playing song's cover)
   // custom is used when color is "custom"; gradient, exactly three colors, when color is "gradient".
   // palette: the colors of the amber, cyan, pink and lime swatches in this theme. At least 4.5:1 against the surface.
@@ -102,7 +106,7 @@
   // controls among them) never get a mark. Each value is inherited on its own and held to a limit.
   // hover: none, reveal (a faint fill and a lit edge), lift (a soft shadow, for light themes), underline (a fill and a 2 px bar)
   // hoverStrength: 0 to 0.3; pace: 0.6 to 1.6, scales how long the mark takes; color and secondary: a color key above or "#RRGGBB"
-  // The marks follow the "animation effects" settings of BrimDeck and Windows, and are not drawn in high contrast. A value that
+  // The marks follow BrimDeck's "Animations" setting, and are not drawn in high contrast. A value that
   // cannot be used is ignored (the base's is kept) and shown as a warning on the settings page; the rest of the theme still loads.
   // "motion": { "hover": "underline", "hoverStrength": 0.22, "pace": 0.75, "color": "accent", "secondary": "#6E7781" },
 

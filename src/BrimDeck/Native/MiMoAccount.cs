@@ -27,34 +27,12 @@ public sealed class MiMoAccount(string folder)
 
     public string? Read()
     {
-        lock (_gate)
-        {
-            byte[]? plain = null;
-            try
-            {
-                if (!File.Exists(FilePath)) return null;
-                plain = ProtectedData.Unprotect(File.ReadAllBytes(FilePath), null, DataProtectionScope.CurrentUser);
-                return Encoding.UTF8.GetString(plain);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException) { return null; }
-            finally { if (plain is not null) CryptographicOperations.ZeroMemory(plain); }
-        }
+        lock (_gate) return ProtectedFile.ReadText(FilePath);
     }
 
     public void Save(string session)
     {
-        lock (_gate)
-        {
-            var plain = Encoding.UTF8.GetBytes(session);
-            try
-            {
-                Directory.CreateDirectory(folder);
-                var temp = FilePath + ".tmp";
-                File.WriteAllBytes(temp, ProtectedData.Protect(plain, null, DataProtectionScope.CurrentUser));
-                File.Move(temp, FilePath, true);
-            }
-            finally { CryptographicOperations.ZeroMemory(plain); }
-        }
+        lock (_gate) ProtectedFile.WriteText(FilePath, session);
         Changed?.Invoke();
     }
 
@@ -100,7 +78,7 @@ public sealed class MiMoAccount(string folder)
             process = Process.Start(start) ?? throw new SignInException(Loc.T("无法打开登录页", "The sign-in page cannot be opened."));
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             deadline.CancelAfter(TimeSpan.FromMinutes(10));
-            var session = await WaitAsync(process, profile, deadline.Token, cancellation);
+            var session = await WaitAsync(process, profile, deadline.Token);
             Save(session.Serialize());
         }
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
@@ -123,7 +101,7 @@ public sealed class MiMoAccount(string folder)
         }
     }
 
-    private static async Task<MiMoUsage.MiMoSession> WaitAsync(Process process, string profile, CancellationToken deadline, CancellationToken cancellation)
+    private static async Task<MiMoUsage.MiMoSession> WaitAsync(Process process, string profile, CancellationToken deadline)
     {
         // The browser writes the port it chose, and the path of its DevTools socket, to DevToolsActivePort in the profile folder.
         Uri? socket = null;

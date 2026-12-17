@@ -51,6 +51,10 @@ public sealed class TrayIcon : IDisposable
     private bool _disposed;
     private bool _ownsIcon;
     private long _dpi;
+    // An extra entry above Settings while dynamic notices are on: pausing or resuming them.
+    public Func<(string Header, Action Click)?>? NoticeEntry { get; set; }
+    // An entry just above Settings that frees memory now (App.ReleaseMemoryNow).
+    public Action? ReleaseMemory { get; set; }
     // The notification area shows the small icon size at the primary monitor's scale. The executable's icon group carries
     // every size, so the exact one is extracted instead of scaling another.
     private static IntPtr LoadTrayIcon(out bool owned)
@@ -85,6 +89,17 @@ public sealed class TrayIcon : IDisposable
         {
             SetForegroundWindow(hwnd);
             var menu = CreateMenu(_settings, _exit, _toggleHidden, _hidden?.Invoke() ?? false, _toggleClickThrough, _clickThrough?.Invoke() ?? false, _profiles?.Invoke());
+            if (NoticeEntry?.Invoke() is { } entry)
+            {
+                var item = new MenuItem { Header = entry.Header }; item.Click += (_, _) => entry.Click();
+                menu.Items.Insert(_toggleHidden is null ? 0 : 1, item);
+            }
+            if (ReleaseMemory is { } release)
+            {
+                var item = new MenuItem { Header = Loc.T("回收内存", "Free memory") }; item.Click += (_, _) => release();
+                // Settings, the rule and Exit end the menu (CreateMenu).
+                menu.Items.Insert(menu.Items.Count - 3, item);
+            }
             menu.Placement = PlacementMode.MousePoint;
             menu.IsOpen = true;
         }
@@ -129,7 +144,7 @@ public sealed class TrayIcon : IDisposable
                     Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center, Visibility = current ? Visibility.Visible : Visibility.Hidden };
                 check.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "MenuInk");
                 row.Children.Add(check);
-                row.Children.Add(new TextBlock { Text = name, VerticalAlignment = VerticalAlignment.Center });
+                row.Children.Add(new BrowserLabel { Text = name, VerticalAlignment = VerticalAlignment.Center });
                 var item = new MenuItem { Header = row };
                 System.Windows.Automation.AutomationProperties.SetName(item, current ? Loc.T($"{name}（使用中）", $"{name} (in use)") : name);
                 item.Click += (_, _) => choose(); menu.Items.Add(item);

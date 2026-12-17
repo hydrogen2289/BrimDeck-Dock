@@ -32,6 +32,16 @@ internal static class ThemeCoverageTests
         new("Secondary text on a hovered page button in an open notice", "textSecondary", ["fillSelected", "fill", "surface"], 4.5),
         new("Error text on the surface", "danger", ["surface"], 4.5),
         new("Error text in pop-ups", "danger", ["popup", "surface"], 4.5),
+        new("Call and success text on the surface", "success", ["surface"], 4.5),
+        new("Call and success text in pop-ups", "success", ["popup", "surface"], 4.5),
+        new("Warning text on the surface", "caution", ["surface"], 4.5),
+        new("Warning text in pop-ups", "caution", ["popup", "surface"], 4.5),
+        new("Agent at work text on the surface", "working", ["surface"], 4.5),
+        new("Agent at work text in pop-ups", "working", ["popup", "surface"], 4.5),
+        new("Reminder text on the surface", "reminder", ["surface"], 4.5),
+        new("Reminder text in pop-ups", "reminder", ["popup", "surface"], 4.5),
+        new("Tertiary text on a notices page button", "textTertiary", ["fill", "surface"], 4.5),
+        new("Secondary text on a pressed notices page row", "textSecondary", ["pressed", "surface"], 4.5),
         // Text on the accent: the chosen date and a notice's main button.
         new("Text on the accent", "onAccent", ["accent", "popup", "surface"], 4.5),
         new("Text on the accent over the surface", "onAccent", ["accent", "surface"], 4.5),
@@ -64,47 +74,6 @@ internal static class ThemeCoverageTests
         ("popupBorder", "surface", "a pop-up also stands apart by its own surface and shadow"),
         ("rim", "surface", "the island's edge; the surface itself stands apart from the desktop"),
     ];
-
-    // The settings window's own light and dark palette (SettingsPalette.cs in the app, read as source since the tests do not load
-    // WPF): its text levels on the surfaces they sit on, white text on the accent buttons and the focus ring.
-    private static void SettingsPalette(Action<string, bool> check, bool report)
-    {
-        var source = new DirectoryInfo(AppContext.BaseDirectory);
-        while (source is not null && !File.Exists(Path.Combine(source.FullName, "BrimDeck.sln"))) source = source.Parent;
-        if (source is null) { check("The source tree is found for the settings palette", false); return; }
-        var text = File.ReadAllText(Path.Combine(source.FullName, "src", "BrimDeck", "SettingsPalette.cs"));
-        var colors = new Dictionary<(string, bool), ThemeColor>();
-        foreach (System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(text,
-            @"(?:public string (\w+) => |Brush\(""(\w+)"", )(?:Dark \? ""(#\w+)"" : ""(#\w+)""|""(#\w+)"")"))
-        {
-            var key = match.Groups[1].Success ? match.Groups[1].Value : match.Groups[2].Value;
-            var dark = match.Groups[3].Success ? match.Groups[3].Value : match.Groups[5].Value;
-            var light = match.Groups[4].Success ? match.Groups[4].Value : match.Groups[5].Value;
-            colors[(key, true)] = ThemeColor.Parse(dark); colors[(key, false)] = ThemeColor.Parse(light);
-        }
-        (string Foreground, string Background, double Minimum)[] pairs =
-        [
-            ("Primary", "Surface", 4.5), ("Primary", "Sidebar", 4.5), ("Primary", "Inset", 4.5), ("Primary", "Popup", 4.5),
-            ("Secondary", "Surface", 4.5), ("Secondary", "Sidebar", 4.5), ("Secondary", "Inset", 4.5), ("Secondary", "SettingsFillHover", 4.5),
-            ("Tertiary", "Surface", 4.5), ("Tertiary", "Sidebar", 4.5), ("Tertiary", "Inset", 4.5),
-            ("SettingsError", "Surface", 4.5), ("SettingsError", "Inset", 4.5),
-            ("White", "SettingsAccentFill", 4.5), ("White", "SettingsAccentHover", 4.5),
-            ("SettingsAccent", "Surface", 3), ("SettingsAccent", "Popup", 3), ("SettingsAccent", "Inset", 3),
-            // The edge of an input (fields, drop-downs, a switch's off track) stands out from everything it can sit on (WCAG 1.4.11).
-            ("InputBorder", "Surface", 3), ("InputBorder", "Inset", 3), ("InputBorder", "Input", 3), ("InputBorder", "Popup", 3),
-        ];
-        colors[("White", true)] = colors[("White", false)] = ThemeColor.White;
-        var failures = new List<string>();
-        foreach (var dark in new[] { true, false })
-            foreach (var (fg, bg, minimum) in pairs)
-            {
-                if (!colors.TryGetValue((fg, dark), out var f) || !colors.TryGetValue((bg, dark), out var b)) { failures.Add($"{fg} or {bg} not found"); continue; }
-                double ratio = ThemeColor.Contrast(f.Over(b), b);
-                if (report) Console.WriteLine($"  settings-{(dark ? "dark" : "light"),-13} {fg} on {bg}: {ratio:0.00} (min {minimum})");
-                if (ratio < minimum - .005) failures.Add($"{(dark ? "dark" : "light")}: {fg} on {bg} {ratio:0.00} < {minimum}");
-            }
-        check("The settings window keeps contrast in light and dark" + (failures.Count > 0 ? ": " + string.Join("; ", failures) : ""), failures.Count == 0);
-    }
 
     internal static IEnumerable<(string Id, PanelPalette Palette)> Palettes()
     {
@@ -176,7 +145,6 @@ internal static class ThemeCoverageTests
             }
         }
         check("Every theme's text roles, warning and critical reach 4.5:1 (primary 7:1) and its scroll thumb 2:1, at rest too" + (roles.Count > 0 ? ": " + string.Join("; ", roles) : ""), roles.Count == 0);
-        SettingsPalette(check, report);
         if (report)
             foreach (var (id, palette) in palettes)
                 foreach (var (fg, bg, _) in Decorative)

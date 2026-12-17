@@ -14,16 +14,42 @@ public interface IProviderSecrets
     void Delete(Guid instanceId);
 }
 
+// 和风 API Key 与其它提供方密钥共用 DPAPI 存储：固定的 Guid 区别于每个配置行的随机实例 ID。
+// 密钥不随 settings.json 或配置档案流转；「是否已配置」也由这里回答（HasKey），设置里不再另存一份布尔值。
+public static class WeatherSecrets
+{
+    public static readonly Guid KeyId = new("6f1c9b0e-8a2d-4f57-b3a6-0d5e4a71cf92");
+    private static IProviderSecrets? _store;
+    // 密钥是 DPAPI 密文，每次读都要解密；「有没有 Key」会被反复问到（每个取数域一次、每次保存设置一次），
+    // 这里缓存一次结果，Write 时立即作废，因此设置页里改动永远是最新的。
+    private static bool? _present;
+    public static void Use(IProviderSecrets store) { _store = store; _present = null; }
+    public static string Key => _store?.Read(KeyId) ?? "";
+    public static bool HasKey
+    {
+        get
+        {
+            if (_present is { } known) return known;
+            bool present;
+            // 读不出来（文件损坏、DPAPI 换了账户）时不缓存，交给调用方按「不知道」处理。
+            try { present = Key.Length > 0; } catch { return false; }
+            _present = present;
+            return present;
+        }
+    }
+    public static void Write(string key) { _store?.Write(KeyId, key.Trim()); _present = null; }
+}
+
 public sealed record ProviderTestResult(ProviderSnapshot Snapshot, double Seconds, IReadOnlyList<string> Logs);
 
 // secrets gives the sign-ins kept for all rows, which the Volcengine Ark and BytePlus ModelArk rows also read with.
-internal sealed class ScriptSession(HttpClient http, AppEntry entry, string secret, DateTimeOffset now, CancellationToken cancellation, string? memory = null, IProviderSecrets? secrets = null)
+internal sealed class ScriptSession(HttpClient http, AppEntry entry, string secret, DateTimeOffset now, CancellationToken cancellation, string? memory = null, IProviderSecrets? secrets = null, Func<DateTimeOffset>? clock = null)
 {
     private readonly ConcurrentQueue<string> _logs = new();
     private readonly ConcurrentQueue<int> _statuses = new();
     private readonly SemaphoreSlim _requests = new(4);
     private int _requestCount;
-    public DateTimeOffset? RetryAt { get; private set; }
+    public (DateTimeOffset Read, DateTimeOffset Until)? RetryAt { get; private set; }
     public IReadOnlyList<string> Logs => _logs.ToArray();
     public int? FailureStatus => _statuses.FirstOrDefault(code => code >= 400) is > 0 and var value ? value : null;
     // Whether a request was answered with success: a failure after that lies in what the answer says, not in reaching the service.
@@ -138,8 +164,14 @@ internal sealed class ScriptSession(HttpClient http, AppEntry entry, string secr
                 _statuses.Enqueue((int)response.StatusCode);
                 if (response.StatusCode == HttpStatusCode.TooManyRequests)
                 {
+                    // A date is the site's own time, so it is measured against the Date the site sent with it: a local clock that
+                    // differs from the site's does not make the wait longer or shorter. As in RateLimitBackoff, a wait longer than
+                    // MaxPlausibleRetryAfter is taken for a mistake (a date far in the future) and the usual minute is waited instead.
+                    var readAt = clock?.Invoke() ?? now;
                     var retry = response.Headers.RetryAfter;
-                    RetryAt = retry?.Date ?? now.Add(retry?.Delta ?? TimeSpan.FromSeconds(60));
+                    var wait = retry?.Delta ?? (retry?.Date is { } until ? until - (response.Headers.Date ?? readAt) : null);
+                    if (wait is not { } told || told > RateLimitBackoff.MaxPlausibleRetryAfter) wait = TimeSpan.FromSeconds(60);
+                    RetryAt = (readAt, readAt + (wait < TimeSpan.Zero ? TimeSpan.Zero : wait.Value));
                 }
                 if ((int)response.StatusCode is >= 300 and < 400)
                     return Error(response.Headers.Location is { IsAbsoluteUri: true } moved
@@ -406,7 +438,15 @@ public sealed class ConfiguredProviders : IDisposable
     private readonly SemaphoreSlim _parallel = new(4);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _gates = new();
     private readonly ConcurrentDictionary<string, ProviderSnapshot> _lastGood = new();
-    private readonly ConcurrentDictionary<string, DateTimeOffset> _retryAt = new();
+    // When a site's Retry-After was read, and the time it ends. As in RateLimitBackoff, a clock set back since cannot make the wait
+    // longer than the site asked for: what is left is cut to that length from the new time.
+    private readonly ConcurrentDictionary<string, (DateTimeOffset Read, DateTimeOffset Until)> _retryAt = new();
+    private DateTimeOffset? RetryUntil(string requestKey, DateTimeOffset now)
+    {
+        if (!_retryAt.TryGetValue(requestKey, out var pause)) return null;
+        if (now < pause.Read) _retryAt[requestKey] = pause = (now, now + TimeSpan.FromTicks(Math.Max(0, (pause.Until - pause.Read).Ticks)));
+        return now < pause.Until ? pause.Until : null;
+    }
     private readonly ConcurrentDictionary<string, string> _memory = new();
     public ConfiguredProviders(IProviderSecrets? secrets = null, HttpClient? http = null, Func<DateTimeOffset>? clock = null)
     {
@@ -459,11 +499,11 @@ public sealed class ConfiguredProviders : IDisposable
             {
                 var now = _clock(); var timer = Stopwatch.StartNew();
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromSeconds(10));
-                var session = new ScriptSession(_http, entry, secret, now, deadline.Token, _memory.GetValueOrDefault(requestKey), _secrets);
+                var session = new ScriptSession(_http, entry, secret, now, deadline.Token, _memory.GetValueOrDefault(requestKey), _secrets, _clock);
                 ProviderSnapshot snapshot = new(entry.QuotaSource) { Configurations = [entry.ConfigurationKey], Source = ProviderCatalog.Name(entry.QuotaSource) };
                 try
                 {
-                    if (_retryAt.TryGetValue(requestKey, out var retry) && now < retry) throw new ProviderReadException(Loc.T("请求频繁", "Too many requests"), Loc.T($"站点要求在 {retry.LocalDateTime:HH:mm:ss} 后重试。", $"The site asks to retry after {retry.LocalDateTime:HH:mm:ss}."));
+                    if (RetryUntil(requestKey, now) is { } retry) throw new ProviderReadException(Loc.T("请求频繁", "Too many requests"), Loc.T($"站点要求在 {retry.LocalDateTime:HH:mm:ss} 后重试。", $"The site asks to retry after {retry.LocalDateTime:HH:mm:ss}."));
                     // A Volcengine Ark row can read with the sign-in from settings alone (ScriptSession.RunVolcengineArkAsync).
                     if (secret.Length == 0 && entry.QuotaSource != ProviderId.Custom && !(ProviderCatalog.NeedsAkSk(entry.QuotaSource) && SignedInToArk(entry.QuotaSource)))
                         throw new ProviderReadException(Loc.T("未配置", "Not configured"), ProviderCatalog.NeedsAkSk(entry.QuotaSource)

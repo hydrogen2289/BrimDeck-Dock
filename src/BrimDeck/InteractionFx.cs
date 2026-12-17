@@ -124,8 +124,8 @@ internal sealed partial class FxSurface : FrameworkElement
 
     private void Left(object sender, MouseEventArgs e) => HoverOn(null);
 
-    // What is shown fades out: the pointer left, or the panel closed.
-    public void Release() => HoverOn(null);
+    // What is shown fades out: the pointer left, or the panel closed. Clear cached control refs so released pages can be collected.
+    public void Release() { _lastSource = null; _lastTarget = null; HoverOn(null); }
 
     // The panel opened or moved under a pointer that has not moved: the control under it is marked as if it had.
     public void Refresh()

@@ -3,12 +3,15 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using BrimDeck.Core;
+using BrimDeck.Core.Agents;
+using BrimDeck.Core.Notices;
 using BrimDeck.Native;
 
 namespace BrimDeck;
 
-// Exporting and importing the settings (ConfigBackup). An import replaces the settings, adds the file's themes and prices to
-// those here, writes its API keys, and first saves what it replaces in a backup of its own, which imports back the same way.
+// Exporting and importing the settings (ConfigBackup). An import replaces the settings, adds the file's themes, sounds and prices
+// to those here, writes its API keys, and first saves what it replaces in a backup of its own, which imports back the same way
+// (the mailboxes' codes and sign-ins with it).
 public partial class App
 {
     // The API keys entered by hand that an export can carry: the rows that saved one and whose key this account can read.
@@ -26,7 +29,10 @@ public partial class App
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or CryptographicException or FormatException) { return null; }
     }
 
-    internal BackupContent ExportContent(bool themes, bool prices, bool keys, bool beforeImport = false)
+    // The folder of the imported sounds (NoticeSounds.Folder), inside the data folder.
+    internal string SoundFolder => Path.Combine(Store.DirectoryPath, NoticeSounds.Folder);
+
+    internal BackupContent ExportContent(bool themes, bool sounds, bool prices, bool keys, bool beforeImport = false)
     {
         FinishWriting();
         Profiles.Keep(Settings);
@@ -41,7 +47,8 @@ public partial class App
         }
         return new BackupContent(manifest, ConfigBackup.SettingsText(Settings),
             themes ? ConfigBackup.ReadThemes(PanelTheme.Folder) : new Dictionary<string, byte[]>(),
-            prices ? Prices.ManualModels : null, keys ? ReadKeys() : null, secrets);
+            prices ? Prices.ManualModels : null, keys ? ReadKeys() : null, secrets)
+            { Sounds = sounds ? ConfigBackup.ReadSounds(SoundFolder, Settings) : new Dictionary<string, byte[]>() };
     }
 
     internal static void WritePackage(string path, BackupContent content)
@@ -51,7 +58,8 @@ public partial class App
         File.Move(temporary, path, true);
     }
 
-    // Reads a package. The keys of a backup made before an import are opened with this Windows account; those it cannot open stay out.
+    // Reads a package. The keys of a backup made before an import (its source rows' and its mailboxes') are opened with this Windows
+    // account; those it cannot open stay out.
     internal static BackupPackage OpenPackage(string path)
     {
         BackupPackage package;
@@ -62,7 +70,7 @@ public partial class App
         {
             foreach (var (id, encrypted) in JsonSerializer.Deserialize<Dictionary<Guid, string>>(file) ?? [])
             {
-                if (package.Settings.Entry(id) is null) continue;
+                if (!Keyed(package.Settings, id)) continue;
                 try
                 {
                     var plain = ProtectedData.Unprotect(Convert.FromBase64String(encrypted), null, DataProtectionScope.CurrentUser);
@@ -76,6 +84,9 @@ public partial class App
         return package.WithKeys(keys);
     }
 
+    // A source row or a mailbox of the settings: what a key or a code is saved for.
+    private static bool Keyed(DeckSettings settings, Guid id) => settings.Entry(id) is not null || settings.MailAccounts.Any(account => account.Id == id);
+
     internal sealed record ImportOutcome(string BackupPath, IReadOnlyList<ImportNote> Notes);
 
     // Replaces the settings with the package's. map: the display here that takes the place of each display of the file that this
@@ -83,10 +94,10 @@ public partial class App
     // is replaced cannot be written, before anything changes.
     internal ImportOutcome Import(BackupPackage package, IReadOnlyDictionary<string, BackupDisplay?> map)
     {
-        var folder = ConfigBackup.BackupFolder(Store.DirectoryPath);
+        var folder = ConfigBackup.BackupFolder(DataHome.Folder(DataPart.Backups));
         Directory.CreateDirectory(folder);
         var backup = Path.Combine(folder, ConfigBackup.BackupName(DateTime.Now));
-        WritePackage(backup, ExportContent(themes: true, prices: true, keys: false, beforeImport: true));
+        WritePackage(backup, ExportContent(themes: true, sounds: true, prices: true, keys: false, beforeImport: true));
         ConfigBackup.PruneBackups(folder);
 
         var prepared = ConfigBackup.Prepare(package, Settings, map, here => ReadKey(here.InstanceId) is { Length: > 0 });
@@ -96,6 +107,12 @@ public partial class App
             try { ConfigBackup.WriteThemes(PanelTheme.Folder, package.Themes); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { notes.Add(ConfigBackup.ThemesNotWritten); }
         }
+        // A sound file that cannot be written is told among those the settings name and this PC lacks (ImportNotes).
+        if (package.Sounds.Count > 0)
+        {
+            try { ConfigBackup.WriteSounds(SoundFolder, package.Sounds); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
         if (package.Prices.Count > 0 && Prices.MergeManual(package.Prices) < 0)
             notes.Add(ConfigBackup.PricesNotWritten);
         // Starting with Windows is the registry's to say (StartupRegistration); the file's choice is made there too.
@@ -104,6 +121,15 @@ public partial class App
         try { prepared.LaunchAtStartup = StartupRegistration.IsEnabled(); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
 
+        // A mailbox's code is in place before the settings start its connection (Mail.ApplySettings in UpdateSettings), which reads
+        // it at once. Its id is in the new settings, so UpdateSettings does not delete it. A source row's key is written after:
+        // UpdateSettings deletes the key of a row whose source changed.
+        foreach (var account in prepared.MailAccounts)
+            if (package.Keys.TryGetValue(account.Id, out var code))
+            {
+                try { Secrets.Write(account.Id, code); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or CryptographicException) { }
+            }
         UpdateSettings(prepared);
         foreach (var (id, key) in package.Keys)
             if (Settings.Entry(id) is not null)
@@ -117,7 +143,18 @@ public partial class App
         return new(backup, notes);
     }
 
-    // What is left to do here after an import: displays given no counterpart, devices not connected, sign-ins, keys and the clipboard sync.
+    // The coding agents the imported file had heard from that are not turned on here: their hooks are in each tool's own files,
+    // which an import does not change.
+    internal static IReadOnlyList<string> AgentsToTurnOn(DeckSettings imported)
+    {
+        var paths = AgentPaths.Current();
+        return [.. imported.AgentHarnessesSeen.Select(AgentHarnesses.Find).OfType<AgentHarness>()
+            .Where(harness => AgentHookFiles.State(harness, paths, BrimCommand.HookFile) is not (HookState.Installed or HookState.Outdated))
+            .Select(harness => harness.Name).Distinct()];
+    }
+
+    // What is left to do here after an import: displays given no counterpart, devices not connected, sign-ins, keys, mailboxes, the
+    // clipboard sync, coding agents and message reading to turn on, and sound files this PC lacks.
     private List<ImportNote> ImportNotes(BackupPackage package, DeckSettings prepared, IReadOnlyDictionary<string, BackupDisplay?> map)
     {
         var here = Native.Displays.Current().Select(d => d.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -140,6 +177,10 @@ public partial class App
         if (prepared.WeTypeClipboardSync && !ClipboardSync.Connected(false)) sync.Add(Loc.T("微信输入法", "WeType"));
         if (prepared.DoubaoClipboardSync && !ClipboardSync.Connected(true)) sync.Add(Loc.T("豆包输入法", "Doubao IME"));
         if (prepared.LanClipboardSync && ClipboardSync.Accounts.Lan is null) sync.Add(Loc.T("局域网", "Local network"));
-        return ConfigBackup.Notes(unmatched, absent, signIns, keys, sync);
+        var mailboxes = Settings.MailAccounts.Where(account => account.Enabled && ReadKey(account.Id) is not { Length: > 0 }).Select(account => account.Address).Distinct().ToList();
+        var readContent = ConfigBackup.ReadContentKeptHere.Select(key => package.Settings.NoticeRule(key)).OfType<NoticeAppRule>()
+            .Where(rule => rule.ReadContent && prepared.NoticeRule(rule.Key)?.ReadContent != true).Select(rule => rule.Name).ToList();
+        return ConfigBackup.Notes(unmatched, absent, signIns, keys, mailboxes, sync, AgentsToTurnOn(package.Settings), readContent,
+            ConfigBackup.SoundsMissing(SoundFolder, prepared));
     }
 }

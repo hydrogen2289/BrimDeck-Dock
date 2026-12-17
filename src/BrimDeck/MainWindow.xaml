@@ -11,41 +11,33 @@
     <Grid x:Name="HoverZone" HorizontalAlignment="Left" VerticalAlignment="Top" Background="{x:Null}"
           MouseEnter="Island_MouseEnter" MouseLeave="Island_MouseLeave"
           MouseLeftButtonDown="Island_MouseLeftButtonDown" MouseLeftButtonUp="Island_MouseLeftButtonUp">
-      <!-- The shadow is drawn from a cached picture: WPF blurs an effect again whenever anything drawn over it changes (the
-           scrolling title, the equalizer, a carousel), and the cache keeps the blurred result (dropped while the island changes
-           size or its color, MainWindow.Shadow.cs). The effect must stay on the child for the cache to hold it; the shadow fades on
-           ShadowHost, outside the cache, so a fade reuses the picture. ShadowBounds reaches past
-           the blur by whole device pixels, so the picture lies on the pixel grid and looks exactly as the shadow drawn
-           directly (FitShadowCache). -->
-      <Grid x:Name="ShadowHost" HorizontalAlignment="Left" VerticalAlignment="Top" Opacity="0" IsHitTestVisible="False">
-        <Grid.CacheMode><BitmapCache EnableClearType="False" SnapsToDevicePixels="True"/></Grid.CacheMode>
-        <Rectangle x:Name="ShadowBounds" Fill="Transparent" Margin="-20"/>
-        <Grid x:Name="IslandShadow" HorizontalAlignment="Left" VerticalAlignment="Top"
+      <!-- Pure-CPU 3-slice blurred shadow: zero DropShadowEffect / D3DCompiler_47_cor3 / BitmapCache overhead,
+           and zero Gaussian re-blurring during horizontal lyric width resizes. -->
+      <Grid x:Name="ShadowHost" HorizontalAlignment="Left" VerticalAlignment="Top" Opacity="0" IsHitTestVisible="False"
+            RenderOptions.BitmapScalingMode="NearestNeighbor">
+        <local:CompactShadowView x:Name="IslandShadow" HorizontalAlignment="Left" VerticalAlignment="Top"
               Width="{Binding ActualWidth, ElementName=Island}" Height="{Binding ActualHeight, ElementName=Island}"
-              Margin="{Binding Margin, ElementName=Island}" IsHitTestVisible="False">
-          <Grid.Effect>
-            <DropShadowEffect Color="Black" BlurRadius="14" ShadowDepth="4" Direction="270" Opacity="0.28"/>
-          </Grid.Effect>
-          <local:IslandBorder Background="{Binding Background, ElementName=Island}" CornerRadius="{Binding CornerRadius, ElementName=Island}"
-                              ShoulderRadius="{Binding ShoulderRadius, ElementName=Island}" Inset="1"/>
-        </Grid>
+              Margin="{Binding Margin, ElementName=Island}" IsHitTestVisible="False"/>
       </Grid>
       <!-- In compact form this strip covers the whole bounding box from the screen edge down, including the notch shoulders,
            the rounded corners and the gap above the capsule. It sits below the island so compact content keeps its own hit testing.
            Collapsed, SetExpanded places it at the box HoverExtensionBox gives; open, it stretches across the island again. -->
       <Border x:Name="HoverExtension" Background="#01000000" Height="0" VerticalAlignment="Top" HorizontalAlignment="Stretch"/>
       <local:IslandBorder x:Name="Island" HorizontalAlignment="Left" VerticalAlignment="Top" Width="238" Height="32"
-              Background="Black" BorderThickness="0" CornerRadius="0,0,12,12" ShoulderRadius="16" MaterialOpacity="1" ClipToBounds="True">
-        <!-- The layered window and the island's rounded clip would leave text in grayscale; the surface beneath is always opaque,
-             so ClearType is safe here. Text under a fade, a mask or another clip falls back to grayscale until that ends. -->
+              Background="Black" BorderThickness="0" CornerRadius="0,0,12,12" ShoulderRadius="16" MaterialOpacity="1" TopRimOpacity="0" ClipToBounds="True">
+        <!-- The layered window, the island's rounded clip, the scroll views, text boxes and fades inside would leave text in
+             grayscale; TextClarity gives every element the ClearType hint (a see-through surface turns it back to grayscale). -->
         <!-- Turned back upright when the panel hangs from another edge than the top (MainWindow.Edge.cs). -->
-        <Grid x:Name="IslandContent" RenderOptions.ClearTypeHint="Enabled">
+        <Grid x:Name="IslandContent" local:TextClarity.ClearType="True">
+          <!-- What the panel shows, as see-through as its content is set (DeckSettings.CompactContentTransparency,
+               ExpandedContentTransparency; MainWindow.ApplySurface). The music backdrop lies under it, on IslandContent, as part
+               of the surface. -->
+          <Grid x:Name="ContentLayer">
           <Border x:Name="MusicIndicator" Height="4" HorizontalAlignment="Left" VerticalAlignment="Center" Background="#FF55555A" CornerRadius="2" Visibility="Collapsed" IsHitTestVisible="False"/>
-          <!-- Compact music, quotas and the clock share the fixed content area; quota alerts take precedence. -->
+          <!-- Compact music, quotas and the clock share the fixed content area. -->
           <Grid x:Name="Compact" HorizontalAlignment="Center" VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5">
             <Grid.RenderTransform><ScaleTransform x:Name="CompactScale"/></Grid.RenderTransform>
             <StackPanel x:Name="CompactRings" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-            <StackPanel x:Name="CompactAlert" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed"/>
           </Grid>
           <!-- Pinned to the top. Its width follows the island's, before the panel's scale (MainWindow.Scale.cs). It only fades: it has no
                render transform, because text under a transform that is not exactly the identity is drawn unhinted and off the pixel
@@ -57,9 +49,13 @@
               <Grid Grid.Row="1" x:Name="UsageContent" Margin="6,0,6,10"/>
               <Grid Grid.Row="1" x:Name="MonitorContent" Visibility="Collapsed"/>
               <Grid Grid.Row="1" x:Name="MusicContent" Visibility="Collapsed"/>
+              <Grid Grid.Row="1" x:Name="NoticesContent" Visibility="Collapsed"/>
               <!-- The clipboard and file transfer page (MainWindow.Shelf.cs); its full-content view spans the header row too. -->
               <Grid Grid.Row="1" x:Name="ShelfContent" Visibility="Collapsed"/>
+              <Grid Grid.Row="1" x:Name="WeatherContent" Visibility="Collapsed"/>
               <Grid Grid.Row="1" x:Name="DevicesContent" Visibility="Collapsed"/>
+              <!-- The planner: a month and the chosen day's events, to-dos or note (MainWindow.Agenda.cs). -->
+              <Grid Grid.Row="1" x:Name="AgendaContent" Visibility="Collapsed"/>
               <!-- What a rebuilt usage or media page replaced, while it leaves (PageHandover). It spans the header row too and is
                    placed where the old content was: the next page's header row may be taller or shorter. -->
               <Grid Grid.Row="0" Grid.RowSpan="2" x:Name="LeavingContent"/>
@@ -69,9 +65,14 @@
               <!-- Keep the toolbar outside the fixed page layout so neither resize direction clips its controls. -->
               <Grid x:Name="Toolbar" Height="{Binding Height.Value, ElementName=ToolbarRow}" VerticalAlignment="Top">
                 <!-- The clock is centered on the whole panel; the switches and the settings button sit inside their own insets. -->
-                <TextBlock x:Name="ClockLabel" FontFamily="{DynamicResource FontPanel}" FontSize="12" Foreground="{DynamicResource PanelTertiary}" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False"/>
+                <local:BrowserLabel x:Name="ClockLabel" FontFamily="{DynamicResource FontPanel}" FontSize="12" Foreground="{DynamicResource PanelTertiary}" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False"/>
                 <Border x:Name="PageSwitch" Background="{DynamicResource PanelSwitchFill}" CornerRadius="{DynamicResource PanelR8}" Padding="2" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="10,0,0,0">
                  <Grid>
+                 <!-- The window onto the row of page buttons (MainWindow.PageRow.cs): its width holds the whole slots that fit, and the row
+                      slides inside it to keep the chosen page in the middle. A side with pages beyond the window fades out (its OpacityMask). -->
+                 <Canvas x:Name="PageWindow" ClipToBounds="True">
+                 <Grid x:Name="PageRow">
+                 <Grid.RenderTransform><TranslateTransform x:Name="PageRowShift"/></Grid.RenderTransform>
                  <!-- The chosen page's fill glides between the buttons, as the monitor page's sort pill does (MainWindow.PlacePageCapsule). -->
                  <Border x:Name="PageCapsule" Background="{DynamicResource PanelFillSelected}" HorizontalAlignment="Left" VerticalAlignment="Center"
                          Width="28" Height="24" CornerRadius="6" IsHitTestVisible="False">
@@ -94,17 +95,45 @@
                 <Button x:Name="ShelfPageButton" Style="{StaticResource PanelIconButton}" Width="28" Height="24" Margin="1,0,0,0" Click="ShelfPage_Click">
                   <Viewbox Width="16" Height="16"><Canvas Width="24" Height="24"><Path x:Name="ShelfPageIcon" Data="M 8.5,4.5 H 6.5 A 2,2 0 0 0 4.5,6.5 V 19.5 A 2,2 0 0 0 6.5,21.5 H 17.5 A 2,2 0 0 0 19.5,19.5 V 6.5 A 2,2 0 0 0 17.5,4.5 H 15.5 M 9.5,2.5 H 14.5 A 1,1 0 0 1 15.5,3.5 V 5.5 A 1,1 0 0 1 14.5,6.5 H 9.5 A 1,1 0 0 1 8.5,5.5 V 3.5 A 1,1 0 0 1 9.5,2.5 Z M 8.5,11.5 H 15.5 M 8.5,15.5 H 13" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.65" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/></Canvas></Viewbox>
                 </Button>
+                <!-- The cloud with the sun fills more of its box than the other pages' icons: drawn at 14 in their 16, its ink's top and
+                     bottom meet theirs. -->
+                <Button x:Name="WeatherPageButton" Style="{StaticResource PanelIconButton}" Width="28" Height="24" Margin="1,0,0,0" Click="WeatherPage_Click">
+                  <Grid Width="16" Height="16"><Viewbox Width="14" Height="14"><Canvas Width="24" Height="24"><Path Data="M12 2v2M4.93 4.93l1.41 1.41M20 12h2M19.07 4.93l-1.41 1.41M15.95 12.65a4 4 0 0 0-5.93-4.13M13 22H7a5 5 0 1 1 4.9-6H13a3 3 0 0 1 0 6z" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.65" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/></Canvas></Viewbox></Grid>
+                </Button>
                 <!-- The wireless devices' batteries (DevicesPanel.cs). -->
                 <Button x:Name="DevicesPageButton" Style="{StaticResource PanelIconButton}" Width="28" Height="24" Margin="1,0,0,0" Click="DevicesPage_Click">
                   <Viewbox Width="16" Height="16"><Canvas Width="24" Height="24"><Path Data="M 4.5,7 H 17 A 2,2 0 0 1 19,9 V 15 A 2,2 0 0 1 17,17 H 4.5 A 2,2 0 0 1 2.5,15 V 9 A 2,2 0 0 1 4.5,7 Z M 21.5,10.5 V 13.5 M 6.5,10.5 V 13.5 M 10,10.5 V 13.5" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.65" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/></Canvas></Viewbox>
                 </Button>
+                <!-- Recent notices; the dot shows notices not seen yet in BrimDeck. The bell is drawn in a 16 DIP box with the 1 DIP
+                     strokes and square ends of the gear's icon font: a bar, a dome on two sides and a clapper ring. The dot sits in the
+                     box's top right corner, and the bell is cut 1 DIP around it (UpdateNoticeBadge). -->
+                <Button x:Name="NoticesPageButton" Style="{StaticResource PanelIconButton}" Width="28" Height="24" Margin="1,0,0,0" Click="NoticesPage_Click" Visibility="Collapsed">
+                  <Grid Width="16" Height="16">
+                    <Path x:Name="NoticesBell" Data="M 2,12.5 H 14 M 3.5,12.5 V 6 A 4.5,4.5 0 0 1 12.5,6 V 12.5 M 6.5,13 A 1.5,1.5 0 0 0 9.5,13" Stretch="None"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1"/>
+                    <Path x:Name="NoticesBadge" Fill="{DynamicResource PanelAccent}" Visibility="Collapsed" IsHitTestVisible="False">
+                      <Path.Data><EllipseGeometry Center="14,2" RadiusX="2" RadiusY="2"/></Path.Data>
+                    </Path>
+                  </Grid>
+                </Button>
+                <!-- The planner (MainWindow.Agenda.cs): a calendar page with a tick. -->
+                <Button x:Name="AgendaPageButton" Style="{StaticResource PanelIconButton}" Width="28" Height="24" Margin="1,0,0,0" Click="AgendaPage_Click">
+                  <Viewbox Width="16" Height="16"><Canvas Width="24" Height="24"><Path Data="M8 2.5V6M16 2.5V6M5 4.5h14a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2zM3 10h18M9 15.5l2 2 4-4" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.65" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/></Canvas></Viewbox>
+                </Button>
                  </StackPanel>
+                 </Grid>
+                 </Canvas>
+                 <!-- Unseen notices on a page beyond the window, or in the faded slot at its edge: a dot at that edge, outside the fade. -->
+                 <Ellipse x:Name="PageEdgeDotLeft" Width="4" Height="4" Margin="1,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center" Fill="{DynamicResource PanelAccent}" Visibility="Collapsed" IsHitTestVisible="False"/>
+                 <Ellipse x:Name="PageEdgeDotRight" Width="4" Height="4" Margin="0,0,1,0" HorizontalAlignment="Right" VerticalAlignment="Center" Fill="{DynamicResource PanelAccent}" Visibility="Collapsed" IsHitTestVisible="False"/>
                  </Grid>
                 </Border>
                 <StackPanel x:Name="ApplicationPages" Margin="82,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center" Visibility="Collapsed"/>
-                <Grid x:Name="ModelToolbar" Margin="10,0,96,0" Visibility="Collapsed" VerticalAlignment="Center"/>
+                <Grid x:Name="ModelToolbar" Margin="10,0,132,0" Visibility="Collapsed" VerticalAlignment="Center"/>
                 <!-- The clipboard page's own header parts: the full-content view's back, title and arrows, and the open search box. -->
                 <Grid x:Name="ShelfToolbar" Visibility="Collapsed" VerticalAlignment="Stretch"/>
+                <!-- The notices page's source filter and its open search box (MainWindow.NoticeFilter.cs). -->
+                <Grid x:Name="NoticeToolbar" Visibility="Collapsed" VerticalAlignment="Stretch"/>
                 <!-- Give the gear its own column so a rounded media label width cannot shift it at fractional DPI. -->
                 <Grid x:Name="ToolbarActions" Margin="0,0,20,0">
                   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -121,14 +150,32 @@
                             <Path Data="M5.1,10.9 L1.6,14.4" StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Stroke="{Binding Foreground, ElementName=MediaSourceButton}"/>
                           </Canvas>
                         </Viewbox>
-                        <TextBlock x:Name="MediaSourceLabel" Grid.Column="1" FontFamily="{DynamicResource FontPanel}" FontSize="12"
+                        <local:BrowserLabel x:Name="MediaSourceLabel" Grid.Column="1" FontFamily="{DynamicResource FontPanel}" FontSize="12"
                                    Foreground="{Binding Foreground, ElementName=MediaSourceButton}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
                         <!-- The settings window's chevron: the icon font's small chevron, dropped 1 DIP to meet the label's glyphs. -->
-                        <TextBlock x:Name="MediaSourceChevron" Grid.Column="2" Text="&#xE96E;" FontFamily="{StaticResource FontIcon}" FontSize="12" Margin="5,1,0,-1"
+                        <local:BrowserLabel x:Name="MediaSourceChevron" Grid.Column="2" Text="&#xE96E;" FontFamily="{StaticResource FontIcon}" FontSize="12" Margin="5,1,0,-1"
                                    Foreground="{Binding Foreground, ElementName=MediaSourceButton}" VerticalAlignment="Center" Visibility="Collapsed"/>
                       </Grid>
                     </Button>
-                    <Button x:Name="SyncButton" Style="{StaticResource PanelGlyphButton}" Margin="10,0,4,0" VerticalAlignment="Center" Click="Sync_Click">
+                    <!-- The model details' switch between the table and the usage trend chart (ModelDetails.cs); shown with the details' toolbar.
+                         Three outlined bars drawn like the sync arrows: an 18 DIP box, the same stroke, from 3 to 21 both ways. -->
+                    <Button x:Name="ModelChartButton" Style="{StaticResource PanelGlyphButton}" Margin="10,0,2,0" VerticalAlignment="Center" Click="ModelChart_Click"
+                            Visibility="{Binding Visibility, ElementName=ModelToolbar}">
+                      <Viewbox Width="18" Height="18"><Canvas Width="24" Height="24">
+                        <Path Data="M 4,13 H 6 A 1,1 0 0 1 7,14 V 20 A 1,1 0 0 1 6,21 H 4 A 1,1 0 0 1 3,20 V 14 A 1,1 0 0 1 4,13 Z M 11,3 H 13 A 1,1 0 0 1 14,4 V 20 A 1,1 0 0 1 13,21 H 11 A 1,1 0 0 1 10,20 V 4 A 1,1 0 0 1 11,3 Z M 18,8 H 20 A 1,1 0 0 1 21,9 V 20 A 1,1 0 0 1 20,21 H 18 A 1,1 0 0 1 17,20 V 9 A 1,1 0 0 1 18,8 Z"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.65" StrokeLineJoin="Round"/>
+                      </Canvas></Viewbox>
+                    </Button>
+                    <!-- Beside the chart button the sync button keeps the gap the gear keeps, not the gap before the group. -->
+                    <Button x:Name="SyncButton" VerticalAlignment="Center" Click="Sync_Click">
+                      <Button.Style>
+                        <Style TargetType="Button" BasedOn="{StaticResource PanelGlyphButton}">
+                          <Setter Property="Margin" Value="10,0,4,0"/>
+                          <Style.Triggers>
+                            <DataTrigger Binding="{Binding Visibility, ElementName=ModelChartButton}" Value="Visible"><Setter Property="Margin" Value="0,0,4,0"/></DataTrigger>
+                          </Style.Triggers>
+                        </Style>
+                      </Button.Style>
                       <Grid Width="24" Height="24">
                       <!-- Countdown to the next automatic sync: a static ring filled once a second, 12 o'clock, counterclockwise. -->
                       <Path x:Name="SyncTrack" Stroke="{DynamicResource PanelTrack}" StrokeThickness="1.2" Visibility="Collapsed">
@@ -149,10 +196,16 @@
                     <Button x:Name="ShelfSearchButton" Style="{StaticResource PanelGlyphButton}" Margin="0,0,4,0" VerticalAlignment="Center" Click="ShelfSearch_Click" Visibility="Collapsed">
                       <Viewbox Width="15" Height="15"><Canvas Width="24" Height="24"><Path Data="M 10.5,3.5 A 7,7 0 1 1 10.5,17.5 A 7,7 0 1 1 10.5,3.5 Z M 15.6,15.6 L 21,21" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/></Canvas></Viewbox>
                     </Button>
+                    <!-- The notices page's search, drawn as the clipboard page's; 28 wide as the gear, so that the source filter keeps room
+                         beside the clock at the narrowest panel (NoticeToolbarFit). -->
+                    <Button x:Name="NoticeSearchButton" Style="{StaticResource PanelGlyphButton}" Width="28" Margin="0,0,4,0" VerticalAlignment="Center" Click="NoticeSearch_Click" Visibility="Collapsed">
+                      <Viewbox Width="15" Height="15"><Canvas Width="24" Height="24"><Path Data="M 10.5,3.5 A 7,7 0 1 1 10.5,17.5 A 7,7 0 1 1 10.5,3.5 Z M 15.6,15.6 L 21,21" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/></Canvas></Viewbox>
+                    </Button>
                   </StackPanel>
                   <Button x:Name="SettingsButton" Grid.Column="1" VerticalAlignment="Center" Style="{StaticResource PanelSettingsButton}" Content="&#xE713;" FontFamily="{StaticResource FontIconMdl2}" FontSize="16" Click="Settings_Click"/>
                 </Grid>
               </Grid>
+          </Grid>
           </Grid>
         </Grid>
       </local:IslandBorder>

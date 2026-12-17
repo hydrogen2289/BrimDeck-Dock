@@ -88,6 +88,14 @@ public sealed record BrandWay(string Name, WayTransport Transport, byte[] Reques
     public bool ProbeOnAsleep { get; init; }
     // WayTransport.Converse: the whole exchange, its reading or null. It must keep to its own time limit.
     public Func<IHidExchange, BatteryRead?>? Converse { get; init; }
+    // A question asked the same way once the read gave a level, whose answer names the model behind the collection (a
+    // receiver several models share): Identify is sent, Identity reads the name (null: not its answer; "": an answer that
+    // names no model, kept so it is not asked again). It is asked at most
+    // IdentifyTries times per collection while the program runs, its answer kept for the run and put on every reading
+    // (BatteryRead.Model). Not for Listen or Converse.
+    public byte[]? Identify { get; init; }
+    public Func<byte[], string?>? Identity { get; init; }
+    public const int IdentifyTries = 2;
 
     // The level with the charging question's answer.
     public static BatteryRead WithCharging(BatteryRead level, bool? charging) => charging is true ? level with { Charging = true } : level;

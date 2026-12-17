@@ -7,12 +7,60 @@ namespace BrimDeck;
 
 public partial class MainWindow
 {
+    private (IReadOnlyList<ExpandedGridTile>? Tiles, int TileCount, double Width, double Height, int LookGen, string Lang, bool HasBattery, MonitorPalette Palette, bool Temps, bool Free, CoreDisplay Display, int MatrixCols) _lastGridCheck;
+    private readonly List<string> _lastSeedLetters = [];
+    private bool _gridCheckValid;
+
     private List<ExpandedGridTile> CurrentMonitorGridTiles()
     {
+        if (Settings.ExpandedGridTiles is { } saved) return ExpandedGrid.Normalize(saved);
         var letters = (_app.Monitor?.Latest?.Storage ?? []).SelectMany(drive => drive.Volumes)
             .Select(volume => volume.Letter).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase);
-        var saved = Settings.ExpandedGridTiles ?? ExpandedGrid.Seed(Settings, letters);
-        return ExpandedGrid.Normalize(saved);
+        return ExpandedGrid.Normalize(ExpandedGrid.Seed(Settings, letters));
+    }
+
+    private bool GridNeedsRebuild(MonitorSnapshot snapshot)
+    {
+        var saved = Settings.ExpandedGridTiles;
+        var check = ((IReadOnlyList<ExpandedGridTile>?)saved, saved?.Count ?? -1, ContentCanvas.Width, ContentCanvas.Height, Look.Generation, Loc.Language,
+            Native.BatteryProvider.SystemHasBattery, Settings.MonitorPalette, Settings.MonitorTemperatures, Settings.MonitorShowFree,
+            Settings.CoreDisplay, Settings.CoreMatrixColumns);
+        if (_gridCheckValid && check == _lastGridCheck && (saved is not null || SameSeedLetters(snapshot.Storage)))
+            return false;
+        var (tiles, columns) = ExpandedGrid.Trim(CurrentMonitorGridTiles());
+        var gridLayout = CurrentMonitorGridLayout();
+        if (MonitorGridKey(gridLayout, tiles, columns) != _monitorKey) return true;
+        _lastGridCheck = check;
+        if (saved is null) RecordSeedLetters(snapshot.Storage);
+        _gridCheckValid = true;
+        return false;
+    }
+
+    private bool SameSeedLetters(IReadOnlyList<StorageDrive> storage)
+    {
+        int index = 0;
+        for (int i = 0; i < storage.Count; i++)
+        {
+            var volumes = storage[i].Volumes;
+            for (int j = 0; j < volumes.Count; j++)
+            {
+                if (index >= _lastSeedLetters.Count || !StringComparer.OrdinalIgnoreCase.Equals(_lastSeedLetters[index], volumes[j].Letter))
+                    return false;
+                index++;
+            }
+        }
+        return index == _lastSeedLetters.Count;
+    }
+
+    private void RecordSeedLetters(IReadOnlyList<StorageDrive>? storage)
+    {
+        _lastSeedLetters.Clear();
+        if (storage is null) return;
+        for (int i = 0; i < storage.Count; i++)
+        {
+            var volumes = storage[i].Volumes;
+            for (int j = 0; j < volumes.Count; j++) _lastSeedLetters.Add(volumes[j].Letter);
+        }
     }
 
     private ExpandedDemand GridPageDemand()
@@ -38,7 +86,7 @@ public partial class MainWindow
         string cells = string.Join(",", tiles.Select(tile => $"{tile.Item}/{tile.Letter}/{tile.Column}/{tile.Row}/{tile.Columns}/{tile.Rows}"));
         return string.Join("|", "grid", layout, columns, cells, Settings.MonitorPalette,
             Settings.MonitorPalette == MonitorPalette.Custom ? Settings.MonitorCustomColors.Key : "", Loc.Language, Look.Generation,
-            Settings.MonitorTemperatures, Native.BatteryProvider.SystemHasBattery, Settings.MonitorProcessView, Settings.MonitorShowFree,
+            Settings.MonitorTemperatures, Native.BatteryProvider.SystemHasBattery, Settings.MonitorShowFree,
             Settings.CoreDisplay, Settings.CoreMatrixColumns);
     }
 
@@ -48,6 +96,12 @@ public partial class MainWindow
         var (tiles, columns) = ExpandedGrid.Trim(CurrentMonitorGridTiles());
         var layout = CurrentMonitorGridLayout();
         string key = MonitorGridKey(layout, tiles, columns);
+        var saved = Settings.ExpandedGridTiles;
+        _lastGridCheck = (saved, saved?.Count ?? -1, ContentCanvas.Width, ContentCanvas.Height, Look.Generation, Loc.Language,
+            Native.BatteryProvider.SystemHasBattery, Settings.MonitorPalette, Settings.MonitorTemperatures, Settings.MonitorShowFree,
+            Settings.CoreDisplay, Settings.CoreMatrixColumns);
+        if (saved is null) RecordSeedLetters(_app.Monitor?.Latest?.Storage);
+        _gridCheckValid = true;
         if (_monitorView is not null && key == _monitorKey && MonitorContent.Children.Contains(_monitorView)) return;
 
         _monitorKey = key;
@@ -57,7 +111,7 @@ public partial class MainWindow
         old?.CloseCard();
         var message = tiles.Count == 0 ? MonitorGridEmptyMessage(layout) : null;
         _monitorView = new MonitorView(tiles, columns, layout, MonitorThemeColors.For(Settings, Look), Settings.MonitorMain, Settings.MonitorSort,
-            Settings.MonitorProcessView, SortProcesses, hold => { if (_app.Monitor is { } sampler) sampler.HoldProcesses = hold; }, SwitchMonitorGpu,
+            SortProcesses, hold => { if (_app.Monitor is { } sampler) sampler.HoldProcesses = hold; }, SwitchMonitorGpu,
             Settings.MonitorTemperatures,
             PowerBlockFor(old is null && MonitorMotion && !Resizing), Settings.CoreDisplay, Settings.MonitorShowFree,
             Settings.CoreMatrixColumns, message);

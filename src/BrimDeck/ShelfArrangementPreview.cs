@@ -15,18 +15,17 @@ internal static class ShelfArrangementPreview
 {
     // Wider than the collapsed style's diagrams (240 by 136): two cards fill the row that three of those do, at the same height.
     private const double Width = 372, Height = 136, Left = 14, Right = 358, Top = 16, Bottom = 120;
-    // Stacked: what shows of the strip beside the card, what lies under the card, and how much shorter it is at the top and bottom.
-    private const double Peek = 40, Under = 12, Inset = 4;
+    // Stacked: narrow sidebar on the left and the active column on the right, separated by a hairline.
+    private const double Strip = 34, DividerGap = 14;
     private const string ClipboardIcon = "M 8.5,4.5 H 6.5 A 2,2 0 0 0 4.5,6.5 V 19.5 A 2,2 0 0 0 6.5,21.5 H 17.5 A 2,2 0 0 0 19.5,19.5 V 6.5 A 2,2 0 0 0 17.5,4.5 H 15.5 M 9.5,2.5 H 14.5 A 1,1 0 0 1 15.5,3.5 V 5.5 A 1,1 0 0 1 14.5,6.5 H 9.5 A 1,1 0 0 1 8.5,5.5 V 3.5 A 1,1 0 0 1 9.5,2.5 Z M 8.5,11.5 H 15.5 M 8.5,15.5 H 13";
     private const string TrayIcon = "M 3,13 L 6,5 H 18 L 21,13 V 18 A 1.5,1.5 0 0 1 19.5,19.5 H 4.5 A 1.5,1.5 0 0 1 3,18 Z M 3,13 H 8.5 L 10,15 H 14 L 15.5,13 H 21";
 
-    // Ground: the diagram's background. Plain: a column side by side. Card and Strip: the card in front and the strip behind it, each
-    // with its edge. Line: what stands for an entry. Rule: the divider.
-    private sealed record Tones(string Ground, string Plain, string Card, string CardEdge, string Strip, string StripEdge, string Line, string Rule, string Primary, string Secondary, string Clip, string File)
+    // Ground: the diagram's background. Plain: a column block. Strip: the collapsed sidebar. Line: what stands for an entry. Rule: the divider.
+    private sealed record Tones(string Ground, string Plain, string Strip, string Line, string Rule, string Primary, string Secondary, string Clip, string File)
     {
         public static Tones For(SettingsPalette palette) => palette.Dark
-            ? new("#151517", "#222226", "#2C2C31", "#46464D", "#202024", "#35353B", "#45454D", "#5A5A63", palette.Primary, palette.Secondary, "#7FB2FF", "#E8BE6A")
-            : new("#ECEDF2", "#E0E2E9", "#FFFFFF", "#D3D6DE", "#DEE0E7", "#CDD0D9", "#CFD2DA", "#B9BCC6", palette.Primary, palette.Secondary, "#2F74DA", "#B9820F");
+            ? new("#151517", "#222226", "#1D1D21", "#45454D", "#5A5A63", palette.Primary, palette.Secondary, "#7FB2FF", "#E8BE6A")
+            : new("#ECEDF2", "#E0E2E9", "#E5E7EE", "#CFD2DA", "#B9BCC6", palette.Primary, palette.Secondary, "#2F74DA", "#B9820F");
     }
 
     public static FrameworkElement Create(ShelfArrangement arrangement, SettingsPalette palette)
@@ -53,10 +52,10 @@ internal static class ShelfArrangementPreview
             Place(canvas, new Rectangle { Width = 1, Height = tall - 8, Fill = UI.Brush(tones.Rule) }, Left + clips + gap / 2 - .5, Top + 4);
             return box;
         }
-        double front = Right - Left - Peek;
-        // The strip, then the card over its inner edge.
-        Place(canvas, StripBlock(Peek + Under, tall - 2 * Inset, tones), Right - Peek - Under, Top + Inset);
-        Place(canvas, Block(true, front, tall, tones.Card, tones.CardEdge, tones), Left, Top);
+        double front = Right - Left - Strip - DividerGap;
+        Place(canvas, StripBlock(Strip, tall, tones), Left, Top);
+        Place(canvas, new Rectangle { Width = 1, Height = tall - 8, Fill = UI.Brush(tones.Rule) }, Left + Strip + DividerGap / 2 - .5, Top + 4);
+        Place(canvas, Block(true, front, tall, tones.Plain, null, tones), Left + Strip + DividerGap, Top);
         return box;
     }
 
@@ -68,7 +67,7 @@ internal static class ShelfArrangementPreview
         var stack = new StackPanel();
         var head = new StackPanel { Orientation = Orientation.Horizontal };
         head.Children.Add(Icon(clips, clips ? tones.Clip : tones.File, 13));
-        var title = new TextBlock { Text = name, FontFamily = UI.PanelFont, FontSize = 10.5, FontWeight = FontWeights.SemiBold, Foreground = UI.Brush(tones.Primary), TextWrapping = TextWrapping.NoWrap, Margin = new Thickness(5, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+        var title = new BrowserLabel { Text = name, FontFamily = UI.PanelFont, FontSize = 10.5, FontWeight = FontWeights.SemiBold, Foreground = UI.Brush(tones.Primary), TextWrapping = TextWrapping.NoWrap, Margin = new Thickness(5, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
         title.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
         if (13 + title.DesiredSize.Width <= width - 16) head.Children.Add(title);
         stack.Children.Add(head);
@@ -90,15 +89,15 @@ internal static class ShelfArrangementPreview
         stack.Children.Add(Icon(false, tones.File, 13));
         if (name.Any(letter => letter >= 0x2E80))
             foreach (char letter in name)
-                stack.Children.Add(new TextBlock { Text = letter.ToString(), FontFamily = UI.PanelFont, FontSize = 10, FontWeight = FontWeights.SemiBold, Foreground = UI.Brush(tones.Secondary),
+                stack.Children.Add(new BrowserLabel { Text = letter.ToString(), FontFamily = UI.PanelFont, FontSize = 10, FontWeight = FontWeights.SemiBold, Foreground = UI.Brush(tones.Secondary),
                     TextAlignment = TextAlignment.Center, Height = 12, LineHeight = 12, LineStackingStrategy = LineStackingStrategy.BlockLineHeight, Margin = new Thickness(0, stack.Children.Count == 1 ? 6 : 0, 0, 0) });
         else
-            stack.Children.Add(new TextBlock { Text = name, FontFamily = UI.PanelFont, FontSize = 10, FontWeight = FontWeights.SemiBold, Foreground = UI.Brush(tones.Secondary),
+            stack.Children.Add(new BrowserLabel { Text = name, FontFamily = UI.PanelFont, FontSize = 10, FontWeight = FontWeights.SemiBold, Foreground = UI.Brush(tones.Secondary),
                 HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 6, 0, 0), LayoutTransform = new RotateTransform(90) });
         return new Border
         {
-            Width = width, Height = height, CornerRadius = new CornerRadius(6), Background = UI.Brush(tones.Strip), BorderBrush = UI.Brush(tones.StripEdge), BorderThickness = new Thickness(1),
-            Padding = new Thickness(Under, 8, 0, 0), Child = stack
+            Width = width, Height = height, CornerRadius = new CornerRadius(6), Background = UI.Brush(tones.Strip),
+            Padding = new Thickness(0, 9, 0, 0), Child = stack
         };
     }
 

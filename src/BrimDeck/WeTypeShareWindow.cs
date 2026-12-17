@@ -16,7 +16,10 @@ internal sealed class WeTypeShareWindow : FileTransferDialog
     private readonly ClipboardSyncService _service;
     private readonly WeTypeIdentity _identity;
     private readonly IReadOnlyList<string> _paths;
+    private readonly List<string> _fileNames;
+    private readonly string _subjectName, _subjectSize;
     private readonly CancellationTokenSource _lifetime;
+    private Badge? _subjectBadge;
     private bool _busy;
     private bool _closed;
     private string? _deviceName;
@@ -27,6 +30,9 @@ internal sealed class WeTypeShareWindow : FileTransferDialog
         _service = service;
         _identity = service.Accounts.WeType;
         _paths = paths;
+        _fileNames = paths.Select(p => Path.GetFileName(p) ?? p).ToList();
+        _subjectName = paths.Count == 1 ? _fileNames[0] : Loc.T($"{paths.Count} 个文件", $"{paths.Count} files");
+        _subjectSize = Shelf.Size(paths.Sum(path => ShelfFiles.FileSize(path) ?? 0));
         _lifetime = CancellationTokenSource.CreateLinkedTokenSource(shutdown);
         ShowLoading();
         Loaded += async (_, _) => await LoadDevicesAsync();
@@ -52,9 +58,9 @@ internal sealed class WeTypeShareWindow : FileTransferDialog
     // The files as the subject: one file by name, several by count; the badge once the transfer has ended.
     private void ShowSubject(Badge badge = Badge.None)
     {
-        long total = _paths.Sum(path => ShelfFiles.FileSize(path) ?? 0);
-        string name = _paths.Count == 1 ? Path.GetFileName(_paths[0]) : Loc.T($"{_paths.Count} 个文件", $"{_paths.Count} files");
-        Hero(FilePicture(_paths[0], _paths.Count), name, Shelf.Size(total), badge);
+        if (_subjectBadge == badge) return;
+        _subjectBadge = badge;
+        Hero(FilePicture(_paths[0], _paths.Count), _subjectName, _subjectSize, badge);
     }
 
     internal void ShowLoading()
@@ -106,8 +112,9 @@ internal sealed class WeTypeShareWindow : FileTransferDialog
     // A single file is the subject already, so its progress says only where it goes; with several, which one is going.
     internal void ShowSending(WeTypeSendProgress value)
     {
-        ShowSubject(); Clear();
-        int index = Math.Max(0, _paths.Select(Path.GetFileName).ToList().IndexOf(value.FileName));
+        ShowSubject();
+        if (!HasProgress) Clear();
+        int index = Math.Max(0, _fileNames.IndexOf(value.FileName));
         string label = _paths.Count > 1 ? $"{index + 1}/{_paths.Count} · {value.FileName}"
             : _deviceName == null ? Loc.T("正在发送", "Sending") : Loc.T($"发送到 {_deviceName}", $"To {_deviceName}");
         Progress(label, value.Total == 0 ? 1 : (double)value.Sent / value.Total);

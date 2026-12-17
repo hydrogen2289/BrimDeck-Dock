@@ -24,6 +24,7 @@ public partial class MainWindow
         // The panel, the collapsed surface's area and this app's own windows (menus, popups, the settings) are not outside.
         if (InsideOpenPanel(point) || WindowsHost.OwnWindowAt(point)) return;
         _pressedOutside = true;
+        PlannerTrace.Note("press outside the panel");
         // A panel with the foreground (typing in a box, or given the keyboard by a hotkey) closes from Deactivated, once the press
         // has moved the foreground to where it landed: closing first would give the keyboard back to the window the typing came
         // from (EndTyping), over the one just pressed.

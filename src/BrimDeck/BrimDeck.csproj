@@ -2,9 +2,11 @@
 
   <ItemGroup>
     <ProjectReference Include="..\BrimDeck.Core\BrimDeck.Core.csproj" />
+    <ProjectReference Include="..\BrimDeck.Protocol\BrimDeck.Protocol.csproj" />
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="Vortice.Direct2D1" Version="3.6.2" />
     <PackageReference Include="QRCoder" Version="1.7.0" />
     <PackageReference Include="AvalonEdit" Version="6.3.1.120" />
     <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
@@ -12,6 +14,12 @@
     <PackageReference Include="System.Management" Version="10.0.0" />
     <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.0" />
     <Resource Include="Assets\Fonts\*.ttf" />
+    <EmbeddedResource Include="Assets\Apps\*.png" LogicalName="BrimDeck.Apps.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Assets\Mail\*.png" LogicalName="BrimDeck.Mail.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Assets\Agents\*.png" LogicalName="BrimDeck.Agents.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Assets\MusicPlayers\*.png" LogicalName="BrimDeck.MusicPlayers.%(Filename)%(Extension)" />
+    <!-- Trial (#559): the picker's emoji as PNG, made by scripts/emoji-png/export.mjs. -->
+    <EmbeddedResource Include="Assets\EmojiPng.bin" LogicalName="BrimDeck.EmojiPng.bin" />
     <Content Include="ThirdPartyNotices.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="..\..\LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
@@ -19,9 +27,13 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <StartupObject>BrimDeck.Program</StartupObject>
-    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <!-- 22621 brings FocusSessionManager; every call to an API newer than 19041 checks the Windows version first. -->
+    <TargetFramework>net10.0-windows10.0.22621.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <!-- DingTalkVfs hands SQLite function pointers into managed code; nothing else uses unsafe code. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <UseWPF>true</UseWPF>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\BrimDeck.ico</ApplicationIcon>
@@ -33,13 +45,24 @@
     <!-- The app translates itself (Loc.T); the other satellite folders only hold the framework's own message strings. -->
     <SatelliteResourceLanguages>en;zh-Hans;zh-Hant</SatelliteResourceLanguages>
   </PropertyGroup>
-  <!-- Gen0MaxBudget: the youngest generation is collected after 4 MB of allocation instead of a budget taken from the processor's
-       cache (12 MB on a 24 MB cache). What the panel allocates while it sits (readings, players) otherwise refills that room within
-       a minute of a trim, and it all counts in the working set; a collection of this generation takes well under a millisecond. -->
+  <!-- ConserveMemory=9 + Gen0MaxBudget=1MB: keeps the managed heap compact and aggressively returns committed segments
+       to Windows so Task Manager working set stays low even during continuous collapsed animations. -->
   <ItemGroup>
-    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5" />
-    <RuntimeHostConfigurationOption Include="System.GC.Gen0MaxBudget" Value="4194304" />
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="9" />
+    <RuntimeHostConfigurationOption Include="System.GC.Gen0MaxBudget" Value="1048576" />
+    <!-- A pool thread with nothing to do goes to sleep at once rather than spinning for more work first: the pool's work here is
+         small and scattered (timers, awaits), and each wake spun for nothing. -->
+    <RuntimeHostConfigurationOption Include="System.Threading.ThreadPool.UnfairSemaphoreSpinLimit" Value="0" />
   </ItemGroup>
+
+  <!-- A test build for one report passes -p:PlannerTrace=true: PlannerTrace then writes planner-trace.log. Without it (every release)
+       its calls are not compiled in. -->
+  <PropertyGroup Condition="'$(PlannerTrace)' == 'true'">
+    <DefineConstants>$(DefineConstants);PLANNER_TRACE</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(MemBench)' == 'true'">
+    <DefineConstants>$(DefineConstants);MEM_BENCH</DefineConstants>
+  </PropertyGroup>
 
   <Import Project="ReleaseVersion.targets" />
 

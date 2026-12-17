@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Windows.Threading;
 using BrimDeck.Core;
+using BrimDeck.Core.Agents;
 using BrimDeck.Native;
 
 namespace BrimDeck;
@@ -11,6 +12,14 @@ namespace BrimDeck;
 public partial class App
 {
     private readonly Dictionary<Guid, DeckSettings> _profileSettings = [];
+    internal event Action? AgentSeen;
+
+    internal void MarkAgentSeen(string harness)
+    {
+        if (!AgentHarnesses.MarkSeen(harness, Settings, _profileSettings.Values)) return;
+        QueueSave();
+        AgentSeen?.Invoke();
+    }
     // The rule that holds now, if any; it is found again in the settings after every change, so an edit to it applies at once.
     internal ProfileRule? HoldingRule { get; private set; }
     // A holding rule hides every display; the main panel stays on its display but shows nothing (MainWindow.HiddenByUser).
@@ -69,7 +78,8 @@ public partial class App
     private string DataKey()
     {
         var settings = DataSettings();
-        return string.Join("|", settings.IncludeWsl, string.Join(",", settings.RequiredProviders.Order()), string.Join(",", settings.EnabledApps.Select(e => e.ConfigurationKey).Order()));
+        bool antigravityCli = settings.EnabledApps.Any(e => e.QuotaSource == ProviderId.Antigravity && e.AntigravityCli);
+        return string.Join("|", settings.IncludeWsl, antigravityCli, string.Join(",", settings.RequiredProviders.Order()), string.Join(",", settings.EnabledApps.Select(e => e.ConfigurationKey).Order()));
     }
 
     // Makes another profile current, by the user's choice (the profiles page, the tray, the hotkey). A rule that holds no longer
@@ -109,13 +119,23 @@ public partial class App
         ChooseProfile(list[(at + 1) % list.Count].Id);
     }
 
-    // At start, a rule that held when BrimDeck last ended no longer does: the profile it replaced comes back before anything shows.
+    // At start, a rule that held when BrimDeck last ended no longer does: the profile it replaced comes back before anything shows,
+    // and pass-through it turned on goes off. A rule that still holds applies again with the first check.
     private void ReturnFromRule()
     {
-        if (Settings.ReturnProfile is not { } back || Profiles.Find(Settings, back) is null) return;
-        Settings = Profiles.Switch(Settings, back);
-        Settings.ReturnProfile = null;
-        QueueSave();
+        bool changed = false;
+        if (Settings.ReturnProfile is { } back && Profiles.Find(Settings, back) is not null)
+        {
+            Settings = Profiles.Switch(Settings, back);
+            Settings.ReturnProfile = null;
+            changed = true;
+        }
+        if (Settings.ClickThroughByRule)
+        {
+            Settings.ClickThrough = Settings.ClickThroughByRule = false;
+            changed = true;
+        }
+        if (changed) QueueSave();
     }
 
     // The rules are looked at every second and a half while any is on; with none, nothing runs.
@@ -139,8 +159,19 @@ public partial class App
             _ruleTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(1500) };
             _ruleTimer.Tick += (_, _) => CheckProfileRules();
         }
+        if (DisplayPower.Unseen) { _ruleTimer.Stop(); return; }
         if (!_ruleTimer.IsEnabled) _ruleTimer.Start();
         QueueRuleCheck();
+    }
+    internal void UpdateRuleTimerForDisplay()
+    {
+        if (Exiting || _ruleTimer is null) return;
+        if (DisplayPower.Unseen) { _ruleTimer.Stop(); return; }
+        if (Settings.ProfileRules.Any(rule => rule.Enabled))
+        {
+            if (!_ruleTimer.IsEnabled) _ruleTimer.Start();
+            QueueRuleCheck();
+        }
     }
     // Checked after the change that asked for it is done, not in the middle of applying settings.
     private void QueueRuleCheck()
@@ -159,14 +190,31 @@ public partial class App
             var (name, path) = rules.Any(rule => rule.Enabled && rule.Trigger == ProfileTrigger.Foreground) ? ForegroundApp() : ("", "");
             holding = Profiles.Holding(rules, ProcessSnapshot.AnyRecent, name, path);
         }
-        if (holding?.Id == _appliedRule?.Id) { HoldingRule = holding; return; }
+        if (holding?.Id == _appliedRule?.Id)
+        {
+            HoldingRule = holding;
+            // The holding rule's pass-through choice was changed: it applies at once.
+            if (holding is not null && holding.ClickThrough != _appliedRule!.ClickThrough)
+            {
+                _appliedRule = holding;
+                if (Profiles.RuleClickThrough(Settings, null, holding) is { } changed) UseRuleSettings(changed);
+            }
+            return;
+        }
         RuleChanged(holding);
+    }
+    private void UseRuleSettings(DeckSettings settings)
+    {
+        bool throughChanged = settings.ClickThrough != Settings.ClickThrough;
+        UpdateSettings(settings);
+        if (throughChanged) _settingsWindow?.ClickThroughChanged();
     }
     // The rule last acted on: a rule that keeps holding is not acted on again, so a profile the user picked meanwhile stays.
     private ProfileRule? _appliedRule;
     private void RuleChanged(ProfileRule? next)
     {
         var previous = _appliedRule;
+        PlannerTrace.Note($"profile rule {previous?.Name ?? "-"} -> {next?.Name ?? "-"}");
         _appliedRule = next; HoldingRule = next;
         Guid? to = null, back = null;
         if (next?.Profile is { } wanted)
@@ -174,13 +222,15 @@ public partial class App
             if (wanted != Settings.CurrentProfile) { to = wanted; back = Settings.ReturnProfile ?? Settings.CurrentProfile; }
         }
         else if (previous?.Profile is { } was && Settings.ReturnProfile is { } home && Settings.CurrentProfile == was) to = home;
+        DeckSettings? settings = null;
         if (to is { } target && Profiles.Find(Settings, target) is not null)
         {
             // A rule that follows another keeps the profile the first one replaced to come back to.
-            var settings = Profiles.Switch(Settings, target);
+            settings = Profiles.Switch(Settings, target);
             settings.ReturnProfile = back;
-            UpdateSettings(settings);
         }
+        settings = Profiles.RuleClickThrough(Settings, settings, next);
+        if (settings is not null) UseRuleSettings(settings);
         else ArrangePanels();
         _settingsWindow?.ProfilesChanged();
     }
@@ -194,6 +244,7 @@ public partial class App
         ApplyToDecks(styles);
         StartMedia(); UpdateMonitorExtras();
         Shelf.Apply(ShelfSettings());
+        _clipboardNotices?.ApplySettings();
         if (data) { _dataKey = DataKey(); _ = Deck.RefreshAutomaticallyAsync(queueIfBusy: true); }
     }
     private string _dataKey = "";
@@ -225,6 +276,8 @@ public partial class App
         if (window != IntPtr.Zero && window == WindowsHost.KeyboardPanel) return _foreground;
         if (window == IntPtr.Zero) return ("", "");
         GetWindowThreadProcessId(window, out var pid);
+        // So is one that took it to be typed in (the planner's form, the clipboard's search): the profile does not change under it.
+        if (pid == Environment.ProcessId && Decks.Any(deck => deck.Handle == window)) return _foreground;
         if (pid == 0 || pid == Environment.ProcessId) return ("", "");
         if (pid == _foregroundPid) return _foreground;
         _foregroundPid = pid; _foreground = AppIdentity.NameAndPath((int)pid);

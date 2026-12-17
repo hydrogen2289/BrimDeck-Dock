@@ -36,7 +36,26 @@ public sealed class ProviderSnapshot(ProviderId id)
     // raises a level notice nor seeds a level (QuotaLevels).
     public DateTimeOffset? LastSeenAt { get; set; }
     private List<UsageMetric>? _metrics;
-    public List<UsageMetric> Metrics { get => _metrics ?? Quotas.Select(UsageMetric.FromQuota).ToList(); set => _metrics = value; }
+    private List<Quota>? _metricsQuotas;
+    private int _metricsQuotasCount = -1;
+    private List<UsageMetric>? _derivedMetrics;
+    private List<Quota> _quotas = [];
+    public List<UsageMetric> Metrics
+    {
+        get
+        {
+            if (_metrics is not null) return _metrics;
+            var quotas = _quotas;
+            if (_derivedMetrics is not null && ReferenceEquals(_metricsQuotas, quotas) && _metricsQuotasCount == quotas.Count)
+                return _derivedMetrics;
+            var built = new List<UsageMetric>(quotas.Count);
+            for (int i = 0; i < quotas.Count; i++) built.Add(UsageMetric.FromQuota(quotas[i]));
+            _metricsQuotas = quotas;
+            _metricsQuotasCount = quotas.Count;
+            return _derivedMetrics = built;
+        }
+        set { _metrics = value; _derivedMetrics = null; _metricsQuotas = null; _metricsQuotasCount = -1; }
+    }
     public string Plan { get; set; } = "";
     public string PlanSource { get; set; } = "";
     public string Status { get; set; } = Loc.T("等待更新", "Waiting for update");
@@ -48,7 +67,11 @@ public sealed class ProviderSnapshot(ProviderId id)
     public bool UsageAvailable { get; set; }
     public bool UsageComplete { get; set; } = true;
     public DateTime? UsageStart { get; set; }
-    public List<Quota> Quotas { get; set; } = [];
+    public List<Quota> Quotas
+    {
+        get => _quotas;
+        set { _quotas = value; _derivedMetrics = null; _metricsQuotas = null; _metricsQuotasCount = -1; }
+    }
     public List<TokenEntry> Entries { get; set; } = [];
     // A merged Cursor plan, whose included records share the weekly amount used (CursorPrices), and the prices per token
     // worked out from it; null until they are.

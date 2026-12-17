@@ -17,6 +17,8 @@ namespace BrimDeck.Core;
 public static class KeychronMice
 {
     public const int Vendor = 0x3434;
+    public const int L7MixCable = 0xFFD4;
+    public const string L7MixName = "Machenike L7 Mix 8K";
     public static readonly int[] NordicProducts = [0xD077, 0x2801, 0xD05B, 0xD078];
 
     public static byte[] Request() => BrandFamilies.Frame(2, 0xB3, 0x06);
@@ -39,18 +41,23 @@ public static class KeychronMice
     //   Motospeed module (AGPL; facts only, not verified on hardware). On its cable (FFF1) the mouse answers a random level,
     //   so the cable is not asked.
     // - VGN's Dragonfly mice on their 8K receivers, 391D:1A20 to 1A23, 1A35, 1A36, 1A3B, 1A3C and 1A3E, on 0xFFC1 / 1: VGN HUB's
-    //   table (hub.vgnlab.com) gives them this collection and the B3 06 status command. Not measured by us; their cables are
-    //   not asked (the Motospeed cable's random levels).
+    //   table (hub.vgnlab.com, vgn-kc2) gives their USB cables the same protocol on interface 2.
     // - Machenike L7 Mix 8K, its receiver 0BDA:FFE6 (interface 1) on 0xFFC1 / 1: its driver (machenike.com, L7 Mix 8K 1.0.1.8)
-    //   checks that page and sends B3 06, the percent in the low 7 bits of [20] and bit 7 charging. Not measured by us; its
-    //   cable FFD4 is not asked (the Motospeed cable's random levels), nor the B5 02 01 the driver sends before.
+    //   uses the same status command on the cable (FFD4, interface 2). Cable readings await hardware verification.
     public static readonly int[] VgnReceivers = [0x1A20, 0x1A21, 0x1A22, 0x1A23, 0x1A35, 0x1A36, 0x1A3B, 0x1A3C, 0x1A3E];
-    public static readonly (string Brand, string Prefix, string Name, int Vendor, int Product, int Page)[] Partners =
+    public static readonly IReadOnlyDictionary<int, string> VgnCables = new Dictionary<int, string>
+    {
+        [0x1023] = "VGN Dragonfly 3 Turbo", [0x1024] = "VGN Dragonfly 3 Turbo+",
+        [0x1025] = "VGN Dragonfly F1 V5 Turbo", [0x1026] = "VGN Dragonfly F1 V5 Turbo+",
+        [0x103C] = "VGN Dragonfly 3 MINI Turbo", [0x103D] = "VGN Dragonfly 3 MINI Turbo+",
+        [0x1042] = "VGN Dragonfly F1 V5 Air Turbo", [0x1043] = "VGN Dragonfly F1 V5 Air Turbo+", [0x1045] = "VGN Dragonfly 3 RT+",
+    };
+    private static readonly (string Brand, string Prefix, string Name, int Vendor, int Product, int Page, int? Cable)[] Partners =
     [
-        ("JD Jingzao mouse", "jingzao", "京东京造 JZM5", 0x362D, 0xD107, 0x008C),
-        ("RIDLAG mouse", "ridlag", "RIDLAG Owl X 8K", 0x362D, 0xFF09, 0xFFC1),
-        ("Motospeed mouse", "motospeed", "Motospeed X6", 0x0BDA, 0xFFE0, 0xFFC1),
-        ("Machenike 8K mouse", "machenike", "Machenike L7 Mix 8K", 0x0BDA, 0xFFE6, 0xFFC1),
+        ("JD Jingzao mouse", "jingzao", "京东京造 JZM5", 0x362D, 0xD107, 0x008C, null),
+        ("RIDLAG mouse", "ridlag", "RIDLAG Owl X 8K", 0x362D, 0xFF09, 0xFFC1, null),
+        ("Motospeed mouse", "motospeed", "Motospeed X6", 0x0BDA, 0xFFE0, 0xFFC1, null),
+        ("Machenike 8K mouse", "machenike", L7MixName, 0x0BDA, 0xFFE6, 0xFFC1, L7MixCable),
     ];
 
     public static IEnumerable<BrandFamily> Families =>
@@ -62,11 +69,13 @@ public static class KeychronMice
         ])
         { Kind = _ => DeviceKind.Mouse, Prefix = "keychron" },
         .. Partners.Select(partner => new BrandFamily(partner.Brand,
-            shape => shape.Vendor == partner.Vendor && shape.Product == partner.Product && MouseShapes.Collection(shape, partner.Page, 0x01) && shape.InputLength >= 21,
+            shape => shape.Vendor == partner.Vendor && (shape.Product == partner.Product || shape.Product == partner.Cable && shape.Interface == 2)
+                && MouseShapes.Collection(shape, partner.Page, 0x01) && shape.InputLength >= 21,
             _ => [new BrandWay(partner.Prefix + ".status", WayTransport.Output, Request(), Battery) { TimeoutMs = 500 }])
         { Kind = _ => DeviceKind.Mouse, Prefix = partner.Prefix, DisplayName = _ => partner.Name }),
-        new("VGN mouse", shape => shape.Vendor == 0x391D && VgnReceivers.Contains(shape.Product) && MouseShapes.Collection(shape, 0xFFC1, 0x01) && shape.InputLength >= 21,
+        new("VGN mouse", shape => shape.Vendor == 0x391D && (VgnReceivers.Contains(shape.Product) || shape.Interface == 2 && VgnCables.ContainsKey(shape.Product))
+            && MouseShapes.Collection(shape, 0xFFC1, 0x01) && shape.InputLength >= 21,
             _ => [new BrandWay("vgn.b3", WayTransport.Output, Request(), Battery) { TimeoutMs = 500 }])
-        { Kind = _ => DeviceKind.Mouse, Prefix = "vgn" },
+        { Kind = _ => DeviceKind.Mouse, Prefix = "vgn", DisplayName = s => VgnCables.GetValueOrDefault(s.Product) },
     ];
 }

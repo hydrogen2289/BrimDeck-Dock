@@ -341,13 +341,9 @@ public static class VolcengineArkUsage
         return request;
     }
 
-    private static byte[] HmacSha256(byte[] key, string data)
-    {
-        using var hmac = new HMACSHA256(key);
-        return hmac.ComputeHash(Encoding.UTF8.GetBytes(data));
-    }
+    private static byte[] HmacSha256(byte[] key, string data) => HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(data));
 
-    private static string LowerHex(byte[] bytes) => Convert.ToHexString(bytes).ToLowerInvariant();
+    private static string LowerHex(byte[] bytes) => Convert.ToHexStringLower(bytes);
 
     private static string Rfc3986(string value) =>
         Uri.EscapeDataString(value).Replace("!", "%21").Replace("'", "%27").Replace("(", "%28").Replace(")", "%29").Replace("*", "%2A");
@@ -360,6 +356,9 @@ public static class VolcengineArkUsage
         var plans = new List<string>();
         var warnings = new List<string>();
 
+        var warningsLock = new object();
+        void AddWarning(string message) { lock (warningsLock) warnings.Add(message); }
+
         async Task<JsonDocument?> CallOptionalAsync(string service, string version, string action, string bodyJson, string partChinese, string partEnglish)
         {
             using var request = SignRequest(edition, creds, service, version, action, bodyJson, now);
@@ -367,12 +366,12 @@ public static class VolcengineArkUsage
             try { response = await http.SendAsync(request, ct); }
             catch (HttpRequestException)
             {
-                warnings.Add(Loc.T(partChinese + "暂时无法读取", partEnglish + " cannot be read right now"));
+                AddWarning(Loc.T(partChinese + "暂时无法读取", partEnglish + " cannot be read right now"));
                 return null;
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
-                warnings.Add(Loc.T(partChinese + "暂时无法读取", partEnglish + " cannot be read right now"));
+                AddWarning(Loc.T(partChinese + "暂时无法读取", partEnglish + " cannot be read right now"));
                 return null;
             }
 
@@ -393,7 +392,7 @@ public static class VolcengineArkUsage
                             throw new RejectedException(msg.Length > 0 ? msg : code);
                         if (IsUnavailableOrUnentitled(response.StatusCode, code))
                             return null;
-                        warnings.Add(Loc.T(partChinese + "暂时无法读取", partEnglish + " cannot be read right now"));
+                        AddWarning(Loc.T(partChinese + "暂时无法读取", partEnglish + " cannot be read right now"));
                         return null;
                     }
                 }
@@ -404,25 +403,19 @@ public static class VolcengineArkUsage
                 if (!response.IsSuccessStatusCode || doc is null)
                 {
                     doc?.Dispose();
-                    warnings.Add(Loc.T(partChinese + "暂时无法读取", partEnglish + " cannot be read right now"));
+                    AddWarning(Loc.T(partChinese + "暂时无法读取", partEnglish + " cannot be read right now"));
                     return null;
                 }
                 return doc;
             }
         }
 
-        // Probe every plan type independently so accounts holding multiple plans show all of them.
+        // Probe personal Agent Plan first to validate credentials before fanning out the remaining independent probes in parallel.
         var afpPersonal = new List<UsageMetric>();
         string afpPersonalPlan = "";
         using (var doc = await CallOptionalAsync(ArkService, ArkVersion, "GetAFPUsage", "{}", "个人 Agent Plan ", "Personal Agent Plan"))
         {
             if (doc is not null) (afpPersonal, afpPersonalPlan) = ParseAfpUsage(doc.RootElement.Get("Result"), "afp-personal");
-        }
-
-        var codingPersonal = new List<UsageMetric>();
-        using (var doc = await CallOptionalAsync(ArkService, ArkVersion, "GetCodingPlanUsage", "{}", "个人 Coding Plan ", "Personal Coding Plan"))
-        {
-            if (doc is not null) codingPersonal = ParseCodingPlanUsage(doc.RootElement.Get("Result"), "coding-personal");
         }
 
         // The seats of a team plan, page by page (ListSeatInfos: PageSize at most 100, Result.Total), only those being billed
@@ -456,37 +449,60 @@ public static class VolcengineArkUsage
             return JsonDocument.Parse($"{{\"{listKey}\":[{string.Join(",", items)}]}}");
         }
 
-        var codingSeats = new List<UsageMetric>();
-        int codingSeatCount = 0;
-        var codingSeatIds = await SeatIdsAsync("coding_plan_enterprise", "团队/企业 Coding Plan ", "Team/Enterprise Coding Plan");
-        if (codingSeatIds.Count == 1)
+        async Task<List<UsageMetric>> CodingPersonalAsync()
         {
-            var body = JsonSerializer.Serialize(new { SeatID = codingSeatIds[0], ProjectName = "default" });
-            using var usageDoc = await CallOptionalAsync(ArkService, ArkVersion, "GetSeatInfoUsage", body, "团队/企业 Coding Plan ", "Team/Enterprise Coding Plan");
-            // The seat's usage is wrapped in Result.SeatInfoUsage.
-            if (usageDoc is not null) { codingSeats = ParseCodingSeatUsage(usageDoc.RootElement.Get("Result").Get("SeatInfoUsage")); codingSeatCount = codingSeats.Count > 0 ? 1 : 0; }
-        }
-        else if (codingSeatIds.Count > 1)
-        {
-            using var usageDoc = await SeatUsagesAsync("ListSeatInfoUsages", codingSeatIds, "Data", true, "团队/企业 Coding Plan ", "Team/Enterprise Coding Plan");
-            if (usageDoc is not null) (codingSeats, codingSeatCount) = ParseCodingSeatUsages(usageDoc.RootElement);
+            using var doc = await CallOptionalAsync(ArkService, ArkVersion, "GetCodingPlanUsage", "{}", "个人 Coding Plan ", "Personal Coding Plan");
+            return doc is not null ? ParseCodingPlanUsage(doc.RootElement.Get("Result"), "coding-personal") : [];
         }
 
-        var afpSeats = new List<UsageMetric>();
-        string afpSeatPlan = "";
-        int afpSeatCount = 0;
-        var afpSeatIds = await SeatIdsAsync("agent_plan_enterprise", "团队/企业 Agent Plan ", "Team/Enterprise Agent Plan");
-        if (afpSeatIds.Count > 0)
+        async Task<(List<UsageMetric> Metrics, int Count)> CodingSeatsAsync()
         {
-            using var usageDoc = await SeatUsagesAsync("GetSeatAFPUsage", afpSeatIds, "SeatAFPUsages", false, "团队/企业 Agent Plan ", "Team/Enterprise Agent Plan");
-            if (usageDoc is not null) (afpSeats, afpSeatPlan, afpSeatCount) = ParseSeatAfpUsages(usageDoc.RootElement);
+            var seatIds = await SeatIdsAsync("coding_plan_enterprise", "团队/企业 Coding Plan ", "Team/Enterprise Coding Plan");
+            if (seatIds.Count == 1)
+            {
+                var body = JsonSerializer.Serialize(new { SeatID = seatIds[0], ProjectName = "default" });
+                using var usageDoc = await CallOptionalAsync(ArkService, ArkVersion, "GetSeatInfoUsage", body, "团队/企业 Coding Plan ", "Team/Enterprise Coding Plan");
+                if (usageDoc is not null)
+                {
+                    var seats = ParseCodingSeatUsage(usageDoc.RootElement.Get("Result").Get("SeatInfoUsage"));
+                    return (seats, seats.Count > 0 ? 1 : 0);
+                }
+            }
+            else if (seatIds.Count > 1)
+            {
+                using var usageDoc = await SeatUsagesAsync("ListSeatInfoUsages", seatIds, "Data", true, "团队/企业 Coding Plan ", "Team/Enterprise Coding Plan");
+                if (usageDoc is not null) return ParseCodingSeatUsages(usageDoc.RootElement);
+            }
+            return ([], 0);
         }
 
-        UsageMetric? balance = null;
-        using (var balDoc = await CallOptionalAsync(BillingService, BillingVersion, "QueryBalanceAcct", "{}", "账户余额", "Account balance"))
+        async Task<(List<UsageMetric> Metrics, string Plan, int Count)> AfpSeatsAsync()
         {
-            if (balDoc is not null) balance = ParseBalance(balDoc.RootElement.Get("Result"), edition.Currency);
+            var seatIds = await SeatIdsAsync("agent_plan_enterprise", "团队/企业 Agent Plan ", "Team/Enterprise Agent Plan");
+            if (seatIds.Count > 0)
+            {
+                using var usageDoc = await SeatUsagesAsync("GetSeatAFPUsage", seatIds, "SeatAFPUsages", false, "团队/企业 Agent Plan ", "Team/Enterprise Agent Plan");
+                if (usageDoc is not null) return ParseSeatAfpUsages(usageDoc.RootElement);
+            }
+            return ([], "", 0);
         }
+
+        async Task<UsageMetric?> BalanceAsync()
+        {
+            using var balDoc = await CallOptionalAsync(BillingService, BillingVersion, "QueryBalanceAcct", "{}", "账户余额", "Account balance");
+            return balDoc is not null ? ParseBalance(balDoc.RootElement.Get("Result"), edition.Currency) : null;
+        }
+
+        var codingPersonalTask = CodingPersonalAsync();
+        var codingSeatsTask = CodingSeatsAsync();
+        var afpSeatsTask = AfpSeatsAsync();
+        var balanceTask = BalanceAsync();
+
+        await Task.WhenAll(codingPersonalTask, codingSeatsTask, afpSeatsTask, balanceTask);
+        var codingPersonal = codingPersonalTask.Result;
+        var (codingSeats, codingSeatCount) = codingSeatsTask.Result;
+        var (afpSeats, afpSeatPlan, afpSeatCount) = afpSeatsTask.Result;
+        var balance = balanceTask.Result;
 
         int activePlanGroups = (afpPersonal.Count > 0 ? 1 : 0) + (codingPersonal.Count > 0 ? 1 : 0)
             + (codingSeats.Count > 0 ? 1 : 0) + (afpSeats.Count > 0 ? 1 : 0);

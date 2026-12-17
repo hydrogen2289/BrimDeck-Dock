@@ -105,14 +105,7 @@ public sealed partial class WeTypeSyncClient
             throw new InvalidDataException("Sender changed or withdrew the invitation.");
         }
         bool preferClient = ShouldDialSender(issuer);
-        var ips = NetworkInterface.GetAllNetworkInterfaces()
-            .Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType != NetworkInterfaceType.Loopback)
-            .OrderByDescending(n => n.NetworkInterfaceType == NetworkInterfaceType.Wireless80211)
-            .ThenByDescending(n => n.GetIPProperties().GatewayAddresses.Count != 0)
-            .SelectMany(n => n.GetIPProperties().UnicastAddresses).Select(u => u.Address)
-            .Where(a => !IPAddress.IsLoopback(a) && (a.AddressFamily == AddressFamily.InterNetwork ||
-                Socket.OSSupportsIPv6 && a.AddressFamily == AddressFamily.InterNetworkV6 && !a.IsIPv6LinkLocal))
-            .Select(a => a.ToString()).Distinct().Take(32).ToArray();
+        var ips = WeTypeFileStream.LocalTransferAddresses(prioritizeWifi: true);
         if (ips.Length == 0) throw new IOException("No active network interface.");
         using var credentials = new WeTypeTransferCertificate(server: true);
         var state = new WeTypeIncomingCall(new(destination, progress, saved, FileTrace, fileOffered), connected);
@@ -305,17 +298,7 @@ public sealed partial class WeTypeSyncClient
                         EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                         ClientCertificateRequired = true,
                         RemoteCertificateValidationCallback = (_, certificate, _, _) =>
-                        {
-                            if (certificate is not X509Certificate2 leaf) return false;
-                            using var ca = X509CertificateLoader.LoadCertificate(root);
-                            using var chain = new X509Chain();
-                            chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
-                            chain.ChainPolicy.CustomTrustStore.Add(ca);
-                            chain.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.2"));
-                            chain.ChainPolicy.DisableCertificateDownloads = true;
-                            chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-                            return chain.Build(leaf);
-                        }
+                            certificate is X509Certificate2 leaf && WeTypeFileStream.VerifyPeerChain(leaf, root, "1.3.6.1.5.5.7.3.2")
                     };
                 }});
             });

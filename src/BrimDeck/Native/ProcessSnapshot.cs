@@ -26,6 +26,12 @@ internal static class ProcessSnapshot
         return ids;
     }
 
+    public delegate void Visitor(ReadOnlySpan<char> file, int id, int parent);
+
+    // Calls visit with every process's executable file name, id and parent.
+    public static void ForEach(Visitor visit) =>
+        Walk((in PROCESSENTRY32W entry) => { visit(Name(entry), entry.th32ProcessID, entry.th32ParentProcessID); return true; });
+
     // Whether a process of this executable ("cloudmusic.exe") runs.
     public static bool Any(string file) => Any(name => name.Equals(file, StringComparison.OrdinalIgnoreCase));
     // Whether a process runs whose executable's file name matches.

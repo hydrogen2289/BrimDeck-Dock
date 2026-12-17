@@ -39,10 +39,31 @@
         </Track>
         <Canvas IsHitTestVisible="False">
           <Border x:Name="TimeBubble" Canvas.Left="{TemplateBinding BubbleX}" Canvas.Top="-27" Width="52" Height="24" Background="{DynamicResource PanelBubble}" BorderBrush="{DynamicResource PanelBubbleBorder}" BorderThickness="1" CornerRadius="{DynamicResource PanelR5}" Visibility="{TemplateBinding BubbleVisible}">
-            <TextBlock Text="{TemplateBinding BubbleText}" Foreground="{DynamicResource PanelPrimary}" FontFamily="{DynamicResource FontLabel}" FontSize="11.5" Typography.NumeralAlignment="Tabular" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            <local:BrowserLabel Text="{TemplateBinding BubbleText}" Foreground="{DynamicResource PanelPrimary}" FontFamily="{DynamicResource FontLabel}" FontSize="11.5" Typography.NumeralAlignment="Tabular" HorizontalAlignment="Center" VerticalAlignment="Center"/>
           </Border>
         </Canvas>
       </Grid>
+    </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <!-- A player on the empty music page: its icon, opening the program when clicked. The hover is the panel's gray layer fading in
+       (Feedback.Fade), as on the toolbar buttons; the outline stays as it is. -->
+  <Style x:Key="MusicLauncherTile" TargetType="Button">
+    <Setter Property="Width" Value="46"/><Setter Property="Height" Value="46"/>
+    <Setter Property="Margin" Value="4"/><Setter Property="Padding" Value="0"/>
+    <Setter Property="Background" Value="{DynamicResource PanelFill}"/>
+    <Setter Property="BorderBrush" Value="{DynamicResource PanelPopupBorder}"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="FocusVisualStyle" Value="{StaticResource PanelWideKeyboardFocus}"/>
+    <Setter Property="local:Feedback.Fade" Value="True"/>
+    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+      <Grid>
+        <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="{DynamicResource PanelR12}"/>
+        <Border x:Name="HoverLayer" Background="{DynamicResource PanelHover}" CornerRadius="{DynamicResource PanelR12}" Opacity="0"/>
+        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
+      </Grid>
+      <ControlTemplate.Triggers>
+        <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
+      </ControlTemplate.Triggers>
     </ControlTemplate></Setter.Value></Setter>
   </Style>
 </ResourceDictionary>

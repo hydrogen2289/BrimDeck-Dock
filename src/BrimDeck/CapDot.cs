@@ -59,7 +59,7 @@ internal sealed class CapDot : FrameworkElement
     {
         var key = (text.FontFamily.Source, text.FontSize, text.FontWeight.ToOpenTypeWeight(), pixels);
         if (Centers.TryGetValue(key, out var center)) return center;
-        var probe = new TextBlock { Text = "H", FontFamily = text.FontFamily, FontSize = text.FontSize, FontWeight = text.FontWeight, Foreground = Brushes.White, UseLayoutRounding = true };
+        var probe = new BrowserLabel { Text = "H", FontFamily = text.FontFamily, FontSize = text.FontSize, FontWeight = text.FontWeight, Foreground = Brushes.White, UseLayoutRounding = true };
         VisualTreeHelper.SetRootDpi(probe, new DpiScale(pixels, pixels));
         probe.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
         probe.Arrange(new Rect(probe.DesiredSize));

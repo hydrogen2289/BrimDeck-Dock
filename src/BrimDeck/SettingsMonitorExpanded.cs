@@ -109,10 +109,11 @@ public sealed partial class SettingsWindow
     // A chip that is on or off: a dot in each of its colors (one neutral dot without any), its name, its help on hover.
     private ToggleButton PickChip(string name, MonitorRole[] roles, string help, List<Action> refresh)
     {
-        var content = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        var fills = (roles.Length > 0 ? roles.Length : 1) is var count ? Enumerable.Range(0, count).Select(channel => new Ellipse { Width = 8, Height = 8, Margin = new Thickness(channel == 0 ? 0 : 3, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center }).ToArray() : [];
-        foreach (var fill in fills) content.Children.Add(fill);
-        content.Children.Add(new TextBlock { Text = name, Margin = new Thickness(7, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis });
+        var dots = new StackPanel { Orientation = Orientation.Horizontal };
+        var fills = Enumerable.Range(0, Math.Max(1, roles.Length)).Select(channel =>
+            new Ellipse { Width = 8, Height = 8, Margin = new Thickness(channel == 0 ? 0 : 3, 0, 0, 0) }).ToArray();
+        foreach (var fill in fills) dots.Children.Add(fill);
+        var content = new MarkedLine(dots, new BrowserLabel { Text = name, TextTrimming = TextTrimming.CharacterEllipsis }, 7);
         refresh.Add(() =>
         {
             var colors = MonitorThemeColors.For(S);
@@ -149,7 +150,7 @@ public sealed partial class SettingsWindow
     // The text of a block or a row of the sketch, in the accent.
     private static TextBlock SketchText(string name)
     {
-        var text = new TextBlock { Text = name, FontSize = 12, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        var text = new BrowserLabel { Text = name, FontSize = 12, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
         text.SetResourceReference(TextBlock.ForegroundProperty, "SettingsAccentText");
         return text;
     }
@@ -373,7 +374,7 @@ public sealed partial class SettingsWindow
     // blocks' new order (each named by its first item), after a drag or Alt+Up/Down.
     private Border SketchBlock(IReadOnlyList<ExpandedItem> block, string name, FrameworkElement? inside, SketchGrip? grip, StackPanel stack, Action<List<ExpandedItem>> moved)
     {
-        var label = new TextBlock { Text = name, FontSize = 12.5, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        var label = new BrowserLabel { Text = name, FontSize = 12.5, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
         label.SetResourceReference(TextBlock.ForegroundProperty, "SettingsAccentText");
         var view = new GripHandle
         {

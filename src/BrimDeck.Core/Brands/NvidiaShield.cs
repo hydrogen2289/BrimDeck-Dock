@@ -1,7 +1,6 @@
 namespace BrimDeck.Core;
 
-// The NVIDIA SHIELD controller (2017, 0955:7214) on its cable. Vendor 0x0955 is NVIDIA's, and only this product's read was
-// checked on hardware (the 2015 controller, 0955:7210, which SDL sends the same commands to, is not asked), and only on the
+// The NVIDIA SHIELD controllers on USB. The 2017 model (0955:7214) was checked on hardware. Read both generations on the
 // collection that declares output report 0x04 (Declares). The battery command is output report 04 07 00 (command 7,
 // transaction 0), zeros to 33 bytes; the answer is input report 03 07 00 with the capacity in percent at byte 14 (after the
 // average, minimum, boot and present voltages and the thermistor). Layout from Linux's hid-nvidia-shield.c (facts only), the
@@ -12,13 +11,17 @@ namespace BrimDeck.Core;
 [BrandFamilies]
 public static class NvidiaShield
 {
-    public const int Vendor = 0x0955, Product = 0x7214;
+    public const int Vendor = 0x0955, Product = 0x7214, Product2015 = 0x7210;
 
     // Not a keyboard, mouse or consumer collection of the controller's.
-    public static bool Collection(HidShape shape) => shape.Vendor == Vendor && shape.Product == Product
-        && !(shape.UsagePage == 0x0001 && shape.Usage is 0x0002 or 0x0006) && shape.UsagePage != 0x000C && shape.InputLength >= 15;
+    public static bool Collection(HidShape shape) => shape.Vendor == Vendor && shape.Product is Product or Product2015
+        && !(shape.UsagePage == 0x0001 && shape.Usage is 0x0002 or 0x0006) && shape.UsagePage != 0x000C
+        && shape.InputLength >= (shape.Product == Product2015 ? 6 : 15);
 
     public static byte[] Request() => BrandFamilies.Frame(33, 0x04, 0x07, 0x00);
+    // The V103 returns SDL's battery step at payload[2]. Its 2017 successor reports a measured percent at byte 14.
+    private static BatteryRead? Battery2015(byte[] r) => r.Length >= 6 && r[0] == 0x03 && r[1] == 0x07 && r[2] == 0 && r[5] <= 5
+        ? new(r[5] * 20, Accuracy: BatteryAccuracy.Steps) : null;
     public static BatteryRead? Battery(byte[] r)
     {
         // 03 07 and the transaction number the request sent (0): another program's answer carries its own.
@@ -30,7 +33,7 @@ public static class NvidiaShield
 
     public static IEnumerable<BrandFamily> Families =>
     [
-        new("NVIDIA", Collection, _ => [new BrandWay("shield.battery", WayTransport.Output, Request(), Battery) { TimeoutMs = 800 }])
+        new("NVIDIA", Collection, s => [new BrandWay("shield.battery", WayTransport.Output, Request(), s.Product == Product2015 ? Battery2015 : Battery) { TimeoutMs = 800 }])
         { Kind = _ => DeviceKind.Controller, Prefix = "shield", DisplayName = _ => "NVIDIA SHIELD Controller" },
     ];
 }

@@ -45,6 +45,8 @@ public partial class MainWindow
         _framedEdge = edge;
         Stage.LayoutTransform = Turn(_frame.Matrix);
         IslandContent.LayoutTransform = Turn(_frame.Upright);
+        // The music backdrop lies in the content and follows the island's outline, which is the frame's.
+        FitMusicWash();
         // On the top and bottom edges the open page follows the island's width (InitializeScale). On a side edge it keeps the page's
         // size (SetExpanded), centred along the edge, so the header and the page stay together while the island changes its length.
         // It hangs from the edge, so it is anchored there and is not scaled as the panel opens or closes (it only fades).
@@ -63,7 +65,7 @@ public partial class MainWindow
         MusicIndicator.ClearValue(WidthProperty); MusicIndicator.ClearValue(HeightProperty);
         MusicIndicator.HorizontalAlignment = _frame.Across ? HorizontalAlignment.Center : HorizontalAlignment.Left;
         MusicIndicator.VerticalAlignment = _frame.Across ? VerticalAlignment.Top : VerticalAlignment.Center;
-        _compactRendered = null; _alertRendered = null;
+        _compactRendered = null;
         // The row was built for the other orientation.
         if (turned) { _compactWanted = double.NaN; _compactColumn = double.NaN; }
         return changed;
@@ -85,7 +87,7 @@ public partial class MainWindow
     private (ScreenEdge Edge, bool OverTaskbar)? CapsuleBottomDock()
     {
         // The capsule the line opens into is docked from the line's place (MainWindow.Peek.cs).
-        var surface = CapsuleFromLine ? PeekCapsule(null).Surface : CollapsedGeometry.Resolve(Settings, CompactStyle.Capsule, _screenMonitor, _screenWork, _pixelsPerDip, null, 0, _scale).Surface;
+        var surface = CapsuleFromLine ? PeekCapsule(null, ShapeAsks.Required).Surface : CollapsedGeometry.Resolve(Settings, CompactStyle.Capsule, _screenMonitor, _screenWork, _pixelsPerDip, null, 0, _scale).Surface;
         if (surface.Y - _screenWork.Y <= CollapsedHover.BridgeMaxGap) return null;
         if (surface.Bottom > _screenWork.Bottom + .5) return (ScreenEdge.Bottom, true);
         return _screenWork.Bottom - surface.Bottom <= CollapsedHover.BridgeMaxGap ? (ScreenEdge.Bottom, false) : null;
@@ -108,17 +110,11 @@ public partial class MainWindow
             || EdgeFrame.For(edge, _screenMonitor.Width, _screenMonitor.Height, _screenWork, overTaskbar) == _frame || !IsVisible || IsSuppressed || _hiding || _moveOverlay is not null || !(HoverZone.Opacity > 0)) return false;
         _edgeClearing = true;
         SetImmediate(HoverZone, OpacityProperty, 0d);
-        int frames = 0;
-        void Rendered(object? sender, EventArgs e)
+        WaitBlankFrames(() => true, () =>
         {
-            if (PresentationSource.FromVisual(this) is null) { CompositionTarget.Rendering -= Rendered; _edgeClearing = false; return; }
-            // Rendering comes before each frame: by the third, the empty frame has been drawn.
-            if (++frames < 3) return;
-            CompositionTarget.Rendering -= Rendered;
             _edgeClearing = false; _edgeCleared = true;
             ApplySettings(animatePage);
-        }
-        CompositionTarget.Rendering += Rendered;
+        }, () => _edgeClearing = false);
         return true;
     }
 

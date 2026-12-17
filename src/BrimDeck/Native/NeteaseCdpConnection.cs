@@ -13,6 +13,7 @@ namespace BrimDeck.Native;
 
 internal sealed partial class NeteaseCdpConnection(NeteaseProcess process) : IMediaPlayerConnection
 {
+    private static readonly HttpClient LoopbackHttp = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { MaxResponseContentBufferSize = 1_048_576 };
     private readonly CancellationTokenSource _stop = new();
     private readonly SemaphoreSlim _send = new(1, 1);
     private readonly ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> _requests = new();
@@ -68,8 +69,7 @@ internal sealed partial class NeteaseCdpConnection(NeteaseProcess process) : IMe
     {
         if (!OwnsPort(process)) { Error = Loc.T("调试端口未就绪或监听进程不匹配。", "The debugging port is not ready or is held by a different process."); throw new IOException("Debug port is not owned by the player."); }
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(TimeSpan.FromSeconds(5));
-        using var http = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { MaxResponseContentBufferSize = 1_048_576 };
-        string json = await http.GetStringAsync($"http://127.0.0.1:{process.DebugPort}/json", timeout.Token).ConfigureAwait(false);
+        string json = await LoopbackHttp.GetStringAsync($"http://127.0.0.1:{process.DebugPort}/json", timeout.Token).ConfigureAwait(false);
         using var pages = JsonDocument.Parse(json);
         if (pages.RootElement.ValueKind != JsonValueKind.Array) throw new InvalidDataException();
         foreach (var page in pages.RootElement.EnumerateArray())

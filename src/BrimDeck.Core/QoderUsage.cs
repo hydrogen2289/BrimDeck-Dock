@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Net.WebSockets;
 using System.Text;
@@ -190,15 +191,25 @@ public static class QoderUsage
         {
             try { process.StandardInput.Close(); } catch (IOException) { }
             // The daemon ends by itself after daemon.shutdown; it and what it started are ended if it has not after a moment.
-            try { if (!process.WaitForExit(2000)) process.Kill(true); } catch (InvalidOperationException) { }
+            try
+            {
+                if (!process.HasExited)
+                {
+                    using var exitWait = new CancellationTokenSource(2000);
+                    try { await process.WaitForExitAsync(exitWait.Token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { if (!process.HasExited) process.Kill(true); }
+                }
+            }
+            catch (InvalidOperationException) { }
         }
     }
 
     private static async Task DrainAsync(StreamReader reader)
     {
-        var buffer = new char[4096];
-        try { while (await reader.ReadAsync(buffer) > 0) { } }
+        var buffer = ArrayPool<char>.Shared.Rent(4096);
+        try { while (await reader.ReadAsync(buffer.AsMemory(0, 4096)).ConfigureAwait(false) > 0) { } }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException) { }
+        finally { ArrayPool<char>.Shared.Return(buffer); }
     }
 
     // The daemon protocol (version 2): one JSON object per line each way. BrimDeck sends control_request frames
@@ -244,7 +255,7 @@ public static class QoderUsage
             if (response.Get("subtype").Text() != "success")
             {
                 // The plan only names the column; without it the credits still show.
-                if (requestId == "brimdeck-3") return Parse(usage, "");
+                if (requestId == "brimdeck-3") { await Request("brimdeck-4", "shutdown"); return Parse(usage, ""); }
                 throw new DaemonException(response.Get("code").Text(), response.Get("error").Text());
             }
             var result = response.Get("response");
@@ -279,32 +290,36 @@ public static class QoderUsage
             await socket.SendAsync(Encoding.UTF8.GetBytes(Frame(body)), WebSocketMessageType.Text, true, deadline.Token);
         }
         JsonElement? usage = null; string? plan = null;
-        var buffer = new byte[64 * 1024];
+        var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
         using var message = new MemoryStream();
-        while (usage is null || plan is null)
+        try
         {
-            var received = await socket.ReceiveAsync(buffer, deadline.Token);
-            if (received.MessageType == WebSocketMessageType.Close) throw new IOException("The Qoder IDE closed the connection");
-            if (message.Length + received.Count > 4 << 20) throw new InvalidDataException(Loc.T("Qoder IDE 返回的数据过大", "Qoder IDE returned too much data"));
-            message.Write(buffer, 0, received.Count);
-            if (!received.EndOfMessage) continue;
-            var text = Encoding.UTF8.GetString(message.GetBuffer(), 0, (int)message.Length);
-            message.SetLength(0);
-            if (Unframe(text) is not { } json) continue;
-            using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
-            // The server also sends notifications of its own (extension/register and others), which have no id.
-            switch (root.Get("id").Number())
+            while (usage is null || plan is null)
             {
-                case 1:
-                    if (root.Get("result").ValueKind != JsonValueKind.Object) throw new DaemonException("IDE_ERROR", root.Get("error").Get("message").Text());
-                    usage = root.Get("result").Clone();
-                    break;
-                case 2:
-                    plan = root.Get("result").Get("plan_tier_name").Text();
-                    break;
+                var received = await socket.ReceiveAsync(buffer.AsMemory(0, 64 * 1024), deadline.Token);
+                if (received.MessageType == WebSocketMessageType.Close) throw new IOException("The Qoder IDE closed the connection");
+                if (message.Length + received.Count > 4 << 20) throw new InvalidDataException(Loc.T("Qoder IDE 返回的数据过大", "Qoder IDE returned too much data"));
+                message.Write(buffer, 0, received.Count);
+                if (!received.EndOfMessage) continue;
+                var text = Encoding.UTF8.GetString(message.GetBuffer(), 0, (int)message.Length);
+                message.SetLength(0);
+                if (Unframe(text) is not { } json) continue;
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                // The server also sends notifications of its own (extension/register and others), which have no id.
+                switch (root.Get("id").Number())
+                {
+                    case 1:
+                        if (root.Get("result").ValueKind != JsonValueKind.Object) throw new DaemonException("IDE_ERROR", root.Get("error").Get("message").Text());
+                        usage = root.Get("result").Clone();
+                        break;
+                    case 2:
+                        plan = root.Get("result").Get("plan_tier_name").Text();
+                        break;
+                }
             }
         }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
         try { await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(1), ct); }
         catch (Exception ex) when (ex is WebSocketException or TimeoutException or OperationCanceledException) { }
         return Parse(usage.Value, plan);
@@ -331,37 +346,86 @@ public static class QoderUsage
         catch (System.Security.SecurityException) { return null; }
     }
 
+    private sealed record CachedIdeTokens(List<TokenEntry> Entries, DateTimeOffset? NextFuture);
+
     // Adds the IDE's replies to the snapshot LogReader read from the CLI's and the desktop app's sessions, and names the models.
     // switchOn: whether the user's environment asks Qoder to record token counts; null when it cannot be told.
     public static void ReadTokens(ProviderSnapshot snapshot, IDesktopSources desktop, string roaming, string home, Edition edition, DateTimeOffset start, DateTimeOffset now, bool? switchOn)
+        => ReadTokens(snapshot, desktop, roaming, home, edition, start, now, switchOn, null);
+
+    internal static void ReadTokens(ProviderSnapshot snapshot, IDesktopSources desktop, string roaming, string home, Edition edition, DateTimeOffset start, DateTimeOffset now, bool? switchOn, SqliteUsageCache? cache)
     {
         int cli = snapshot.Entries.Count;
-        var entries = snapshot.Entries.ToList();
         var database = IdeDatabase(roaming, edition);
+        bool hasIdeDb = File.Exists(database);
+        if (hasIdeDb) snapshot.UsageAvailable = true;
+        if (!snapshot.UsageAvailable) { snapshot.UsageNote = Loc.T($"未找到本机 {edition.Name} 记录。", $"No local {edition.Name} records were found."); return; }
+
+        var statePath = IdeState(roaming, edition);
+        var textsPath = Path.Combine(home, ".auth", "dynamic-texts.json");
+        var names = ReadAllNames(desktop, statePath, textsPath, edition.Id, cache);
+
+        var entries = new List<TokenEntry>(cli);
+        foreach (var e in snapshot.Entries)
+            entries.Add(names.TryGetValue(e.Model, out var mapped) ? e with { Model = mapped } : e);
+
         int ide = 0;
         bool ideRead = true;
-        if (File.Exists(database))
+        if (hasIdeDb)
         {
-            snapshot.UsageAvailable = true;
-            var since = start.ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
-            var rows = desktop.QueryDatabase(database, $"SELECT id, session_id, gmt_create, token_info, model_info FROM chat_message WHERE role = 'assistant' AND token_info <> '' AND gmt_create >= {since}");
-            if (rows is null) { ideRead = false; snapshot.UsageComplete = false; }
+            var dbStamp = cache is not null ? SqliteUsageCache.ReadDbStamp(database) : null;
+            var slot = $"qoder:ide:{edition.Id}:{database}";
+            if (cache is not null && dbStamp is { } s && cache.TryGet(slot, (s, names, start), out CachedIdeTokens cached)
+                && (cached.NextFuture is null || now < cached.NextFuture))
+            {
+                ide = cached.Entries.Count;
+                entries.AddRange(cached.Entries);
+            }
             else
             {
-                var replies = ParseTokens(rows, new Dictionary<string, string>(), edition).Where(e => e.Time >= start && e.Time <= now && e.Total > 0).ToList();
-                ide = replies.Count; entries.AddRange(replies);
+                var since = start.ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
+                var rows = desktop.QueryDatabase(database, $"SELECT id, session_id, gmt_create, token_info, model_info FROM chat_message WHERE role = 'assistant' AND token_info <> '' AND gmt_create >= {since}");
+                if (rows is null) { ideRead = false; snapshot.UsageComplete = false; }
+                else
+                {
+                    var replies = new List<TokenEntry>();
+                    DateTimeOffset? nextFuture = null;
+                    foreach (var e in ParseTokens(rows, names, edition))
+                    {
+                        if (e.Total <= 0) continue;
+                        if (e.Time > now) { if (nextFuture is null || e.Time < nextFuture) nextFuture = e.Time; continue; }
+                        if (e.Time >= start) replies.Add(e);
+                    }
+                    if (cache is not null && dbStamp is { } st)
+                        cache.Set(edition.Id, slot, (st, names, start), new CachedIdeTokens(replies, nextFuture));
+                    ide = replies.Count;
+                    entries.AddRange(replies);
+                }
             }
         }
-        if (!snapshot.UsageAvailable) { snapshot.UsageNote = Loc.T($"未找到本机 {edition.Name} 记录。", $"No local {edition.Name} records were found."); return; }
-        var names = ModelNames(desktop.QueryDatabase(IdeState(roaming, edition), "SELECT value FROM ItemTable WHERE key LIKE 'aicoding.modelConfigs.cache.%'") ?? []);
-        foreach (var (key, name) in TextNames(Path.Combine(home, ".auth", "dynamic-texts.json"))) names.TryAdd(key, name);
-        snapshot.Entries = entries.Select(e => names.TryGetValue(e.Model, out var name) ? e with { Model = name } : e).OrderBy(e => e.Time).ToList();
+        entries.Sort((a, b) => a.Time.CompareTo(b.Time));
+        snapshot.Entries = entries;
         var note = Loc.T($"本机 {edition.Name} {start.LocalDateTime:yyyy-MM-dd} 起 · IDE {ide} 次 · CLI 与桌面版 {cli} 次模型请求",
             $"Local {edition.Name} since {start.LocalDateTime:yyyy-MM-dd} · IDE {ide} · CLI and desktop app {cli} " + (cli == 1 ? "model request" : "model requests"));
         if (switchOn == false) note += Loc.T(" · CLI 与桌面版未开启 Token 记录", " · Token recording is off for the CLI and desktop app");
         if (!ideRead) note += Loc.T(" · IDE 记录暂时无法读取", " · The IDE records cannot be read right now");
         else if (!snapshot.UsageComplete) note += Loc.T(" · 部分记录未能读取", " · Some records could not be read");
         snapshot.UsageNote = note;
+    }
+
+    private static Dictionary<string, string> ReadAllNames(IDesktopSources desktop, string statePath, string textsPath, ProviderId provider, SqliteUsageCache? cache)
+    {
+        var stateStamp = cache is not null ? SqliteUsageCache.ReadDbStamp(statePath) : null;
+        var textsStamp = cache is not null ? SqliteUsageCache.ReadFileStamp(textsPath) : null;
+        var slot = $"qoder:names:{provider}:{statePath}";
+        if (cache is not null && (stateStamp is not null || textsStamp is not null)
+            && cache.TryGet(slot, (stateStamp, textsStamp), out Dictionary<string, string> cached))
+            return cached;
+        var names = ModelNames(desktop.QueryDatabase(statePath, "SELECT value FROM ItemTable WHERE key LIKE 'aicoding.modelConfigs.cache.%'") ?? []);
+        foreach (var (key, name) in TextNames(textsPath)) names.TryAdd(key, name);
+        if (cache is not null && (stateStamp is not null || textsStamp is not null))
+            cache.Set(provider, slot, (stateStamp, textsStamp), names);
+        return names;
     }
 
     // The English model names in the CLI's texts: "modelSelector.item.<key>" under locales.en, leaving out the keys' other texts.
@@ -418,8 +482,8 @@ public static class QoderUsage
                 time = DateTimeOffset.FromUnixTimeMilliseconds(millis).ToLocalTime();
                 using var tokens = JsonDocument.Parse(row[3]!);
                 prompt = tokens.RootElement.Get("prompt_tokens").Count(); cached = tokens.RootElement.Get("cached_tokens").Count(); output = tokens.RootElement.Get("completion_tokens").Count();
-                using var model = JsonDocument.Parse(string.IsNullOrEmpty(row[4]) ? "{}" : row[4]!);
-                key = model.RootElement.Get("model_key").Text();
+                if (string.IsNullOrEmpty(row[4])) key = "";
+                else { using var model = JsonDocument.Parse(row[4]!); key = model.RootElement.Get("model_key").Text(); }
             }
             catch (Exception ex) when (ex is JsonException or ArgumentOutOfRangeException) { continue; }
             cached = Math.Min(cached, prompt);

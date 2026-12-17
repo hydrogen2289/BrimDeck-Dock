@@ -191,7 +191,7 @@ public sealed partial class SettingsWindow
             var view = new Border { CornerRadius = new CornerRadius(7), BorderThickness = new Thickness(1), SnapsToDevicePixels = true };
             view.SetResourceReference(Border.BackgroundProperty, active ? "SettingsAccentTintStrong" : "SettingsAccentTint");
             view.SetResourceReference(Border.BorderBrushProperty, "SettingsAccentText");
-            var label = new TextBlock
+            var label = new BrowserLabel
             {
                 Text = unavailable ? Loc.T($"{name} 未连接", $"{name} disconnected") : name, FontSize = 12.5, TextTrimming = TextTrimming.CharacterEllipsis,
                 HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 8, 0), IsHitTestVisible = false

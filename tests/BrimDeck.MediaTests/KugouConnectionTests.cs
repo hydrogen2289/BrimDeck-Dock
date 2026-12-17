@@ -1,3 +1,4 @@
+using Jint;
 using System.Text.Json;
 using BrimDeck.Core;
 using BrimDeck.Native;
@@ -25,9 +26,19 @@ internal static class KugouConnectionTests
             && Parse("""{"filename":"A - B","play_status":"playing","progress":"99999999999","duration":"1000"}""") is { Position: null, TimelinePending: true }
             && Parse("""{"filename":"无歌手的标题","play_status":"playing","progress":"0","duration":"1000","hash":"zz"}""") is { Title: "无歌手的标题", Artist: "", SongId: null });
 
-        check("The page call carries its fields and the callback",
-            KugouCdpConnection.Call(940, new { songs = new[] { new { hash = "h" } } }).Contains("external.SuperCall(940, JSON.stringify(Object.assign({\"songs\":[{\"hash\":\"h\"}]}, { callback: name })))")
-            && KugouCdpConnection.Call(864).Contains("external.SuperCall(864, JSON.stringify(Object.assign({}, { callback: name })))"));
+        var page = new Engine();
+        page.Execute("""
+            globalThis.window = globalThis;
+            function setTimeout() { return 1; }
+            function clearTimeout() {}
+            const external = { SuperCall(number, body) {
+                const request = JSON.parse(body);
+                window[request.callback](number === 940 && request.songs[0].hash === 'h' ? 'accepted' : 'wrong request');
+            }};
+            let reply;
+            """);
+        page.Execute(KugouCdpConnection.Call(940, new { songs = new[] { new { hash = "h" } } }) + ".then(value => reply = value)");
+        check("KuGou receives the song hash and can reply through the supplied callback", page.Evaluate("reply").AsString() == "accepted");
 
         var later = playing! with { Position = playing.Position + TimeSpan.FromSeconds(1), PositionAt = now.AddSeconds(1) };
         check("A reading where the song should be by now is steady; a jump or a new state is not",

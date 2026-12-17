@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
@@ -24,7 +25,7 @@ internal static class Fonts
     private static readonly object Sync = new();
     private static string _custom = "";
     private static readonly FontFamily?[] Families = new FontFamily?[Enum.GetValues<UiFontRole>().Length];
-    private static readonly Dictionary<(UiFontRole, FontWeight), Typeface> Faces = [];
+    private static readonly Dictionary<(UiFontRole, int), Typeface> Faces = [];
     // While a window that keeps the app's own fonts is being built (the settings window: Plain), the families asked for are the usual ones, not the user's.
     [ThreadStatic] private static bool _plain;
     private static readonly FontFamily?[] PlainFamilies = new FontFamily?[Enum.GetValues<UiFontRole>().Length];
@@ -71,13 +72,34 @@ internal static class Fonts
     {
         var w = weight ?? FontWeights.Normal;
         if (_plain) return new Typeface(Of(role), FontStyles.Normal, w, FontStretches.Normal);
+        var key = (role, w.ToOpenTypeWeight());
         lock (Sync)
         {
-            if (!Faces.TryGetValue((role, w), out var face))
-                Faces[(role, w)] = face = new Typeface(Of(role), FontStyles.Normal, w, FontStretches.Normal);
+            if (!Faces.TryGetValue(key, out var face))
+                Faces[key] = face = new Typeface(Of(role), FontStyles.Normal, w, FontStretches.Normal);
             return face;
         }
     }
+
+    // How far the middle of the panel font's ink for Chinese and digits lies above the baseline, for each DIP of its size: from the
+    // outlines of "提前 0123456789 分钟". A mark set beside the words (a bell, a category's dot) is centred on this, not on the line
+    // box, whose middle lies a pixel or more off the strokes.
+    public static double InkRise
+    {
+        get
+        {
+            if (_inkRiseFont == Version) return _inkRise;
+            const double size = 100;
+            var text = new FormattedText("提前 0123456789 分钟", CultureInfo.InvariantCulture, FlowDirection.LeftToRight, Face(UiFontRole.Panel), size, Brushes.Black, 1);
+            var ink = text.BuildGeometry(new Point()).Bounds;
+            // A font that draws none of them: about what Segoe UI and YaHei give.
+            _inkRise = ink.IsEmpty || ink.Height <= 0 ? .35 : Math.Clamp((text.Baseline - (ink.Top + ink.Bottom) / 2) / size, .2, .5);
+            _inkRiseFont = Version;
+            return _inkRise;
+        }
+    }
+    private static double _inkRise;
+    private static int _inkRiseFont = -1;
 
     // The panel's text family with the given user font in front: what the settings page's preview line is set in (the page itself is built Plain).
     public static FontFamily Sample(string? name) => new(UiFonts.Chain(UiFontRole.Panel, name));

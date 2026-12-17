@@ -71,7 +71,8 @@
   <Style x:Key="MediaSourceMenu" TargetType="ContextMenu">
     <Setter Property="OverridesDefaultStyle" Value="True"/><Setter Property="HasDropShadow" Value="False"/>
     <Setter Property="UseLayoutRounding" Value="True"/><Setter Property="Width" Value="280"/>
-    <Setter Property="Padding" Value="4"/>
+    <!-- 4 around the rows' fills: 3 here and the rows' own 1 above and below (MediaSourceMenuItem). -->
+    <Setter Property="Padding" Value="4,3"/>
     <Setter Property="FontFamily" Value="{DynamicResource FontPanel}"/>
     <Setter Property="Foreground" Value="{DynamicResource PanelPrimary}"/><Setter Property="Background" Value="{DynamicResource PanelPopup}"/>
     <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ContextMenu">
@@ -84,9 +85,10 @@
   </Style>
   <Style x:Key="MediaSourceMenuItem" TargetType="MenuItem">
     <Setter Property="OverridesDefaultStyle" Value="True"/><Setter Property="Cursor" Value="Hand"/>
-    <Setter Property="Height" Value="28"/><Setter Property="Padding" Value="8,0,10,0"/>
+    <!-- 1 above and below each row: the fills of two rows stay 2 apart, never one block. -->
+    <Setter Property="Height" Value="28"/><Setter Property="Padding" Value="8,0,10,0"/><Setter Property="Margin" Value="0,1"/>
     <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="MenuItem">
-      <Border x:Name="Chrome" Background="Transparent" CornerRadius="{DynamicResource PanelR5}" Height="{TemplateBinding Height}" Padding="{TemplateBinding Padding}">
+      <Border x:Name="Chrome" Background="Transparent" CornerRadius="{DynamicResource PanelR6}" Height="{TemplateBinding Height}" Padding="{TemplateBinding Padding}">
         <Grid>
           <Grid.ColumnDefinitions><ColumnDefinition Width="10"/><ColumnDefinition Width="4"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
           <!-- The check column doubles as the pin control. Its 16 DIP hit area reaches into the
@@ -145,7 +147,8 @@
   <Style x:Key="MediaSourceMenuSeparator" TargetType="Separator">
     <Setter Property="OverridesDefaultStyle" Value="True"/><Setter Property="Focusable" Value="False"/>
     <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Separator">
-      <Border Height="1" Background="{DynamicResource PanelPopupBorder}"/>
+      <!-- 5 from the fills above and below it, with the rows' own 1. -->
+      <Border Height="1" Margin="8,4" Background="{DynamicResource PanelPopupBorder}"/>
     </ControlTemplate></Setter.Value></Setter>
   </Style>
   <Style x:Key="PanelTextButton" TargetType="Button" BasedOn="{StaticResource PanelIconButton}">

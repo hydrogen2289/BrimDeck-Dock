@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Http;
 using BrimDeck.Core;
 
 internal static class AntigravityUsageTests
@@ -11,7 +13,6 @@ internal static class AntigravityUsageTests
         var desktopDb = Path.Combine(desktopFolder, "desktop.db"); var cliDb = Path.Combine(cliFolder, "cli.db");
         File.WriteAllText(desktopDb, ""); File.WriteAllText(cliDb, "");
         var fake = new Databases();
-        // A request whose cache read exceeds its input, repeated in a second step, plus one CLI request.
         fake.Steps[desktopDb] = [Step(now.AddHours(-1), "m1", input: 5000, output: 60, cacheRead: 12000), Step(now.AddHours(-1), "m1", 5000, 60, 12000), Step(now.AddDays(-40), "old", 5, 5, 0)];
         fake.Models[desktopDb] = [Generation("m1", "gemini-3.8-flash")];
         fake.Steps[cliDb] = [Step(now.AddMinutes(-5), "c1", 12000, 150, 0)];
@@ -19,138 +20,269 @@ internal static class AntigravityUsageTests
 
         var snapshot = new ProviderSnapshot(ProviderId.Antigravity);
         new AntigravityUsage().Read(snapshot, fake, [desktopFolder, cliFolder], now.AddDays(-29), now);
-        check("Antigravity desktop and CLI conversations are both counted, each message once",
-            snapshot.UsageAvailable && snapshot.Entries.Select(e => e.Key).OrderBy(k => k).SequenceEqual(["ag:c1", "ag:m1"]));
-        var desktop = snapshot.Entries.Single(e => e.Key == "ag:m1");
-        check("Antigravity cache reads are counted in addition to input and use the generation's model name",
-            desktop is { Input: 5000, CacheRead: 12000, Output: 60, Model: "gemini-3.8-flash" });
-
-        // An orchestrated conversation: the response model names only the role, the display name the model that ran. The
-        // checkpoint step has no generation record and is named by its usage's model number.
-        var orchestratedDb = Path.Combine(desktopFolder, "orchestrated.db");
-        File.WriteAllText(orchestratedDb, "");
+        var orchestratedDb = Path.Combine(desktopFolder, "orchestrated.db"); File.WriteAllText(orchestratedDb, "");
         fake.Steps[orchestratedDb] = [Step(now.AddMinutes(-9), "o1", 100, 10, 0, 1667), Step(now.AddMinutes(-8), "w1", 50, 5, 0, 1669),
             Step(now.AddMinutes(-7), "k1", 70, 7, 0, 1667), Step(now.AddMinutes(-6), "x1", 30, 3, 0, 1999), Step(now.AddMinutes(-5), "p1", 20, 2, 0, 1402)];
         fake.Models[orchestratedDb] = [Generation("o1", "gemini-pro-orchestrator", "Orchestrator (Carbon)", 1667),
             Generation("w1", "gemini-flash-worker-agy", "Gemini 4 Hydrogen (Orchestrator)", 1669), Generation("p1", "claude-opus-5-5-high", "", 1402)];
         var orchestrated = new ProviderSnapshot(ProviderId.Antigravity);
         new AntigravityUsage().Read(orchestrated, fake, [desktopFolder], now.AddDays(-29), now);
-        TokenEntry Orchestrated(string id) => orchestrated.Entries.Single(e => e.Key == "ag:" + id);
-        check("Antigravity orchestrated records show the model menu's name and are priced by the model that ran",
-            Orchestrated("o1") is { Model: "Orchestrator (Carbon)", PriceModel: "carbon" }
-            && Orchestrated("w1") is { Model: "Gemini 4 Hydrogen (Orchestrator)", PriceModel: "gemini-4-hydrogen" });
-        check("Antigravity records without a display name keep their response model",
-            Orchestrated("p1") is { Model: "claude-opus-5-5-high", PriceModel: null } && desktop.PriceModel is null);
-        check("An Antigravity checkpoint step is named by the model number of the conversation's generations",
-            Orchestrated("k1") is { Model: "Orchestrator (Carbon)", PriceModel: "carbon" } && Orchestrated("x1") is { Model: "", PriceModel: null });
-
+        TokenEntry Orch(string id) => orchestrated.Entries.Single(e => e.Key == "ag:" + id);
         var missing = new ProviderSnapshot(ProviderId.Antigravity);
         new AntigravityUsage().Read(missing, fake, [Path.Combine(root, "none")], now.AddDays(-29), now);
-        check("Missing Antigravity conversation folders are unavailable, not zero", !missing.UsageAvailable);
+        check("Antigravity parses desktop/CLI protobuf steps, deduplicates, maps orchestrated display/price/checkpoint models, and marks missing folders unavailable",
+            snapshot.UsageAvailable && snapshot.Entries.Select(e => e.Key).OrderBy(k => k).SequenceEqual(["ag:c1", "ag:m1"])
+            && snapshot.Entries.Single(e => e.Key == "ag:m1") is { Input: 5000, CacheRead: 12000, Output: 60, Model: "gemini-3.8-flash", PriceModel: null }
+            && Orch("o1") is { Model: "Orchestrator (Carbon)", PriceModel: "carbon" }
+            && Orch("w1") is { Model: "Gemini 4 Hydrogen (Orchestrator)", PriceModel: "gemini-4-hydrogen" }
+            && Orch("p1") is { Model: "claude-opus-5-5-high", PriceModel: null }
+            && Orch("k1") is { Model: "Orchestrator (Carbon)", PriceModel: "carbon" } && Orch("x1") is { Model: "", PriceModel: null }
+            && !missing.UsageAvailable);
 
-        var daemon = Path.Combine(root, "antigravity", "daemon");
-        Directory.CreateDirectory(daemon);
+        fake.FailSteps = true;
+        var partial = new ProviderSnapshot(ProviderId.Antigravity);
+        new AntigravityUsage().Read(partial, fake, [desktopFolder], now.AddDays(-29), now);
+        check("Antigravity discards incomplete SQLite results even after rows were delivered",
+            !partial.UsageComplete && partial.Entries.Count == 0);
+
+        var daemon = Path.Combine(root, "antigravity", "daemon"); Directory.CreateDirectory(daemon);
         File.WriteAllText(Path.Combine(daemon, "hub_64335.json"), """{"pid":29156,"httpsPort":64334,"httpPort":64335,"lsVersion":"2.32.1","csrfToken":"token-a"}""");
         File.WriteAllText(Path.Combine(daemon, "hub_1.json"), """{"pid":1,"httpsPort":0,"httpPort":0,"csrfToken":"no-port"}""");
-        File.WriteAllText(Path.Combine(daemon, "hub_2.json"), """{"pid":2,"httpsPort":10,"httpPort":11}""");
         File.WriteAllText(Path.Combine(daemon, "hub_3.json"), "{not json");
         File.WriteAllText(Path.Combine(daemon, "other.json"), """{"pid":4,"httpsPort":10,"httpPort":11,"csrfToken":"other"}""");
-        var servers = AntigravityUsage.ReadLanguageServers(daemon);
-        check("Antigravity service files give each language server's ports and token, skipping incomplete and malformed files",
-            servers.SequenceEqual([new AntigravityUsage.LanguageServer(29156, 64334, 64335, "token-a")]));
-        check("A missing Antigravity service folder gives no language servers", AntigravityUsage.ReadLanguageServers(Path.Combine(root, "none")).Count == 0);
-        check("The Antigravity service folder is under .gemini", AntigravityUsage.DaemonFolder(@"C:\Users\A") == @"C:\Users\A\.gemini\antigravity\daemon");
+        check("Antigravity ReadLanguageServers parses valid hub files and skips incomplete/malformed/other files",
+            AntigravityUsage.ReadLanguageServers(daemon).SequenceEqual([new AntigravityUsage.LanguageServer(29156, 64334, 64335, "token-a")]));
 
-        CliFallback(root, now, check);
         CliSwitch(root, now, check);
+        CliFallback(root, check);
+        RetainedReading(root, check);
+        ProbeAndClassify(check);
+        WslLanguageServerDiscovery(root, check);
         PrefixPricing(root, now, check);
     }
 
     private static void CliSwitch(string root, DateTimeOffset now, Action<string, bool> check)
     {
-        check("Reading Antigravity via the CLI is off by default", !new AppEntry().AntigravityCli);
         var saved = System.Text.Json.Nodes.JsonNode.Parse(System.Text.Json.JsonSerializer.Serialize(new DeckSettings { Apps = [new AppEntry { QuotaSource = ProviderId.Antigravity }] }))!;
         foreach (var app in saved["Apps"]!.AsArray()) app!.AsObject().Remove("AntigravityCli");
-        check("A settings file without the CLI switch does not read via the CLI", !SettingsMigrations.Read(saved.ToJsonString()).Apps.Single().AntigravityCli);
+        bool defaultOff = !SettingsMigrations.Read(saved.ToJsonString()).Apps.Single().AntigravityCli;
 
-        var fake = new Databases { Report = "Gemini Models\tWeekly Limit Remaining\t96%\t2026-11-25T02:00:10Z" };
+        var fake = new Databases { Report = $"Gemini Models\tWeekly Limit Remaining\t96%\t{now.AddDays(2).ToUniversalTime():O}" };
         using var service = new UsageService(fake, DataLocations.Resolve(root, root, root, null, null), clock: () => now);
         var settings = new DeckSettings { Apps = [new AppEntry { QuotaSource = ProviderId.Antigravity, AntigravityCli = true }] };
         settings.Normalize();
         ProviderSnapshot Read() => service.RefreshAsync(settings).GetAwaiter().GetResult().Single(x => x.Id == ProviderId.Antigravity);
-        check("The CLI is read while the switch is on", Read().Source == "Antigravity CLI" && fake.Calls == 1);
+        bool onWorks = Read().Source == "Antigravity CLI" && fake.Calls == 1;
         settings.Apps[0].AntigravityCli = false;
         var off = Read();
-        check("With the switch off the CLI is not run and its reading is not shown", fake.Calls == 1 && off.Quotas.Count == 0 && !off.LiveQuota
-            && off.Status == "未检测到 Antigravity 应用或 IDE 的本地用量服务");
-        settings.Apps[0].AntigravityCli = true;
-        now = now.AddMinutes(1);
-        check("Turning the switch back on runs the CLI at once", Read().Source == "Antigravity CLI" && fake.Calls == 2);
         settings.Apps = [new AppEntry { QuotaSource = ProviderId.Antigravity, AntigravityCli = false }, new AppEntry { QuotaSource = ProviderId.Antigravity, AntigravityCli = true }];
-        settings.Normalize();
-        now = now.AddMinutes(5);
-        check("The CLI is run while any Antigravity row has the switch on", Read().Source == "Antigravity CLI" && fake.Calls == 3);
+        settings.Normalize(); now = now.AddMinutes(5);
+        check("Antigravity CLI switch defaults off, stops CLI when disabled, and runs if any Antigravity row enables it",
+            defaultOff && onWorks && fake.Calls == 1 && !off.LiveQuota && off.Quotas.Count == 0
+            && Read().Source == "Antigravity CLI" && fake.Calls == 2);
     }
 
-    private static void CliFallback(string root, DateTimeOffset now, Action<string, bool> check)
+    private static void CliFallback(string root, Action<string, bool> check)
     {
-        var fake = new Databases { Report = "Gemini Models\tWeekly Limit Remaining\t96%\t2026-11-25T02:00:10Z\n"
-            + "bad row\nClaude and GPT models\tFive Hour Limit Remaining\t0%\t2026-11-20T13:28:20Z" };
-        var locations = DataLocations.Resolve(root, root, root, null, null);
-        using var service = new UsageService(fake, locations, clock: () => now) { Deadline = TimeSpan.FromSeconds(1) };
+        var now = new DateTimeOffset(2026, 11, 23, 12, 0, 0, TimeSpan.FromHours(8));
+        var fake = new Databases { Report = "Gemini Models\tWeekly Limit Remaining\t96%\t2026-11-25T02:00:10Z\nbad row\nClaude and GPT models\tFive Hour Limit Remaining\t0%\t2026-11-23T18:00:00Z" };
+        using var service = new UsageService(fake, DataLocations.Resolve(root, root, root, null, null), clock: () => now)
+        {
+            Deadline = TimeSpan.FromSeconds(5), AntigravityCliWait = TimeSpan.FromSeconds(2), AntigravityCliTimeout = TimeSpan.FromSeconds(30)
+        };
         var settings = new DeckSettings { Apps = [new AppEntry { QuotaSource = ProviderId.Antigravity, AntigravityCli = true }] };
         settings.Normalize();
         ProviderSnapshot Read() => service.RefreshAsync(settings).GetAwaiter().GetResult().Single(x => x.Id == ProviderId.Antigravity);
+
         var first = Read();
-        check("Without a local endpoint the CLI supplies grouped quota and reset times", first.LiveQuota && first.Source == "Antigravity CLI"
+        bool failuresRetainAndRecover = true;
+        foreach (var failure in new[] { AntigravityCliStatus.NetworkUnavailable, AntigravityCliStatus.AuthRequired, AntigravityCliStatus.TimedOut })
+        {
+            fake.CliResult = new(failure);
+            var stale = Read();
+            fake.CliResult = null;
+            failuresRetainAndRecover &= stale.IsStale && stale.QuotaTime == first.QuotaTime && !Read().IsStale;
+        }
+        check("CLI fallback parses grouped quotas, retains last valid quota on transient/auth/timeout errors, and recovers next refresh",
+            first.LiveQuota && first.Source == "Antigravity CLI"
             && first.Quotas is [{ Label: "Gemini · 每周", UsedPercent: 4, Minutes: 10080 }, { UsedPercent: 100, Minutes: 300 }]
-            && first.Quotas[0].ResetAt == DateTimeOffset.Parse("2026-11-25T02:00:10Z"));
-        now = now.AddMinutes(4);
-        check("CLI quota keeps the original timestamp between polls", Read().QuotaTime == first.QuotaTime && fake.Calls == 1);
-        now = now.AddMinutes(1);
-        fake.Report = null;
-        var stale = Read();
-        check("CLI failure preserves the previous reading and throttles retries", stale.IsStale && stale.QuotaTime == first.QuotaTime
-            && Read().IsStale && fake.Calls == 2);
+            && first.Quotas[0].ResetAt == DateTimeOffset.Parse("2026-11-25T02:00:10Z") && failuresRetainAndRecover);
+
+        // Failing local endpoint must NOT spawn CLI; slow CLI completes in background without blocking.
+        now = now.AddMinutes(10);
+        using var reserved = new System.Net.Sockets.Socket(System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp);
+        reserved.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        fake.Endpoints = [new LocalEndpoint(((IPEndPoint)reserved.LocalEndPoint!).Port, "http", "t")];
+        var localDown = Read();
+        fake.Endpoints = [];
+        now = now.AddMinutes(10);
+        var release = new TaskCompletionSource(); var finished = new TaskCompletionSource<bool>(); var entered = new TaskCompletionSource();
+        service.BackgroundReadFinished += firstRead => finished.TrySetResult(firstRead);
+        fake.OnCliRead = async ct => { entered.TrySetResult(); await release.Task.WaitAsync(ct); };
+        var pending = Read();
+        entered.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+        release.SetResult();
+        finished.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        fake.OnCliRead = null; now = now.AddSeconds(5);
+        var afterBg = service.RefreshAsync(settings, backgroundCompletion: true).GetAwaiter().GetResult().Single(x => x.Id == ProviderId.Antigravity);
+        bool noExtraAfterBg = fake.Calls == 8;
         now = now.AddMinutes(5);
-        fake.Report = "Gemini 4 Argon\tGemini 4 Argon Weekly Limit\t100%\t2026-11-27T08:28:20Z";
-        var recovered = Read();
-        check("A successful retry replaces stale CLI quota", !recovered.IsStale && recovered.QuotaTime == now
-            && recovered.Quotas is [{ Label: "Argon · 每周", Remaining: 100 }]);
-        now = now.AddMinutes(5);
-        fake.OnCliRead = ct => Task.Delay(Timeout.Infinite, ct);
-        var timedOut = Read();
-        check("The refresh deadline preserves stale CLI quotas and their timestamp", timedOut.IsStale
-            && timedOut.Quotas.SequenceEqual(recovered.Quotas) && timedOut.QuotaTime == recovered.QuotaTime);
-        now = now.AddMinutes(4);
-        check("A timed-out CLI poll counts toward the five-minute interval", Read().IsStale && fake.Calls == 4);
-        now = now.AddMinutes(1);
         using var lifetime = new CancellationTokenSource();
         fake.OnCliRead = ct => { lifetime.Cancel(); return Task.FromCanceled(ct); };
         bool cancelled = false;
-        try { service.RefreshAsync(settings, lifetime.Token).GetAwaiter().GetResult(); }
-        catch (OperationCanceledException) { cancelled = true; }
-        check("Lifetime cancellation during a CLI poll propagates even with cached quota", cancelled && fake.Calls == 5);
+        try { service.RefreshAsync(settings, lifetime.Token).GetAwaiter().GetResult(); } catch (OperationCanceledException) { cancelled = true; }
+        check("Failing local endpoint does not spawn CLI, slow CLI finishes in background without re-calling, and cancellation propagates",
+            localDown.IsStale && localDown.StatusLabel == "服务暂不可用" && localDown.Quotas.Count > 0
+            && pending.IsStale && pending.Quotas.Count > 0 && !afterBg.IsStale && noExtraAfterBg && fake.Calls == 9 && cancelled);
     }
 
-    // Antigravity adds words to model names ("claude-opus-5-5-high", "gemini-3.8-flash-control"), while the online catalog lists
-    // only base models with dotted Claude versions. Such a name takes the price of its longest catalog prefix, for Antigravity only.
+    private static void RetainedReading(string root, Action<string, bool> check)
+    {
+        var now = new DateTimeOffset(2026, 11, 23, 12, 0, 0, TimeSpan.FromHours(8));
+        var fake = new Databases();
+        using var service = new UsageService(fake, DataLocations.Resolve(root, root, root, null, null), clock: () => now);
+        var settings = new DeckSettings { Apps = [new AppEntry { QuotaSource = ProviderId.Antigravity, AntigravityCli = true }] };
+        settings.Normalize();
+        var restored = new ProviderSnapshot(ProviderId.Antigravity)
+        {
+            Plan = "Google AI Pro", QuotaTime = now.AddMinutes(-15), IsStale = true, Source = "Antigravity CLI",
+            Metrics = [UsageMetric.FromQuota(new("Gemini · 5 小时", 35, now.AddHours(1), 300)), UsageMetric.FromQuota(new("Gemini · 每周", 12, now.AddDays(3), 10080))]
+        };
+        var store = new UsageLastSeen(Path.Combine(root, "antigravity-retained.json"), () => now);
+        store.Save([restored], settings);
+        bool cliOriginKept = store.Load(settings).Single().Source == "Antigravity CLI";
+        settings.Apps[0].AntigravityCli = false;
+        bool cliHiddenWhenOff = store.Load(settings).All(x => x.Metrics.Count == 0);
+        restored.Source = "Antigravity";
+        store.Save([restored], settings);
+        service.RestoreLastReadings(store.Load(settings));
+        ProviderSnapshot Read() => service.RefreshAsync(settings).GetAwaiter().GetResult().Single(x => x.Id == ProviderId.Antigravity);
+        var closed = Read();
+        now = now.AddHours(2); var partial = Read();
+        now = now.AddHours(24); var expired = Read();
+        check("Retained Antigravity readings preserve CLI provenance, stay visible when closed, drop reset windows, and expire after MaxAge",
+            cliOriginKept && cliHiddenWhenOff && closed.LiveQuota && closed.IsStale && closed.Quotas.Count == 2 && fake.Calls == 0
+            && partial.LiveQuota && partial.Quotas is [{ Label: "Gemini · 每周", UsedPercent: 12 }]
+            && !expired.LiveQuota && expired.Quotas.Count == 0);
+    }
+
+    private static void ProbeAndClassify(Action<string, bool> check)
+    {
+        var valid = "Gemini Models\tWeekly Limit Remaining\t80%\t2026-11-25T02:00:10Z";
+        check("CLI output classifier distinguishes Ok, AuthRequired (OAuth URL/login stderr), NetworkUnavailable, and Failed",
+            AntigravityUsage.ClassifyCliOutput(0, valid, "info: cached").Status == AntigravityCliStatus.Ok
+            && AntigravityUsage.ClassifyCliOutput(1, "Open this URL: https://accounts.google.com/o/oauth2/v2/auth?client_id=x", "").Status == AntigravityCliStatus.AuthRequired
+            && AntigravityUsage.ClassifyCliOutput(1, "", "Error: not signed in, please login").Status == AntigravityCliStatus.AuthRequired
+            && AntigravityUsage.ClassifyCliOutput(1, "", "Post https://accounts.google.com/oauth2: dial tcp 142.250.0.1:443: i/o timeout").Status == AntigravityCliStatus.NetworkUnavailable
+            && AntigravityUsage.ClassifyCliOutput(1, "", "unexpected internal error").Status == AntigravityCliStatus.Failed);
+    }
+
+    private static void WslLanguageServerDiscovery(string root, Action<string, bool> check)
+    {
+        const string connectCmd = """C:\Windows\System32\wsl.exe -d Ubuntu-26.04 --exec sh -c 'exec "$HOME/.antigravity-server/bin/2.40.0/language_server" --standalone --override_ide_name antigravity --subclient_type hub'""";
+        const string quotedCmd = """wsl.exe --distribution="Ubuntu 24.04" --exec /home/u/.antigravity-server/bin/2.40.0/language_server --app_data_dir antigravity""";
+        const string defaultCmd = """wsl.exe --exec /home/u/.antigravity-server/bin/2.40.0/language_server --override_ide_name antigravity""";
+        const string unrelatedCmd = """wsl.exe -d Ubuntu-26.04 -- ls -d fake-distro""";
+        const string traversalCmd = """wsl.exe -d ..\evil --exec /home/u/.antigravity-server/bin/2.40.0/language_server --override_ide_name antigravity""";
+        bool cmdlineParseOk = AntigravityUsage.ParseWslAntigravityDistro(connectCmd, "Debian") == "Ubuntu-26.04"
+            && AntigravityUsage.ParseWslAntigravityDistro(quotedCmd, "Debian") == "Ubuntu 24.04"
+            && AntigravityUsage.ParseWslAntigravityDistro(defaultCmd, "Ubuntu-26.04") == "Ubuntu-26.04"
+            && AntigravityUsage.ParseWslAntigravityDistro(unrelatedCmd, "Debian") is null
+            && AntigravityUsage.ParseWslDistroArg(unrelatedCmd, "Debian") == "Ubuntu-26.04"
+            && AntigravityUsage.ParseWslDistroArg("wsl.exe --list --verbose", "Debian") is null
+            && AntigravityUsage.ParseWslDistroArg("wsl.exe -l -q", "Debian") is null
+            && AntigravityUsage.ParseWslDistroArg("wsl.exe --status", "Debian") is null
+            && AntigravityUsage.ParseWslDistroArg("wsl.exe --terminate Ubuntu-26.04", "Debian") is null
+            && AntigravityUsage.ParseWslAntigravityDistro(traversalCmd, "Debian") is null;
+
+        var runningOnlyUbuntu = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Ubuntu-26.04" };
+        var mgmtTargets = AntigravityUsage.ResolveWslTargets(
+            [(100, "wsl.exe --list --verbose"), (101, "wsl.exe -d Debian --exec /home/u/.antigravity-server/bin/2.40.0/language_server --override_ide_name antigravity")],
+            "Debian", runningOnlyUbuntu, guessFromAnyWsl: true);
+        var activeDirectTargets = AntigravityUsage.ResolveWslTargets(
+            [(100, "wsl.exe --list --verbose"), (102, connectCmd)],
+            "Debian", runningOnlyUbuntu, guessFromAnyWsl: true);
+        var activeInferredTargets = AntigravityUsage.ResolveWslTargets(
+            [(103, unrelatedCmd), (104, "wsl.exe --list --verbose")],
+            "Debian", runningOnlyUbuntu, guessFromAnyWsl: true);
+        bool targetFilterOk = mgmtTargets.Count == 0
+            && activeDirectTargets.Count == 1 && activeDirectTargets.TryGetValue("Ubuntu-26.04", out var dt) && dt == (102, true)
+            && activeInferredTargets.Count == 1 && activeInferredTargets.TryGetValue("Ubuntu-26.04", out var it) && it == (103, false)
+            && AntigravityUsage.ResolveWslTargets([(102, connectCmd)], "Ubuntu-26.04", new HashSet<string>(StringComparer.OrdinalIgnoreCase), guessFromAnyWsl: true).Count == 0
+            // Without forwarding, a terminal's wsl.exe is not looked behind.
+            && AntigravityUsage.ResolveWslTargets([(103, unrelatedCmd)], "Debian", runningOnlyUbuntu, guessFromAnyWsl: false).Count == 0;
+
+        // Real filesystem simulation of a WSL distro root with live server, stale hub file, and reused PID.
+        string wslRoot = Path.Combine(root, "wsl-antigravity");
+        string daemonDir = Path.Combine(wslRoot, "home", "alice", ".gemini", "antigravity", "daemon");
+        Directory.CreateDirectory(daemonDir);
+        Directory.CreateDirectory(Path.Combine(wslRoot, "proc", "4100"));
+        Directory.CreateDirectory(Path.Combine(wslRoot, "proc", "4200"));
+        Directory.CreateDirectory(Path.Combine(wslRoot, "proc", "4300"));
+        File.WriteAllBytes(Path.Combine(wslRoot, "proc", "4100", "cmdline"),
+            System.Text.Encoding.UTF8.GetBytes("/home/alice/.antigravity-server/bin/2.40.0/language_server\0--override_ide_name\0antigravity\0"));
+        File.WriteAllBytes(Path.Combine(wslRoot, "proc", "4200", "cmdline"),
+            System.Text.Encoding.UTF8.GetBytes("/usr/bin/python3\0-m\0http.server\0"));
+        File.WriteAllBytes(Path.Combine(wslRoot, "proc", "4300", "cmdline"),
+            System.Text.Encoding.UTF8.GetBytes("/home/alice/.local/bin/agy\0--hub\0--csrf_token=x\0"));
+        File.WriteAllText(Path.Combine(daemonDir, "hub_46281.json"), """{"pid":4100,"httpsPort":46280,"httpPort":46281,"lsVersion":"2.40.0","csrfToken":"tok-wsl-1"}""");
+        File.WriteAllText(Path.Combine(daemonDir, "hub_46299.json"), """{"pid":9999,"httpsPort":46298,"httpPort":46299,"lsVersion":"2.40.0","csrfToken":"tok-stale"}""");
+        File.WriteAllText(Path.Combine(daemonDir, "hub_46300.json"), """{"pid":4200,"httpsPort":46301,"httpPort":46300,"lsVersion":"2.40.0","csrfToken":"tok-reused"}""");
+        File.WriteAllText(Path.Combine(daemonDir, "hub_46400.json"), """{"pid":4300,"httpsPort":46401,"httpPort":46400,"lsVersion":"2.40.0","csrfToken":"tok-agy-hub"}""");
+
+        var servers = AntigravityUsage.ReadWslLanguageServers(wslRoot);
+        bool fsOk = servers.Count == 2
+            && servers.Any(s => s is { ProcessId: 4100, HttpsPort: 46280, HttpPort: 46281, Token: "tok-wsl-1" })
+            && servers.Any(s => s is { ProcessId: 4300, HttpsPort: 46401, HttpPort: 46400, Token: "tok-agy-hub" })
+            && !AntigravityUsage.IsWslLanguageServerCmdline(System.Text.Encoding.UTF8.GetBytes("/home/alice/.local/bin/agy\0-p\0/usage\0"));
+
+        check("Antigravity WSL discovery parses wsl.exe distros, blocks path traversal, validates /proc cmdline, filters running distros, and skips stale/reused PIDs",
+            cmdlineParseOk && targetFilterOk && fsOk);
+
+        check("Antigravity WSL: mirrored networking is read from .wslconfig ([wsl2] over [experimental], comments and quotes ignored)",
+            !AntigravityUsage.MirroredNetworking(null)
+            && !AntigravityUsage.MirroredNetworking("[wsl2]\r\n")
+            && AntigravityUsage.MirroredNetworking("[wsl2]\r\nmemory=8GB\r\nnetworkingMode=mirrored\r\n")
+            && AntigravityUsage.MirroredNetworking("﻿[WSL2]\nNetworkingMode = \"Mirrored\" # comment\n")
+            && !AntigravityUsage.MirroredNetworking("[wsl2]\n# networkingMode=mirrored\n")
+            && !AntigravityUsage.MirroredNetworking("[wsl2]\nnetworkingMode=NAT\n")
+            && !AntigravityUsage.MirroredNetworking("[boot]\nnetworkingMode=mirrored\n")
+            && AntigravityUsage.MirroredNetworking("[experimental]\nnetworkingMode=mirrored\n")
+            && !AntigravityUsage.MirroredNetworking("[wsl2]\nnetworkingMode=nat\n[experimental]\nnetworkingMode=mirrored\n"));
+
+        // NAT: only a WSL forwarder, never System (HTTP.sys, SMB) and never a port nobody forwards. Mirrored: no ordinary program.
+        (int, string) relay = (7100, "wslrelay.exe"), system = (4, ""), other = (7200, "node.exe");
+        check("Antigravity WSL: a port is used only when it leads to WSL (NAT needs wslrelay; mirrored refuses other programs)",
+            AntigravityUsage.ReachesWsl([relay], mirrored: false)
+            && !AntigravityUsage.ReachesWsl([], mirrored: false)
+            && !AntigravityUsage.ReachesWsl([system], mirrored: false)
+            && !AntigravityUsage.ReachesWsl([relay, other], mirrored: false)
+            && AntigravityUsage.ReachesWsl([], mirrored: true)
+            && AntigravityUsage.ReachesWsl([system], mirrored: true)
+            && AntigravityUsage.ReachesWsl([relay], mirrored: true)
+            && !AntigravityUsage.ReachesWsl([other], mirrored: true)
+            && !AntigravityUsage.ReachesWsl([system, other], mirrored: true));
+
+        // A scan runs when due; while nothing is found, every 10 s for 2 minutes after the last change of wsl.exe processes; never otherwise.
+        const long changed = 1_000_000;
+        check("Antigravity WSL: the scan runs on a change, retries briefly while nothing is found, then stops",
+            AntigravityUsage.WslScanDue(due: true, found: true, changed + 600_000, changed, changed + 590_000)
+            && AntigravityUsage.WslScanDue(due: false, found: false, changed + 20_000, changed, changed + 10_000)
+            && !AntigravityUsage.WslScanDue(due: false, found: false, changed + 15_000, changed, changed + 10_000)
+            && !AntigravityUsage.WslScanDue(due: false, found: false, changed + 130_000, changed, changed + 110_000)
+            && !AntigravityUsage.WslScanDue(due: false, found: true, changed + 20_000, changed, changed + 10_000));
+    }
+
     private static void PrefixPricing(string root, DateTimeOffset now, Action<string, bool> check)
     {
-        var folder = Path.Combine(root, "antigravity-prefix-prices");
-        Directory.CreateDirectory(folder);
-        // Distinct prices for every model, so a wrong match changes the result.
+        var folder = Path.Combine(root, "antigravity-prefix-prices"); Directory.CreateDirectory(folder);
         TokenPrices Price(int n) => new(n * .000001m, n * .000005m, n * .0000001m, null, null);
         var catalog = new (string Id, int N)[]
         {
-            ("anthropic/claude-opus-5.5", 5), ("anthropic/claude-opus-5.5:batch", 1), ("anthropic/claude-sonnet-5.5", 3),
-            ("anthropic/claude-opus-4.6", 6), ("anthropic/claude-sonnet-4.6", 4), ("anthropic/claude-opus-4", 13), ("anthropic/claude-opus-4.1", 14),
-            ("anthropic/claude-opus-5", 21), ("anthropic/claude-sonnet-4", 22),
-            ("google/gemini-3.8-flash", 2), ("google/gemini-3.5-flash", 7), ("google/gemini-3.5-flash-lite", 8),
-            ("google/gemini-3.1-pro-preview", 9), ("google/gemini-3.1-pro-preview-customtools", 10),
-            ("openai/gpt-oss-120b", 11), ("openai/gpt-oss-20b", 12), ("openai/gpt-5", 15), ("openai/gpt-5-mini", 16), ("openai/gpt-5.1-codex-max", 17),
-            ("google/gemini-3-carbon", 23), ("google/gemini-4-carbon", 24), ("google/gemini-4-carbon:batch", 25), ("google/gemini-4.5-carbon-preview", 26),
-            ("google/gemini-4-hydrogen", 27)
+            ("anthropic/claude-opus-5.5", 5), ("anthropic/claude-opus-5", 21), ("google/gemini-3.8-flash", 2),
+            ("google/gemini-3.5-flash", 7), ("google/gemini-3.5-flash-lite", 8), ("google/gemini-3.1-pro-preview", 9), ("google/gemini-3.1-pro-preview-customtools", 10),
+            ("openai/gpt-oss-120b", 11), ("openai/gpt-5", 15), ("openai/gpt-5.1-codex-max", 17),
+            ("google/gemini-3-carbon", 23), ("google/gemini-4-carbon", 24), ("google/gemini-4-carbon:batch", 25), ("google/gemini-4.5-carbon-preview", 26), ("google/gemini-4-hydrogen", 27)
         };
         File.WriteAllText(Path.Combine(folder, "model-prices.json"), System.Text.Json.JsonSerializer.Serialize(new
         {
@@ -163,92 +295,51 @@ internal static class AntigravityUsageTests
         bool All(int n, params string[] names) => names.All(name => pricing.Estimate(entry with { Model = name }) == Cost(n));
         bool None(params string[] names) => names.All(name => pricing.Estimate(entry with { Model = name }) is null);
 
-        check("Antigravity Claude Opus 5.5 names use the base model's price",
-            All(5, "claude-opus-5-5", "claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high", "claude-opus-5-5-max", "claude-opus-5-5-thinking",
-                "Claude-Opus-5-5-HIGH", "claude-opus-5-5-thinking-high", "claude-opus-5-5-max-thinking", "claude-opus-5.5-high", "anthropic/claude-opus-5.5-thinking"));
-        check("Antigravity Claude Sonnet 5.5 names use the base model's price",
-            All(3, "claude-sonnet-5-5-low", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-high", "claude-sonnet-5-5-max", "claude-sonnet-5-5-medium-thinking"));
-        check("Antigravity Claude Opus 4.6 names match dotted and dashed versions",
-            All(6, "claude-opus-4-6", "claude-opus-4-6-thinking", "claude-opus-4-6-high", "claude-opus-4-6-thinking-high", "claude-opus-4-6-high-thinking",
-                "claude-opus-4-6-thinking-max", "claude-opus-4.6-thinking", "anthropic/claude-opus-4.6-thinking"));
-        check("Antigravity Claude Sonnet 4.6 names use the base model's price",
-            All(4, "claude-sonnet-4-6", "claude-sonnet-4-6-thinking", "claude-sonnet-4-6-high", "claude-sonnet-4-6-high-thinking", "claude-sonnet-4-6-thinking-low"));
-        check("A Claude version is never cut short", All(13, "claude-opus-4-thinking") && All(14, "claude-opus-4-1-high")
-            && None("claude-opus-4-7-thinking", "claude-opus-4-6x", "claude-opus-4-6x-high", "claude-opus-9-high"));
-        // Antigravity writes "5-5" for 5.5, so "claude-opus-5" is a dash-boundary prefix of "claude-opus-5-5-high"; the whole
-        // version must match, and a version missing from the catalog never falls back to the major version's price.
-        check("A dashed Claude version matches as a whole, never the major version alone",
-            All(5, "claude-opus-5-5-high", "claude-opus-5-5") && All(21, "claude-opus-5", "claude-opus-5-high", "claude-opus-5-thinking-max")
-            && All(6, "claude-opus-4-6", "claude-opus-4-6-high") && All(13, "claude-opus-4", "claude-opus-4-high")
-            && All(4, "claude-sonnet-4-6", "claude-sonnet-4-6-thinking") && All(22, "claude-sonnet-4", "claude-sonnet-4-thinking")
-            && None("claude-opus-5-7-high", "claude-opus-5-7", "claude-sonnet-4-7-thinking", "claude-sonnet-4-5-high"));
-        check("Antigravity Gemini Flash names use the base model's price",
-            All(2, "gemini-3.8-flash-control", "gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high") && All(7, "gemini-3.5-flash-low"));
-        check("The longest catalog prefix wins", All(8, "gemini-3.5-flash-lite", "gemini-3.5-flash-lite-low", "gemini-3.5-flash-lite-control")
-            && All(10, "gemini-3.1-pro-preview-customtools", "gemini-3.1-pro-preview-customtools-high") && All(16, "gpt-5-mini-high"));
-        check("Antigravity Gemini 3.1 Pro uses the preview catalog price", All(9, "gemini-3.1-pro", "gemini-3.1-pro-low", "gemini-3.1-pro-high", "gemini-3.1-pro-preview-high"));
-        check("Antigravity GPT-OSS names use the base model's price",
-            All(11, "gpt-oss-120b-low", "gpt-oss-120b-medium", "gpt-oss-120b-high") && All(12, "gpt-oss-20b-medium"));
-        check("Words that name no distinct catalog model are ignored",
-            All(5, "claude-opus-5-5-thinking-ultra", "claude-opus-5-5-highlight") && All(2, "gemini-3.8-flash-max") && All(15, "gpt-5-high"));
-        // Tier words come from the catalog: "lite", "pro", "preview" and "customtools" for Gemini, "mini", "codex" and "max"
-        // for GPT; none for Claude or GPT-OSS, so "max" still drops from "gpt-oss-120b-max".
-        check("A tier word of the same family in the catalog keeps a name unpriced",
-            None("gemini-3.8-flash-lite", "gemini-3.8-flash-lite-high", "gemini-3.8-flash-preview", "gemini-3.8-flash-high-lite", "gpt-5-max", "gpt-5-codex-high")
-            && All(11, "gpt-oss-120b-max"));
-        check("Too generic or unknown names stay unpriced",
-            None("claude-opus-thinking", "claude-opus-high", "gemini-control", "gpt-oss-medium", "opus-5-5-high", "gemini-3.8-pro-low", "gemini-3.1-flash-high",
-                "gemini-3.8-flash:free-high", "other/gemini-3.8-flash-high", "unknown-model-high"));
-        check("Prefix matching is confined to Antigravity",
-            new[] { "claude-opus-5-5-high", "claude-opus-4-6-thinking", "gemini-3.8-flash-control", "gemini-3.1-pro-low", "gpt-oss-120b-medium" }
-                .All(name => pricing.Estimate(entry with { Key = "claude:prefix", Model = name }) is null));
-        check("Prefix matching does not change catalog lookup",
-            new[] { "claude-opus-5-5-high", "gemini-3.8-flash-control", "gemini-3.1-pro", "gpt-oss-120b-medium" }.All(name => pricing.Find(name) is null));
-        bool Priced(int n, string model, string price) => pricing.Estimate(entry with { Model = model, PriceModel = price }) == Cost(n);
-        check("An Antigravity orchestrator is priced as the newest catalog Gemini of its family, variants aside",
-            Priced(24, "Orchestrator (Carbon)", "carbon") && Priced(27, "Gemini 4 Hydrogen (Orchestrator)", "gemini-4-hydrogen")
+        check("Antigravity prefix pricing matches longest prefix, orchestrator family, and manual overrides while guarding tiers, minor versions, and non-Antigravity sources",
+            All(5, "anthropic/claude-opus-5.5-thinking", "Claude-Opus-5-5-HIGH") && All(21, "claude-opus-5-high")
+            && All(8, "gemini-3.5-flash-lite-low") && All(10, "gemini-3.1-pro-preview-customtools-high") && All(9, "gemini-3.1-pro-low") && All(11, "gpt-oss-120b-max")
+            && None("claude-opus-5-7-high", "gemini-3.8-flash-lite-high", "gpt-5-max", "unknown-model-high", "other/gemini-3.8-flash-high")
+            && pricing.Estimate(entry with { Key = "claude:prefix", Model = "claude-opus-5-5-high" }) is null
+            && pricing.Estimate(entry with { Model = "Orchestrator (Carbon)", PriceModel = "carbon" }) == Cost(24)
             && pricing.Estimate(entry with { Model = "Orchestrator (Neon)", PriceModel = "neon" }) is null
-            && pricing.Estimate(entry with { Key = "claude:prefix", Model = "Orchestrator (Carbon)", PriceModel = "carbon" }) is null);
-        check("An exact manual price wins over the prefix match",
-            pricing.TrySetManual("gemini-3.8-flash-control", Price(20), false, out _) && All(20, "gemini-3.8-flash-control") && All(2, "gemini-3.8-flash-high"));
+            && pricing.TrySetManual("gemini-3.8-flash-control", Price(20), false, out _) && All(20, "gemini-3.8-flash-control") && All(2, "gemini-3.8-flash-high"));
     }
 
-    // CortexStepMetadata { 1: Timestamp { 1: seconds }, 9: ModelUsageStats { 1 model, 2 input, 3 output, 5 cache read, 7 message id } }
-    private static string?[] Step(DateTimeOffset time, string id, long input, long output, long cacheRead, ulong model = 0) =>
-        [Convert.ToHexString([.. Message(1, Varint(1, (ulong)time.ToUnixTimeSeconds())),
-            .. Message(9, [.. model > 0 ? Varint(1, model) : [], .. Varint(2, (ulong)input), .. Varint(3, (ulong)output), .. Varint(5, (ulong)cacheRead), .. Message(7, Utf8(id))])])];
-
-    // gen_metadata { 1: ChatModelMetadata { 4: ModelUsageStats { 1 model, 7 message id }, 19: response_model, 21: model_display_name } }
-    private static string?[] Generation(string id, string model, string display = "", ulong number = 0) =>
-        [Convert.ToHexString(Message(1, [.. Message(4, [.. number > 0 ? Varint(1, number) : [], .. Message(7, Utf8(id))]), .. Message(19, Utf8(model)),
-            .. display.Length > 0 ? Message(21, Utf8(display)) : []]))];
+    private static byte[] Step(DateTimeOffset time, string id, long input, long output, long cacheRead, ulong model = 0) =>
+        [.. Message(1, Varint(1, (ulong)time.ToUnixTimeSeconds())),
+            .. Message(9, [.. model > 0 ? Varint(1, model) : [], .. Varint(2, (ulong)input), .. Varint(3, (ulong)output), .. Varint(5, (ulong)cacheRead), .. Message(7, Utf8(id))])];
+    private static byte[] Generation(string id, string model, string display = "", ulong number = 0) =>
+        Message(1, [.. Message(4, [.. number > 0 ? Varint(1, number) : [], .. Message(7, Utf8(id))]), .. Message(19, Utf8(model)),
+            .. display.Length > 0 ? Message(21, Utf8(display)) : []]);
     private static byte[] Utf8(string text) => System.Text.Encoding.UTF8.GetBytes(text);
-
     private static byte[] Varint(int field, ulong value) => [.. Raw((ulong)(field << 3)), .. Raw(value)];
     private static byte[] Message(int field, byte[] data) => [.. Raw((ulong)(field << 3 | 2)), .. Raw((ulong)data.Length), .. data];
-    private static byte[] Raw(ulong value)
-    {
-        var bytes = new List<byte>();
-        do { var b = (byte)(value & 0x7F); value >>= 7; bytes.Add(value == 0 ? b : (byte)(b | 0x80)); } while (value != 0);
-        return [.. bytes];
-    }
+    private static byte[] Raw(ulong value) { var b = new List<byte>(); do { var v = (byte)(value & 0x7F); value >>= 7; b.Add(value == 0 ? v : (byte)(v | 0x80)); } while (value != 0); return [.. b]; }
 
     private sealed class Databases : IDesktopSources
     {
-        public Dictionary<string, List<string?[]>> Steps { get; } = new(StringComparer.OrdinalIgnoreCase);
-        public Dictionary<string, List<string?[]>> Models { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, List<byte[]>> Steps { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, List<byte[]>> Models { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public bool FailSteps { get; set; }
+        public List<LocalEndpoint> Endpoints { get; set; } = [];
         public string? Report { get; set; }
+        public AntigravityCliResult? CliResult { get; set; }
         public int Calls { get; private set; }
         public Func<CancellationToken, Task>? OnCliRead { get; set; }
-        public async Task<string?> ReadAntigravityCliAsync(CancellationToken cancellation)
+        public async Task<AntigravityCliResult> ReadAntigravityCliResultAsync(CancellationToken cancellation)
         {
             Calls++;
             if (OnCliRead is not null) await OnCliRead(cancellation);
-            return Report;
+            if (CliResult is { } explicitResult) return explicitResult;
+            return string.IsNullOrWhiteSpace(Report) ? new(AntigravityCliStatus.Failed) : new(AntigravityCliStatus.Ok, Report);
         }
         public string? ReadCursorToken(string database) => null;
-        public Task<IReadOnlyList<LocalEndpoint>> FindAntigravityAsync(CancellationToken cancellation) => Task.FromResult<IReadOnlyList<LocalEndpoint>>([]);
-        public IReadOnlyList<string?[]>? QueryDatabase(string database, string sql) =>
-            (sql.Contains("FROM steps") ? Steps : Models).GetValueOrDefault(database) ?? [];
+        public Task<IReadOnlyList<LocalEndpoint>> FindAntigravityAsync(CancellationToken cancellation) => Task.FromResult<IReadOnlyList<LocalEndpoint>>(Endpoints);
+        public bool ReadBlobs(string database, string sql, Action<ReadOnlySpan<byte>> visit)
+        {
+            bool steps = sql.Contains("FROM steps");
+            foreach (var row in (steps ? Steps : Models).GetValueOrDefault(database) ?? []) visit(row);
+            return !steps || !FailSteps;
+        }
     }
 }

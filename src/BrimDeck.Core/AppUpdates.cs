@@ -27,6 +27,9 @@ public sealed class UpdateCheckException(HttpStatusCode status, TimeSpan? retryA
     public TimeSpan? RetryAfter { get; } = retryAfter;
 }
 
+// The downloaded package could not be written (a full disk, a folder that cannot be written); the connection was not at fault.
+public sealed class UpdateWriteException(Exception inner) : Exception("The update package could not be written.", inner);
+
 // When automatic checks run. The first comes 90 seconds after startup unless the last successful check is less than
 // 6 hours old; then every 6 hours. A failed check is retried after 15 minutes, 1 hour, then every 4 hours, and never
 // before the server's Retry-After time.
@@ -268,6 +271,7 @@ public sealed class AppUpdates
             Progress = 100; Stage = AppUpdateStage.Ready;
         }
         catch (OperationCanceledException) when (download.IsCancellationRequested) { Stage = AppUpdateStage.Available; }
+        catch (UpdateWriteException) { Stage = AppUpdateStage.Available; Error = Loc.T("无法保存更新包，请检查磁盘空间后重试。", "The update package could not be saved. Check the free disk space and try again."); }
         catch (Exception) { Stage = AppUpdateStage.Available; Error = Loc.T("更新包下载或校验失败，请重试。", "The update package could not be downloaded or verified. Try again."); }
         finally { _download = null; Notify(); }
     }

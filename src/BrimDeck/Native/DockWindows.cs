@@ -351,6 +351,59 @@ internal static class DockWindows
         return SetForegroundWindow(handle);
     }
 
+    // The window in front has the keyboard now, for NumKeys and the badges' seen-marking.
+    public static IntPtr ForegroundWindow() => GetForegroundWindow();
+
+    // Whether the window in front belongs to a shell panel (Start, Search, the quick settings), matched by window
+    // class or by the owning process's executable, as PixelPerch's panel_of_exe does.
+    public static bool PanelInFront(string className, string? exeName)
+    {
+        var front = GetForegroundWindow();
+        if (front == IntPtr.Zero) return false;
+        if (className.Length > 0)
+        {
+            var name = new StringBuilder(64);
+            GetClassName(front, name, name.Capacity);
+            if (name.ToString() == className) return true;
+        }
+        if (exeName is { Length: > 0 })
+        {
+            GetWindowThreadProcessId(front, out var pid);
+            if (pid != 0)
+            {
+                var process = OpenProcess(ProcessQueryLimitedInformation, false, pid);
+                if (process != IntPtr.Zero)
+                {
+                    try
+                    {
+                        var buffer = new StringBuilder(512);
+                        uint size = (uint)buffer.Capacity;
+                        if (QueryFullProcessImageName(process, 0, buffer, ref size))
+                            return buffer.ToString().EndsWith(exeName, StringComparison.OrdinalIgnoreCase);
+                    }
+                    finally { CloseHandle(process); }
+                }
+            }
+        }
+        return false;
+    }
+
+    // The panel's bounds, for moving it.
+    public static bool PanelRect(IntPtr window, out RectI rect)
+    {
+        rect = new RectI();
+        if (!GetWindowRect(window, out var native)) return false;
+        rect = new RectI(native.Left, native.Top, native.Right, native.Bottom);
+        return true;
+    }
+
+    // Moves a window keeping its size (a shell panel just clear of the dock); Windows remembers the spot.
+    public static void MoveWindow(IntPtr window, int x, int y) =>
+        SetWindowPos(window, IntPtr.Zero, x, y, 0, 0, SwpNoSize | SwpNoZorder | SwpNoActivate);
+
+    internal readonly record struct RectI(int Left, int Top, int Right, int Bottom);
+
+
     public static void Minimize(IntPtr handle)
     {
         if (handle != IntPtr.Zero && IsWindow(handle)) ShowWindow(handle, SwMinimize);
@@ -367,6 +420,34 @@ internal static class DockWindows
     public static void OpenStart() => SendKeys(VkLWin);
     public static void OpenSearch() => SendKeys(VkLWin, VkS);
     public static void OpenCalendar() => SendKeys(VkLWin, VkN);
+    // Windows' quick settings (network, battery, volume), as quick.rs opens them with Win+A.
+    public static void OpenQuickSettings() => SendKeys(VkLWin, VkA);
+    // The "Quick Link" menu (Win+X): the power-user list a right-click on Windows' own Start button opens.
+    public static void OpenQuickLinkMenu() => SendKeys(VkLWin, VkX);
+    // Windows' "Show desktop" (Win+D), which the thin strip at the dock's end toggles.
+    public static void ShowDesktop() => SendKeys(VkLWin, VkD);
+    // Esc, as the keyboard's own key: closes Search when the dock's search button is pressed again.
+    public static void Escape() => SendKeys(VkEscape);
+
+    // Ends the application behind a window, as Task Manager's End task does (PixelPerch's EndTask): only the
+    // process is terminated, its windows go with it. Explorer, the shell, and BrimDeck itself are never ended.
+    public static bool EndTask(IntPtr handle)
+    {
+        if (handle == IntPtr.Zero || !IsWindow(handle)) return false;
+        GetWindowThreadProcessId(handle, out uint pid);
+        if (pid == 0 || pid == Environment.ProcessId) return false;
+        var process = OpenProcess(ProcessTerminateAndQuery, false, pid);
+        if (process == IntPtr.Zero) return false;
+        try
+        {
+            var buffer = new StringBuilder(512);
+            uint size = (uint)buffer.Capacity;
+            if (QueryFullProcessImageName(process, 0, buffer, ref size)
+                && Path.GetFileName(buffer.ToString()).Equals("explorer.exe", StringComparison.OrdinalIgnoreCase)) return false;
+            return TerminateProcess(process, 1);
+        }
+        finally { CloseHandle(process); }
+    }
 
     private static void SendKeys(params ushort[] keys)
     {
@@ -382,7 +463,7 @@ internal static class DockWindows
     private const int GwlExStyle = -20, DwmCloaked = 14, SwRestore = 9, SwMinimize = 6;
     private const uint GwOwner = 4, MonitorDefaultToNearest = 2, WmClose = 0x0010;
     private const long WsExToolWindow = 0x80, WsExAppWindow = 0x40000;
-    private const ushort VtLpwstr = 31, VkLWin = 0x5B, VkS = 0x53, VkN = 0x4E;
+    private const ushort VtLpwstr = 31, VkLWin = 0x5B, VkS = 0x53, VkN = 0x4E, VkA = 0x41, VkX = 0x58, VkD = 0x44, VkEscape = 0x1B;
     private const uint KeyEventExtended = 0x0001, KeyEventKeyUp = 0x0002;
     private static readonly Guid ShellLinkClass = new("00021401-0000-0000-C000-000000000046");
 
@@ -439,12 +520,24 @@ internal static class DockWindows
     [DllImport("user32.dll")] private static extern bool IsZoomed(IntPtr handle);
     [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr handle, uint command);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr handle, uint flags);
-    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] private static extern IntPtr GetWindowLongPtr(IntPtr handle, int index);
+    [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr handle, uint flags);    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] private static extern IntPtr GetWindowLongPtr(IntPtr handle, int index);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextLength(IntPtr handle);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr handle, StringBuilder text, int capacity);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr handle, StringBuilder name, int capacity);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr handle, out uint processId);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr handle, out NativeRect rect);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr handle, IntPtr after, int x, int y, int width, int height, uint flags);
+    [DllImport("kernel32.dll")] private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder path, ref uint size);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect { public int Left, Top, Right, Bottom; }
+
+    private const uint ProcessQueryLimitedInformation = 0x1000;
+    private const uint ProcessTerminateAndQuery = 0x0001 | ProcessQueryLimitedInformation;
+    [DllImport("kernel32.dll")] private static extern bool TerminateProcess(IntPtr process, uint exitCode);
+    private const uint SwpNoSize = 0x1, SwpNoZorder = 0x4, SwpNoActivate = 0x10;
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr handle, int command);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr handle);
     [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr handle, uint message, IntPtr wParam, IntPtr lParam);

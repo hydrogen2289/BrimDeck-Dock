@@ -51,7 +51,7 @@ public partial class SettingsWindow
     // whatever the font and scale.
     private ToggleButton KeepSwitch(ShelfCategory category)
     {
-        InkCentredText Word(string text) => new(new TextBlock { Text = text, FontFamily = SettingsFont(UiFontRole.Panel) }) { HorizontalAlignment = HorizontalAlignment.Center };
+        InkCentredText Word(string text) => new(new BrowserLabel { Text = text, FontFamily = SettingsFont(UiFontRole.Panel) }) { HorizontalAlignment = HorizontalAlignment.Center };
         var kept = Word(Loc.T("一直保留", "Kept"));
         var cleared = Word(HistoryFate());
         void Show(bool on) { kept.Visibility = on ? Visibility.Visible : Visibility.Hidden; cleared.Visibility = on ? Visibility.Hidden : Visibility.Visible; }
@@ -80,7 +80,7 @@ public partial class SettingsWindow
         // pixels, so that it stays in the middle where the label is an odd number of pixels tall.
         var lockIcon = Stroke("M 2,4.45 H 8 V 8.95 H 2 Z M 3.2,4.45 V 2.85 A 1.8,1.8 0 0 1 6.8,2.85 V 4.45", 10, 10, _palette.Accent); lockIcon.StrokeThickness = 1.2;
         lockIcon.Margin = new Thickness(0, 0, 4, 0); lockIcon.UseLayoutRounding = false;
-        var words = new InkCentredText(new TextBlock { Text = Loc.T("一直保留", "Kept"), FontFamily = SettingsFont(UiFontRole.Panel) });
+        var words = new InkCentredText(new BrowserLabel { Text = Loc.T("一直保留", "Kept"), FontFamily = SettingsFont(UiFontRole.Panel) });
         var mark = new ToggleButton { Style = (Style)FindResource("SettingsStateChip"), IsChecked = true, IsHitTestVisible = false, Focusable = false, Opacity = 0.6,
             Content = new StackPanel { Orientation = Orientation.Horizontal, Children = { lockIcon, words } },
             Width = KeepChipWidth, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
@@ -110,7 +110,7 @@ public partial class SettingsWindow
         var button = GlyphButton(FunnelIcon, 12, 12, Loc.T($"{category.Name}的自动规则", $"{category.Name}: what goes in by itself"), () =>
         {
             _openCategory = _openCategory == category.Id ? null : category.Id;
-            ShowPage(_page);
+            RefreshCategories();
         });
         if (ShelfRules.Active(category.Rule, side) || ShelfRules.Problem(category.Rule, side) is not null) button.Foreground = UI.Brush(_palette.Accent);
         // No hover tip: the name stays for screen readers.
@@ -175,7 +175,7 @@ public partial class SettingsWindow
         var add = AddLink(Loc.T("添加条件", "Add a condition"), () =>
         {
             (category.Rule ??= new ShelfRule()).Conditions.Add(ShelfRules.NewCondition(side));
-            ShelfEdited(); ShowPage(_page);
+            ShelfEdited(); RefreshCategories();
         });
         add.Margin = new Thickness(0, conditions.Count == 0 ? 2 : 0, 0, 0);
         AutomationProperties.SetName(add, Loc.T($"给{category.Name}添加条件", $"Add a condition to {category.Name}"));
@@ -189,7 +189,7 @@ public partial class SettingsWindow
             {
                 if (side == ShelfSide.Clipboard) foreach (var clip in ShelfRules.Outside(ShelfData, category)) clip.Categories.Add(category.Id);
                 else foreach (var file in ShelfRules.OutsideFiles(ShelfData, category)) file.Categories.Add(category.Id);
-                ShelfEdited(); ShowPage(_page);
+                ShelfEdited(); RefreshCategories();
             });
             putIn.Style = (Style)FindResource("SettingsOutlineButton"); putIn.Padding = new Thickness(12, 4, 12, 4);
             DockPanel.SetDock(putIn, Dock.Right); foot.Children.Add(putIn);
@@ -209,7 +209,7 @@ public partial class SettingsWindow
         foreach (var width in new[] { new GridLength(116), new GridLength(112), new GridLength(1, GridUnitType.Star), new GridLength(32) })
             line.ColumnDefinitions.Add(new ColumnDefinition { Width = width });
         line.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); line.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        void Rebuild() { ShelfEdited(); Dispatcher.BeginInvoke(() => ShowPage(_page)); }
+        void Rebuild() { ShelfEdited(); Dispatcher.BeginInvoke(() => { if (line.IsLoaded) RefreshCategories(); }); }
         void Saved() { ShelfEdited(); refresh(); }
 
         var fields = ShelfRules.Fields(side);
@@ -253,7 +253,7 @@ public partial class SettingsWindow
             case RuleField.Kind or RuleField.FileType:
                 var chips = new WrapPanel { Margin = new Thickness(0, 2, 0, -6) };
                 var names = condition.Field == RuleField.Kind
-                    ? Enum.GetValues<ClipKind>().Select(kind => (kind.ToString(), ShelfRules.Name(kind)))
+                    ? Enum.GetValues<ContentKind>().Select(kind => (kind.ToString(), ShelfRules.Name(kind)))
                     : Enum.GetValues<FileKind>().Select(kind => (kind.ToString(), ShelfRules.Name(kind)));
                 foreach (var (key, name) in names)
                 {
@@ -261,6 +261,8 @@ public partial class SettingsWindow
                     AutomationProperties.SetName(chip, name);
                     if (condition.Field == RuleField.FileType && Enum.TryParse<FileKind>(key, out var kind) && ShelfRules.ExtensionsOf(kind) is { Count: > 0 } extensions)
                         chip.ToolTip = string.Join(" ", extensions.Select(e => "." + e));
+                    else if (condition.Field == RuleField.Kind && Enum.TryParse<ContentKind>(key, out var content) && ShelfRules.Example(content) is { } example)
+                        chip.ToolTip = example;
                     chip.Checked += (_, _) => { if (!condition.Values.Contains(key)) condition.Values.Add(key); Saved(); };
                     chip.Unchecked += (_, _) => { condition.Values.Remove(key); Saved(); };
                     chips.Children.Add(chip);
@@ -323,7 +325,7 @@ public partial class SettingsWindow
                 rule.Conditions.Remove(condition);
                 if (rule.Conditions.Count == 0) category.Rule = null;
             }
-            ShelfEdited(); ShowPage(_page);
+            ShelfEdited(); RefreshCategories();
         });
         remove.ToolTip = null;
         remove.Width = 28; remove.Height = 31; remove.HorizontalAlignment = HorizontalAlignment.Right; remove.VerticalAlignment = VerticalAlignment.Top;

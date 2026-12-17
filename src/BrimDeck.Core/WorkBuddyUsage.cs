@@ -25,6 +25,31 @@ namespace BrimDeck.Core;
 // (DeductionEndTime, milliseconds). Each kind of credits shows one of these times (KindTimesAsync).
 public static class WorkBuddyUsage
 {
+    // Both editions accept WORKBUDDY_CONFIG_DIR. They write their product configuration into
+    // the selected folder at startup. Require an unambiguous edition before targeting its
+    // settings.json, otherwise two harnesses would install over each other in the same file.
+    internal static string? ConfigOverride(Func<string, string?> variable, out string? edition)
+    {
+        edition = null;
+        var value = variable("WORKBUDDY_CONFIG_DIR");
+        if (string.IsNullOrWhiteSpace(value)) value = variable("CODEBUDDY_CONFIG_DIR");
+        if (DataLocations.AbsolutePath(value?.Trim().Trim('"', '\'').Trim()) is not { } folder) return null;
+        try
+        {
+            var snapshots = Path.Combine(folder, "product-snapshots");
+            if (!Directory.Exists(snapshots)) return null;
+            foreach (var file in Directory.EnumerateFiles(snapshots, "acc-product-config-v3-*.json"))
+            {
+                using var doc = SharedFile.Parse(file);
+                var name = doc.RootElement.Get("dataFolderName").Text();
+                if (name is not (".workbuddy" or ".workbuddy-ai") || edition is not null && name != edition) return null;
+                edition = name;
+            }
+            return edition is null ? null : folder;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { return null; }
+    }
+
     // An edition's website, the id the secrets store keeps its sign-in under (apart from the keys of the rows entered by hand), which
     // kind of credits each of its packages is (KindsFor), and the platform its sign-in names. After signing in, the international
     // website's page opens the client the platform names, and an app it does not know as vscode://; only "cli" opens nothing, so the

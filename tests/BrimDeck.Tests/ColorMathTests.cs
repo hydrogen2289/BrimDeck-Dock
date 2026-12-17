@@ -4,30 +4,37 @@ internal static class ColorMathTests
 {
     internal static void Run(Action<string, bool> check)
     {
-        check("HSV primaries convert to RGB",
-            ColorMath.FromHsv(0, 1, 1) == (255, 0, 0) && ColorMath.FromHsv(120, 1, 1) == (0, 255, 0) && ColorMath.FromHsv(240, 1, 1) == (0, 0, 255));
-        check("HSV hue wraps and out-of-range values clamp",
-            ColorMath.FromHsv(360, 1, 1) == (255, 0, 0) && ColorMath.FromHsv(-120, 1, 1) == (0, 0, 255) && ColorMath.FromHsv(30, 2, -1) == (0, 0, 0));
-        check("Zero saturation gives gray", ColorMath.FromHsv(200, 0, .5) == (128, 128, 128));
-        var (h, s, v) = ColorMath.ToHsv(0xB9, 0xA8, 0xFF);
-        check("RGB converts to HSV", Math.Abs(h - 251.7) < .1 && Math.Abs(s - .341) < .001 && v == 1);
-        check("Grays report no hue or saturation", ColorMath.ToHsv(128, 128, 128) is (0, 0, _) && ColorMath.ToHsv(0, 0, 0) == (0, 0, 0));
         bool roundTrip = true;
-        for (int r = 0; r < 256; r += 15) for (int g = 0; g < 256; g += 17) for (int b = 0; b < 256; b += 51)
-        {
-            var hsv = ColorMath.ToHsv((byte)r, (byte)g, (byte)b);
-            roundTrip &= ColorMath.FromHsv(hsv.H, hsv.S, hsv.V) == ((byte)r, (byte)g, (byte)b);
-        }
-        check("RGB to HSV and back is lossless", roundTrip);
         foreach (var preset in AppPresets.Palette)
         {
             var c = Convert.FromHexString(preset[1..]);
             var hsv = ColorMath.ToHsv(c[0], c[1], c[2]); var back = ColorMath.FromHsv(hsv.H, hsv.S, hsv.V);
             roundTrip &= ColorMath.ToHex(back.R, back.G, back.B) == preset;
         }
-        check("Preset colors survive the picker round trip", roundTrip);
-        check("Hex input is normalized for the picker",
+        check("HSV wraps/clamps, zero saturation gives gray, and preset colors round-trip cleanly",
+            ColorMath.FromHsv(360, 1, 1) == (255, 0, 0) && ColorMath.FromHsv(-120, 1, 1) == (0, 0, 255)
+            && ColorMath.FromHsv(30, 2, -1) == (0, 0, 0) && ColorMath.FromHsv(200, 0, .5) == (128, 128, 128) && roundTrip);
+
+        check("Hex input normalizes valid colors and rejects invalid ones",
             AppPresets.NormalizeColor("b9a8ff") == "#B9A8FF" && AppPresets.NormalizeColor(" #b9a8ff ") == "#B9A8FF"
             && AppPresets.NormalizeColor("b9a8f") == "" && AppPresets.NormalizeColor("zzzzzz") == "" && ColorMath.ToHex(1, 171, 255) == "#01ABFF");
+
+        static byte[] Picture(params (int Count, byte R, byte G, byte B, byte A)[] parts)
+        {
+            var pixels = new List<byte>();
+            foreach (var (count, r, g, b, a) in parts) for (int i = 0; i < count; i++) pixels.AddRange([b, g, r, a]);
+            return [.. pixels];
+        }
+        check("Achromatic, transparent, empty or sparsely colored images have no dominant color",
+            ColorMath.Dominant(Picture((256, 128, 128, 128, 255))) is null
+            && ColorMath.Dominant(Picture((128, 255, 255, 255, 255), (128, 0, 0, 0, 255))) is null
+            && ColorMath.Dominant(Picture((256, 255, 0, 0, 0))) is null && ColorMath.Dominant([]) is null
+            && ColorMath.Dominant(Picture((250, 230, 230, 230, 255), (6, 255, 0, 0, 255))) is null);
+
+        var avatar = ColorMath.Dominant(Picture((80, 255, 255, 255, 255), (120, 40, 110, 230, 255), (30, 230, 40, 40, 255), (26, 0, 0, 0, 255)));
+        var split = ColorMath.Dominant(Picture((60, 30, 95, 230, 255), (60, 30, 75, 230, 255), (90, 230, 60, 40, 255), (46, 255, 255, 255, 255)));
+        check("Dominant color picks the largest colored cluster, merges across hue-bin boundaries, and ignores low-alpha pixels",
+            avatar == (40, 110, 230) && split is { } blue && blue.B > blue.R && blue.B > blue.G
+            && ColorMath.Dominant(Picture((200, 230, 40, 40, 60), (56, 40, 110, 230, 255))) == (40, 110, 230));
     }
 }

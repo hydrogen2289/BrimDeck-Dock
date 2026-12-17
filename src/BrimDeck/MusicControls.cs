@@ -115,13 +115,15 @@ public sealed class MusicSeekSlider : Slider
         UpdateBubble();
     }
     protected override void OnValueChanged(double oldValue, double newValue) { base.OnValueChanged(oldValue, newValue); UpdateBubble(); }
+    internal static string FormatTime(TimeSpan time) => time.TotalHours >= 1 ? $"{(int)time.TotalHours}:{time.Minutes:00}:{time.Seconds:00}" : $"{(int)time.TotalMinutes}:{time.Seconds:00}";
     private void UpdateBubble()
     {
+        if (BubbleVisible != Visibility.Visible) return;
         double x = Math.Clamp(Mouse.GetPosition(this).X, 0, Math.Max(0, ActualWidth));
         double fraction = Seeking ? Value : x / Math.Max(1, ActualWidth);
         if (Seeking) x = ActualWidth * fraction;
         var time = TimeSpan.FromSeconds(Math.Floor(DurationSeconds * fraction));
-        BubbleText = time.TotalHours >= 1 ? $"{(int)time.TotalHours}:{time.Minutes:00}:{time.Seconds:00}" : $"{(int)time.TotalMinutes}:{time.Seconds:00}";
+        BubbleText = FormatTime(time);
         BubbleX = Math.Clamp(x - 26, 0, Math.Max(0, ActualWidth - 52));
     }
 }

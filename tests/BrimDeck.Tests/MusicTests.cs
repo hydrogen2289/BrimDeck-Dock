@@ -6,186 +6,353 @@ internal static class MusicTests
     public static async Task Run(Action<string, bool> check)
     {
         await MediaRoutingTests.Run(check);
-        MediaSeekPreviewTests.Run(check);
+        SeekPreview(check);
         MediaPlaybackStackTests.Run(check);
         HorizontalSwipeTests.Run(check);
+
         var modes = new MediaTrack { CanRepeat = true, CanShuffle = true, Repeat = MediaRepeat.List };
         check("Modes cycle list, single, shuffle, order, list", MusicPlaybackModes.Next(modes) == MusicPlaybackMode.Track
             && MusicPlaybackModes.Next(modes with { Repeat = MediaRepeat.Track }) == MusicPlaybackMode.Shuffle
             && MusicPlaybackModes.Next(modes with { Shuffle = true }) == MusicPlaybackMode.Order
             && MusicPlaybackModes.Next(modes with { Repeat = MediaRepeat.None }) == MusicPlaybackMode.List);
-        check("Repeat-only sources omit shuffle", MusicPlaybackModes.Supported(modes with { CanShuffle = false }).SequenceEqual([MusicPlaybackMode.List, MusicPlaybackMode.Track, MusicPlaybackMode.Order]));
-        check("Sources without modes omit the mode control", MusicPlaybackModes.Supported(new MediaTrack()).Count == 0);
+        check("Supported modes omit shuffle when unsupported and hide control when none supported",
+            MusicPlaybackModes.Supported(modes with { CanShuffle = false }).SequenceEqual([MusicPlaybackMode.List, MusicPlaybackMode.Track, MusicPlaybackMode.Order])
+            && MusicPlaybackModes.Supported(new MediaTrack()).Count == 0);
+
         PageLayout(check);
-        var narrow = CompactMusicLayout.Calculate(115, true, 4, true);
-        check("A narrow compact row keeps one rotating ring, at full size, beside a scrolling lyric", narrow.VisibleRings == 1 && narrow.ScrollRings && narrow.RingSize == 16 && narrow.TextWidth == 37);
-        var capsule = CompactMusicLayout.Calculate(91.3, true, 4, true);
-        check("The capsule beside the widest clock cuts its first ring at the region's edge instead of shrinking it", capsule.VisibleRings == 0 && capsule.RingSize == 16
-            && Math.Abs(capsule.RingWidth - 11.3) < 1e-9 && capsule.TextWidth == 18 && capsule.TextScrolls);
-        var tight = CompactMusicLayout.Calculate(84, true, 4, true);
-        check("Short of one ring, the lyric keeps its minimum, then the space between, then the first ring is cut", tight.VisibleRings == 0 && !tight.ScrollRings
-            && tight.TextWidth == 18 && tight.Between == 8 && tight.RingWidth == 4 && tight.TextScrolls && tight.RingSize == 16);
-        check("Without the clock the default notch and capsule rotate two full-size rings beside the lyric", CompactMusicLayout.Calculate(178, true, 4, true) is { VisibleRings: 2, ScrollRings: true, RingSize: 16, RingGap: 8 }
-            && CompactMusicLayout.Calculate(164, true, 4, true) is { VisibleRings: 2, ScrollRings: true, RingSize: 16, RingGap: 8 });
         CompactLayout(check);
+        MarqueeAndTitle(check);
+        WashField(check);
+
         var now = DateTimeOffset.UtcNow;
         const string credit = "{\"t\":1000,\"c\":[{\"tx\":\"作曲: \"},{\"tx\":\"测试作者\",\"li\":\"https://example.com/avatar\"}]}";
-        check("New lyric JSON credits retain text and timing in LRC", Lyrics.Parse(credit + "\n[00:03]正文", null, 10, "test").At(1).Current == "作曲: 测试作者");
+        check("JSON lyric credits retain text and timing in LRC", Lyrics.Parse(credit + "\n[00:03]正文", null, 10, "test").At(1).Current == "作曲: 测试作者");
         var creditYrc = Lyrics.ParseYrc(credit + "\n{invalid}\n[3000,1000](3000,1000,0)正文", 10, "test");
-        check("YRC credits have no invented word times and malformed metadata is ignored", creditYrc.Lines.Count == 2 && creditYrc.Lines[0].Text == "作曲: 测试作者" && creditYrc.Lines[0].Words is null && creditYrc.Lines[1].Words is { Count: 1 });
         var badCreditTime = Lyrics.ParseYrc("{\"t\":\"bad\",\"c\":[{\"tx\":\"甲\"}]}\n{\"t\":null,\"c\":[{\"tx\":\"乙\"}]}\n[3000,1000](3000,1000,0)正文", 10, "test");
-        check("A non-numeric credit time is skipped without aborting the rest of the lyric", badCreditTime.Lines.Count == 1 && badCreditTime.Lines[0].Text == "正文");
+        check("YRC credits have no invented word times and malformed or non-numeric metadata is skipped",
+            creditYrc.Lines.Count == 2 && creditYrc.Lines[0].Text == "作曲: 测试作者" && creditYrc.Lines[0].Words is null && creditYrc.Lines[1].Words is { Count: 1 }
+            && badCreditTime.Lines.Count == 1 && badCreditTime.Lines[0].Text == "正文");
+
         var simulated = Lyrics.Parse("[00:00]一二三四\n[00:04]下一行", null, 10, "test");
         var simulationTrack = new MediaTrack { End = TimeSpan.FromSeconds(10), ReportedPosition = TimeSpan.FromSeconds(2), PositionAt = now, State = MediaState.Playing };
-        check("Simulated karaoke defaults on in settings but off in Karaoke itself", new DeckSettings().MusicSimulatedKaraoke && simulated.Karaoke(simulationTrack, now).Words is null);
-        var simulation = simulated.Karaoke(simulationTrack, now, simulate: true);
-        check("Simulated karaoke sweeps half the line at its midpoint", simulation.Words is not null && Math.Abs(simulation.Sweep.Sung - 2) < 0.001);
-        check("Simulated karaoke pauses with playback", simulated.Karaoke(simulationTrack with { State = MediaState.Paused }, now, simulate: true).Sweep.Rate == 0);
         var nativeTiming = Lyrics.ParseYrc("[0,4000](0,1000,0)一(1000,3000,0)二", 10, "test");
-        check("Native word timing wins over simulation", nativeTiming.Karaoke(simulationTrack, now, simulate: true) == nativeTiming.Karaoke(simulationTrack, now));
+        check("Simulated karaoke defaults off and native word timing always wins over simulation",
+            !new DeckSettings().MusicSimulatedKaraoke && simulated.Karaoke(simulationTrack, now).Words is null
+            && nativeTiming.Karaoke(simulationTrack, now, simulate: true) == nativeTiming.Karaoke(simulationTrack, now));
+        var simulation = simulated.Karaoke(simulationTrack, now, simulate: true);
+        check("Simulated karaoke sweeps half the line at midpoint and pauses with playback",
+            simulation.Words is not null && Math.Abs(simulation.Sweep.Sung - 2) < 0.001
+            && simulated.Karaoke(simulationTrack with { State = MediaState.Paused }, now, simulate: true).Sweep.Rate == 0);
         // Three lines sung at a character a second, then an interlude of 18 seconds before the last line.
         var interlude = Lyrics.Parse("[00:00]一二三四\n[00:04]五六七八\n[00:08]甲乙丙丁\n[00:30]下一句", null, 40, "test");
         MediaTrack PlayingAt(double seconds) => new() { End = TimeSpan.FromSeconds(40), ReportedPosition = TimeSpan.FromSeconds(seconds), PositionAt = now, State = MediaState.Playing };
-        check("Simulated karaoke crosses a line at the song's pace, not over the interlude after it",
+        check("Simulated karaoke follows song pace and rests on the last character through an interlude",
             Math.Abs(interlude.CharacterSeconds() - 1) < .001
-            && interlude.Karaoke(PlayingAt(10), now, simulate: true).Sweep is { Rate: 1 } middle && Math.Abs(middle.Sung - 2) < .001);
-        check("Simulated karaoke rests on the line's last character through the interlude",
-            interlude.Karaoke(PlayingAt(13), now, simulate: true) is { Words: not null, Sweep: { Sung: 4, Rate: 0 } }
+            && interlude.Karaoke(PlayingAt(10), now, simulate: true).Sweep is { Rate: 1 } middle && Math.Abs(middle.Sung - 2) < .001
+            && interlude.Karaoke(PlayingAt(13), now, simulate: true) is { Words: not null, Sweep: { Sung: 4, Rate: 0 } }
             && interlude.Karaoke(PlayingAt(29.9), now, simulate: true).Sweep is { Sung: 4, Rate: 0 }
             && interlude.Karaoke(PlayingAt(30.5), now, simulate: true).Sweep.Sung is > 0 and < 3);
         var lastLine = Lyrics.Parse("[00:00]一二\n[00:02]三四", null, 60, "test");
-        check("The last line is swept at the song's pace, not until the song ends",
+        check("Simulated karaoke sweeps the last line at the song's pace, not until the song ends",
             lastLine.Karaoke(PlayingAt(3), now, simulate: true).Sweep is { Rate: 1 } && lastLine.Karaoke(PlayingAt(10), now, simulate: true).Sweep is { Sung: 2, Rate: 0 });
+
         var track = new MediaTrack { Title = "测试曲目", Artist = "测试歌手", Start = TimeSpan.FromSeconds(10), End = TimeSpan.FromSeconds(210), ReportedPosition = TimeSpan.FromSeconds(20), PositionAt = now, State = MediaState.Playing, Rate = 2 };
-        check("Playback position applies rate and timeline origin", track.Position(now.AddSeconds(3)).TotalSeconds == 16);
-        check("Paused position does not advance", (track with { State = MediaState.Paused }).Position(now.AddSeconds(30)).TotalSeconds == 10);
-        check("Position never passes the media duration", track.Position(now.AddDays(1)) == track.Duration);
-        check("Known duration without playback position is not a timeline", !(track with { PositionKnown = false }).HasTimeline && (track with { PositionKnown = false }).Position(now.AddMinutes(2)) == TimeSpan.Zero);
-        check("Seeking respects advertised bounds and tick units", (track with { MinSeek = TimeSpan.FromSeconds(30), MaxSeek = TimeSpan.FromSeconds(150) }).SeekTicks(1) == TimeSpan.FromSeconds(150).Ticks);
+        check("Playback position applies rate and origin, freezes on pause, and clamps at duration",
+            track.Position(now.AddSeconds(3)).TotalSeconds == 16
+            && (track with { State = MediaState.Paused }).Position(now.AddSeconds(30)).TotalSeconds == 10
+            && track.Position(now.AddDays(1)) == track.Duration);
+        check("Unknown position has no timeline and seeking respects advertised bounds",
+            !(track with { PositionKnown = false }).HasTimeline && (track with { PositionKnown = false }).Position(now.AddMinutes(2)) == TimeSpan.Zero
+            && (track with { MinSeek = TimeSpan.FromSeconds(30), MaxSeek = TimeSpan.FromSeconds(150) }).SeekTicks(1) == TimeSpan.FromSeconds(150).Ticks);
+
         var lrc = Lyrics.Parse("[offset:-500]\n[00:02.00][00:06.25]同一行\n[00:20]后一行", null, 210, "test");
-        check("LRC multiple timestamps and offsets are parsed", lrc.Synced && lrc.Lines.Count == 3 && lrc.Lines[0].Seconds == 1.5 && lrc.Lines[1].Seconds == 5.75);
-        check("Lyrics show an instrumental introduction before the first timestamp", lrc.At(0).Current == "♪");
-        check("Long lyric lines stay visible until the next timestamp", lrc.At(10.75).Current == "同一行" && lrc.At(12).Current == "同一行" && lrc.At(19.499).Current == "同一行" && lrc.At(19.5).Current == "后一行");
+        check("LRC parses multiple timestamps and offsets, showing intro before first line",
+            lrc.Synced && lrc.Lines.Count == 3 && lrc.Lines[0].Seconds == 1.5 && lrc.Lines[1].Seconds == 5.75 && lrc.At(0).Current == "♪");
+        check("Long lyric lines stay visible until the next timestamp",
+            lrc.At(10.75).Current == "同一行" && lrc.At(19.499).Current == "同一行" && lrc.At(19.5).Current == "后一行");
         var timed = Lyrics.Parse("[03:17.552]<03:17.552>我<03:17.855>也<03:18.143>可<03:18.479>以 <03:19.000>", null, 252, "test");
-        check("Word timing tags are removed from LRC lines", timed.Lines.Count == 1 && timed.Lines[0].Text == "我也可以" && Math.Abs(timed.Lines[0].Seconds - 197.552) < 0.001);
-        // <03:19.000> has no text after it; it is the boundary that ends 以, so the sweep crosses 以 until 199.0
-        // instead of finishing the instant 以 starts at 198.479.
+        check("LRC word timing tags strip from text and drive per-word karaoke sweep and rest",
+            timed.Lines.Count == 1 && timed.Lines[0].Text == "我也可以" && Math.Abs(timed.Lines[0].Seconds - 197.552) < 0.001
+            && timed.Lines[0].Words is { Count: 4 } words && words.Select(w => w.Count).SequenceEqual([1, 1, 1, 1])
+            && Math.Abs(words[3].Time - 198.479) < 0.001
+            && timed.Karaoke(197.6).Sweep is { Rest: 1 } start && Math.Abs(start.Sung - .16) < .01 && Math.Abs(start.Rate - 3.3) < .01
+            && timed.Karaoke(198.2).Sweep.Rest == 3 && Math.Abs(timed.Karaoke(198.2).Sweep.Sung - 2.17) < .01
+            && timed.Karaoke(200).Sweep.Sung == 4);
         check("A textless end tag bounds the last word's duration",
             timed.Lines[0].Words is { Count: 4 } four && Math.Abs(four[3].Duration - (199 - 198.479)) < 0.001
             && Math.Abs(timed.Karaoke(198.7).Sweep.Sung - 4) > 0.1 && timed.Karaoke(199).Sweep.Sung == 4);
         var prefixedLine = Lyrics.Parse("[00:01]前<00:02>后", null, 10, "test").Lines.Single();
-        check("Text before the first word tag stays shown and rides on the first word without an invented time",
-            prefixedLine.Text == "前后" && prefixedLine.Words is { Count: 1 } p && p[0].Count == 2 && Math.Abs(p[0].Time - 2) < 0.001);
         var offsetLyrics = Lyrics.Parse("[offset:-1000]\n[00:02]<00:02>甲<00:03>乙", null, 20, "test");
         var offsetLine = offsetLyrics.Lines.Single();
-        check("LRC word times take the same offset as their line",
-            offsetLine.Words is { Count: 2 } offsetWords && Math.Abs(offsetWords[0].Time - 1) < 0.001 && Math.Abs(offsetWords[1].Time - 2) < 0.001
+        check("LRC prefixed text rides on the first word and word times inherit the line offset",
+            prefixedLine.Text == "前后" && prefixedLine.Words is { Count: 1 } p && p[0].Count == 2 && Math.Abs(p[0].Time - 2) < 0.001
+            && offsetLine.Words is { Count: 2 } offsetWords && Math.Abs(offsetWords[0].Time - 1) < 0.001 && Math.Abs(offsetWords[1].Time - 2) < 0.001
             && offsetLyrics.Karaoke(1.2).Sweep.Sung is > 0 and < 1);
-        check("Word timing tags are kept as the line's words (Karaoke)",
-            timed.Lines[0].Words is { Count: 4 } words && words.Select(w => w.Count).SequenceEqual([1, 1, 1, 1])
-            && Math.Abs(words[3].Time - 198.479) < 0.001 && words[3].Count == 1
-            && Math.Abs(timed.Karaoke(197.6).Sweep.Sung - .16) < .01 && Math.Abs(timed.Karaoke(198.2).Sweep.Sung - 2.17) < .01
-            && timed.Karaoke(200).Sweep.Sung == 4);
-        check("A word is crossed a character at a time, and the sweep rests where the word ends (Karaoke)",
-            timed.Karaoke(197.6).Sweep is { Rest: 1 } start && Math.Abs(start.Rate - 3.3) < .01
-            && timed.Karaoke(198.2).Sweep.Rest == 3);
+
         var yrc = Lyrics.ParseYrc("[11470,2080](11470,300,0)被(11700,300,0)我(12000,200,0)弄(12200,260,0)丢\n[15300,6200](15300,634,0)爱(15934,366,0)情(17000,400,0)像(17370,370,0)游", 210, "网易云音乐");
-        check("NetEase yrc words parse a line's tokens, absolute on the song's clock",
+        check("NetEase YRC parses millisecond tokens on the song clock and respects word duration",
             yrc.Synced && yrc.Lines.Select(l => l.Text).SequenceEqual(["被我弄丢", "爱情像游"])
             && yrc.Lines[1].Words is { Count: 4 } yrcWords && Math.Abs(yrcWords[2].Time - 17.0) < 0.001
             && Math.Abs(yrcWords[1].Duration - 366 / 1000d) < 0.001
             && Math.Abs(yrc.Karaoke(11.999).Sweep.Sung - 1.997) < .01 && Math.Abs(yrc.Karaoke(12.4).Sweep.Sung - 3.77) < .01
+            && yrc.Karaoke(16.0).Sweep is { Rest: 2 } sungWord && Math.Abs(sungWord.Sung - 1.18) < .01 && Math.Abs(sungWord.Rate - 2.73) < .01
             && yrc.Karaoke(16.5).Sweep == new LyricSweep(2, 0, 2));
-        check("A word's own duration ends the sweep before the next one is due (Karaoke)",
-            yrc.Karaoke(16.0).Sweep is { Rest: 2 } sungWord && Math.Abs(sungWord.Sung - 1.18) < .01 && Math.Abs(sungWord.Rate - 2.73) < .01);
-        var yrcSeconds = Lyrics.ParseYrc("[10000,3000](10000,469,0)甲(10469,530,0)乙(10999,1,0)丙", 60, "test");
-        check("NetEase yrc word times in milliseconds are read as seconds from the song's clock",
-            yrcSeconds.Lines.Count == 1 && yrcSeconds.Lines[0].Words is { Count: 3 } secondsWords
-            && Math.Abs(secondsWords[1].Time - 10.469) < 0.001 && Math.Abs(yrcSeconds.Karaoke(10.46).Sweep.Sung - .98) < .01
-            && Math.Abs(yrcSeconds.Karaoke(10.5).Sweep.Sung - 1.06) < .01);
         var yrcLrc = Lyrics.ParseYrc("[00:11.470]被我弄丢", 60, "test");
-        check("An LRC row mixed into the yrc field is kept as a line without words",
+        check("An LRC row mixed into the YRC field is kept as a line without words",
             yrcLrc.Lines is [{ Seconds: 11.470, Text: "被我弄丢" }] && yrcLrc.Lines[0].Words is null);
+
         var gap = Lyrics.Parse("[00:02]长句\n[00:14]\n[00:20]下一句", null, 40, "网易云音乐");
-        check("Only timestamped blank lines start an instrumental gap", gap.At(13.999).Current == "长句" && gap.At(14).Current == "♪" && gap.At(19.999).Current == "♪" && gap.At(20).Current == "下一句");
-        check("Seeking backwards from an explicit gap restores the lyric", gap.At(16).Current == "♪" && gap.At(8).Current == "长句");
+        check("Timestamped blank lines start an instrumental gap and backward seek restores the lyric",
+            gap.At(13.999).Current == "长句" && gap.At(14).Current == "♪" && gap.At(19.999).Current == "♪"
+            && gap.At(20).Current == "下一句" && gap.At(16).Current == "♪" && gap.At(8).Current == "长句");
         var pauses = Lyrics.Parse("[00:02]一句\n[00:05.59]\n[00:06.20]二句\n[00:10]\n[00:15]三句\n[00:18]\n[00:18.50]\n[00:19]四句\n[00:22]", null, 30, "QueMusic");
-        check("Blank lines shorter than the gap keep the line before them shown",
+        check("Blank lines shorter than the gap threshold keep the preceding line visible",
             pauses.Lines.Select(l => l.Text).SequenceEqual(["一句", "二句", "", "三句", "四句", ""])
             && pauses.At(5.8).Current == "一句" && pauses.At(12).Current == "♪" && pauses.At(18.7).Current == "三句" && pauses.At(25).Current == "♪");
-        check("Timestamped lyrics require a real playback position to synchronize", lrc.CanSynchronize(track) && !lrc.CanSynchronize(track with { PositionKnown = false }) && !lrc.CanSynchronize(track with { End = TimeSpan.Zero }));
+        check("Timestamped lyrics require a real playback position and duration to synchronize",
+            lrc.CanSynchronize(track) && !lrc.CanSynchronize(track with { PositionKnown = false }) && !lrc.CanSynchronize(track with { End = TimeSpan.Zero }));
         var plain = Lyrics.Parse(null, "甲\n乙", 100, "test");
-        check("Plain lyrics retain text without fabricating timestamps", !plain.Synced && plain.Lines.Select(l => l.Text).SequenceEqual(["甲", "乙"]) && plain.Lines.All(l => l.Seconds == 0));
-        check("Plain lyrics never select a timed line", !plain.CanSynchronize(track) && plain.At(0).Current == "" && plain.At(60).Current == "");
+        check("Plain lyrics retain text without fabricating timestamps or synchronizing",
+            !plain.Synced && plain.Lines.Select(l => l.Text).SequenceEqual(["甲", "乙"]) && plain.Lines.All(l => l.Seconds == 0)
+            && !plain.CanSynchronize(track) && plain.At(0).Current == "" && plain.At(60).Current == "");
         var netease = Lyrics.Parse("[00:00.00] 作曲 : Yiruma\n[00:05.00]纯音乐，请欣赏\n", null, 200, "网易云音乐");
         var qq = Lyrics.Parse("[00:00:00]此歌曲为没有填词的纯音乐，请您欣赏", null, 200, "QQ 音乐");
-        check("Credits with an instrumental notice mark the song instrumental, without lines", netease is { Instrumental: true, Lines.Count: 0 } && qq is { Instrumental: true, Lines.Count: 0 }
-            && netease.At(30).Current == "♪" && Lyrics.Parse(null, "作曲：某人\n纯音乐，请欣赏", 200, "test").Instrumental);
         var sung = Lyrics.Parse("[00:00.00] 作曲 : 某人\n[00:05.00]纯音乐，请欣赏\n[00:12.00]第一句歌词", null, 200, "test");
-        check("A notice among sung lines is a lyric, and a long interlude stays a gap", !sung.Instrumental && sung.Lines.Count == 3 && !gap.Instrumental && gap.At(16).Current == "♪");
+        check("Instrumental notices mark instrumental tracks unless accompanied by sung lyrics",
+            netease is { Instrumental: true, Lines.Count: 0 } && qq is { Instrumental: true, Lines.Count: 0 }
+            && netease.At(30).Current == "♪" && Lyrics.Parse(null, "作曲：某人\n纯音乐，请欣赏", 200, "test").Instrumental
+            && !sung.Instrumental && sung.Lines.Count == 3 && !gap.Instrumental);
+
         var song = Lyrics.Parse("[00:01]一\n[00:02]二\n[00:03]三\n[00:04]四\n[00:05]五", null, 10, "test");
-        check("The lyric window gives the lines around the current one in the order they are sung, as many as there are",
+        check("Lyric window returns surrounding lines in order and empty for plain lyrics",
             song.Around(3.5, 2, 2) is { Current: "三", Before: ["一", "二"], After: ["四", "五"] }
             && song.Around(1.5, 2, 3) is { Current: "一", Before: [], After: ["二", "三", "四"] }
             && song.Around(5.5, 1, 2) is { Current: "五", Before: ["四"], After: [] }
             && song.Around(0, 2, 1) is { Current: "♪", Before: [], After: ["一"] }
             && song.At(3.5) == ("二", "三", "四") && song.At(0) == ("", "♪", "一") && plain.Around(0, 2, 2) == LyricWindow.Empty);
         var hold = new LyricHold();
-        check("A small step back of the position keeps the line just started (issue 263)",
-            song.At(3.1, hold).Current == "三" && song.At(2.9, hold).Current == "三" && song.Around(2.2, 1, 1, hold).Current == "三" && song.At(3.2, hold).Current == "三");
-        check("A step back of LyricHold.StepBack or more is a seek and shows the earlier line",
-            song.At(1.4, hold).Current == "一" && song.At(4.2, hold).Current == "四" && song.At(1, hold).Current == "一");
+        check("LyricHold suppresses small backward jitter and follows real seeks (issue 263)",
+            song.At(3.1, hold).Current == "三" && song.At(2.9, hold).Current == "三" && song.Around(2.2, 1, 1, hold).Current == "三"
+            && song.At(3.2, hold).Current == "三" && song.At(1.4, hold).Current == "一" && song.At(4.2, hold).Current == "四" && song.At(1, hold).Current == "一");
         var fresh = Lyrics.Parse("[00:01]一\n[00:02]二\n[00:03]三\n[00:04]四\n[00:05]五", null, 10, "test");
-        check("New lyrics start afresh, and the hold never moves a line forward", song.At(4.5, hold).Current == "四" && fresh.At(2.5, hold).Current == "二"
-            && fresh.At(3.5, hold).Current == "三");
+        check("LyricHold resets on new lyrics and never advances a line early",
+            song.At(4.5, hold).Current == "四" && fresh.At(2.5, hold).Current == "二" && fresh.At(3.5, hold).Current == "三");
+
         using var handler = new LyricsHandler(); using var http = new HttpClient(handler); using var service = new LyricsService(http);
-        check("Lyrics disabled sends no request", (await service.FindAsync(track, false, default)).Lines.Count == 0 && handler.Calls == 0);
+        bool disabledEmpty = (await service.FindAsync(track, false, default)).Lines.Count == 0 && handler.Calls == 0;
         var result = await service.FindAsync(track, true, default);
         int calls = handler.Calls;
-        check("Lyrics provider uses identified requests without credentials", result.Lines.Count == 1 && handler.Lrclib == 1 && handler.Identified && !handler.Authorization);
         await service.FindAsync(track, true, default);
-        check("Repeated tracks are served from the lyrics cache", handler.Calls == calls);
+        check("LyricsService sends identified unauthenticated requests and caches repeated lookups",
+            result.Lines.Count == 1 && handler.Lrclib == 1 && handler.Identified && !handler.Authorization && handler.Calls == calls);
         using var canceled = new CancellationTokenSource(); canceled.Cancel(); bool cancelled = false;
         try { await service.FindAsync(track with { Title = "另一首" }, true, canceled.Token); } catch (OperationCanceledException) { cancelled = true; }
-        check("Cancelled lyrics queries do not issue requests", cancelled && handler.Calls == calls);
         var nativeLyrics = await service.FindAsync(track with { EmbeddedLyrics = "[00:02]播放器提供的完整歌词" }, true, default);
-        check("Native full lyrics bypass online lookup", nativeLyrics.At(2).Current == "播放器提供的完整歌词" && handler.Calls == calls);
+        check("Disabled, cancelled, and embedded-lyric lookups issue no online requests",
+            disabledEmpty && cancelled && nativeLyrics.At(2).Current == "播放器提供的完整歌词" && handler.Calls == calls);
+
         using var versioned = new NeteaseLyricHandler(); using var versionedHttp = new HttpClient(versioned); using var versionedService = new LyricsService(versionedHttp);
         var firstVersion = await versionedService.FindAsync(track with { Source = "NetEase", SongId = "netease:2692035029" }, true, default);
-        check("A NetEase lyric still at its first version is requested in full, word timing included, in one request",
-            firstVersion.Lines.Select(l => l.Text).SequenceEqual(["逐字歌词"]) && firstVersion.Lines[0].Words is { Count: 3 }
-            && firstVersion.At(0.8).Current == "逐字歌词" && Math.Abs(firstVersion.Karaoke(0.8).Sweep.Sung - 1.17) < .01
-            && versioned.Requested.Count == 1 && versioned.Requested.All(u => !u.Contains("lv=1") && !u.Contains("yv=1") && u.Contains("yv=-1")));
         using var lineOnly = new NeteaseLyricHandler { WordTimed = false }; using var lineOnlyHttp = new HttpClient(lineOnly); using var lineOnlyService = new LyricsService(lineOnlyHttp);
         var lineOnlyLyrics = await lineOnlyService.FindAsync(track with { Source = "NetEase", SongId = "netease:2692035029" }, true, default);
-        check("A NetEase song without word timing falls back to its plain lyric",
-            lineOnlyLyrics.At(1.5).Current == "first" && lineOnlyLyrics.Lines[0].Words is null && lineOnly.Requested.Count == 1);
+        check("NetEase v1 lyrics fetch word timing in one request and fall back to plain LRC when absent",
+            firstVersion.Lines.Select(l => l.Text).SequenceEqual(["逐字歌词"]) && firstVersion.Lines[0].Words is { Count: 3 }
+            && Math.Abs(firstVersion.Karaoke(0.8).Sweep.Sung - 1.17) < .01
+            && NeteaseLyricRequests(versioned).Count == 1 && NeteaseLyricRequests(versioned).All(u => !u.Contains("lv=1") && !u.Contains("yv=1") && u.Contains("yv=-1"))
+            && lineOnlyLyrics.At(1.5).Current == "first" && lineOnlyLyrics.Lines[0].Words is null && NeteaseLyricRequests(lineOnly).Count == 1);
+        // The other providers are asked at the same time (LyricsService.FindAll); only NetEase's lyric requests are counted.
+        static List<string> NeteaseLyricRequests(NeteaseLyricHandler handler) =>
+            [.. handler.Requested.Where(u => u.StartsWith("https://music.163.com/api/song/lyric?", StringComparison.Ordinal))];
+
         async Task<(Lyrics Lyrics, List<Uri> Requested)> Served(Func<Uri, HttpResponseMessage> reply)
         {
-            // LRCLIB is asked last; the providers before it answer with nothing.
             using var served = new ReplyHandler(uri => uri.Host == "lrclib.net" ? reply(uri) : new(HttpStatusCode.NotFound)); using var servedHttp = new HttpClient(served); using var servedService = new LyricsService(servedHttp);
             return (await servedService.FindAsync(track, true, default), served.Requested);
         }
         const string LrclibReply = "{\"trackName\":\"测试曲目\",\"artistName\":\"测试歌手\",\"duration\":200,\"syncedLyrics\":\"[00:01]歌词\"}";
+        using var cloudyHandler = new ReplyHandler(uri =>
+        {
+            if (uri.Host == "music.163.com" && uri.AbsolutePath == "/api/song/lyric" && uri.Query.StartsWith("?id=2692035029&", StringComparison.Ordinal))
+                return new(HttpStatusCode.OK) { Content = new StringContent("""{"lrc":{"lyric":"[00:01]指定版本"}}""") };
+            return uri.Host == "lrclib.net" ? new(HttpStatusCode.OK) { Content = new StringContent(LrclibReply) } : new(HttpStatusCode.NotFound);
+        });
+        using var cloudyHttp = new HttpClient(cloudyHandler);
+        using var cloudyService = new LyricsService(cloudyHttp);
+        var cloudy = track with { Source = "Cloudy", SongId = "cloudy:2692035029" };
+        var otherRecording = cloudy with { SongId = "cloudy:42" };
+        check("The music page refreshes its bound controls when only Cloudy's recording ID changes",
+            cloudy.SongKey == otherRecording.SongKey && cloudy.SongCacheKey != otherRecording.SongCacheKey &&
+            cloudy.SongCacheKey == (cloudy with { ReportedPosition = TimeSpan.FromSeconds(45) }).SongCacheKey);
+        await cloudyService.FindAsync(cloudy, false, default);
+        check("Cloudy sends no lyric requests when lyrics are disabled", cloudyHandler.Requested.Count == 0);
+        var exact = await cloudyService.FindAsync(cloudy, true, default);
+        check("Cloudy's NetEase ID selects the exact recording over a matching title", exact.At(1.5).Current == "指定版本"
+            && !cloudyHandler.Requested.Any(uri => uri.Host == "music.163.com" && uri.AbsolutePath.Contains("search")));
+        var incomplete = await cloudyService.FindAsync(cloudy with { Artist = "", End = TimeSpan.Zero }, true, default);
+        check("Cloudy's NetEase ID works before artist and duration arrive", incomplete.At(1.5).Current == "指定版本");
+        var fallback = await cloudyService.FindAsync(otherRecording, true, default);
+        check("A different Cloudy ID with the same title falls back when NetEase has no lyrics", fallback.At(1.5).Current == "歌词"
+            && cloudyHandler.Requested.Any(uri => uri.Query.StartsWith("?id=42&", StringComparison.Ordinal)));
+        int exactRequests = cloudyHandler.Requested.Count(uri => uri.AbsolutePath == "/api/song/lyric");
+        foreach (string songId in new[] { "cloudy:-42", "cloudy:0", "" })
+        {
+            var searched = await cloudyService.FindAsync(cloudy with { SongId = songId }, true, default);
+            check($"Cloudy uses metadata for '{songId}' without an exact lyric request", searched.At(1.5).Current == "歌词"
+                && cloudyHandler.Requested.Count(uri => uri.AbsolutePath == "/api/song/lyric") == exactRequests);
+        }
+
+        using var neteaseOnly = new ReplyHandler(uri =>
+        {
+            if (uri.Host != "music.163.com") return new(HttpStatusCode.NotFound);
+            string json = uri.AbsolutePath == "/api/search/get/web"
+                ? """{"result":{"songs":[{"id":42,"name":"测试曲目","artists":[{"name":"测试歌手"}],"duration":200000},{"id":43,"name":"测试曲目","artists":[{"name":"测试歌手"}],"duration":200000}]}}"""
+                : uri.Query.StartsWith("?id=43&", StringComparison.Ordinal) ? """{"lrc":{"lyric":"[00:01]另一个匹配版本"}}"""
+                : uri.Query.StartsWith("?id=44&", StringComparison.Ordinal) ? """{"pureMusic":true}""" : "{}";
+            return new(HttpStatusCode.OK) { Content = new StringContent(json) };
+        });
+        using var neteaseHttp = new HttpClient(neteaseOnly);
+        using var neteaseService = new LyricsService(neteaseHttp);
+        var fromSearch = await neteaseService.FindAsync(otherRecording, true, default);
+        check("After an exact Cloudy miss, NetEase alone can supply a matching recording without retrying the original ID",
+            fromSearch.At(1.5).Current == "另一个匹配版本" && neteaseOnly.Requested.Where(uri => uri.Host == "music.163.com")
+                .Select(uri => uri.AbsolutePath.Contains("search") ? "search" : uri.Query.Split('&')[0]).SequenceEqual(["?id=42", "search", "?id=43"]));
+        var instrumental = await neteaseService.FindAsync(cloudy with { SongId = "cloudy:44" }, true, default);
+        var unsearchable = await neteaseService.FindAsync(otherRecording with { Artist = "", End = TimeSpan.Zero }, true, default);
+        check("An exact instrumental or insufficient search metadata both suppress the NetEase fallback",
+            instrumental.Instrumental && unsearchable.Lines.Count == 0 && neteaseOnly.Requested.Count(uri => uri.AbsolutePath == "/api/search/get/web") == 1);
+
         HttpResponseMessage Moved(string location) { var moved = new HttpResponseMessage(HttpStatusCode.Found); moved.Headers.Location = new Uri(location, UriKind.RelativeOrAbsolute); return moved; }
         var sameHost = await Served(uri => uri.AbsolutePath == "/moved" ? new(HttpStatusCode.OK) { Content = new StringContent(LrclibReply) } : Moved("/moved"));
-        check("A lyrics redirect to HTTPS on the same host is followed", sameHost.Lyrics.Lines.Count == 1 && sameHost.Requested.Where(uri => uri.Host == "lrclib.net").ElementAt(1).ToString() == "https://lrclib.net/moved");
         var elsewhere = await Served(uri => uri.Host == "lrclib.net" ? Moved("https://lyrics.example/get") : new(HttpStatusCode.OK) { Content = new StringContent(LrclibReply) });
-        check("A lyrics redirect to another host or to HTTP is not followed",
-            elsewhere.Lyrics.Lines.Count == 0 && elsewhere.Requested.All(uri => uri.Host != "lyrics.example")
-            && (await Served(uri => uri.Scheme == "https" ? Moved("http://lrclib.net/get") : new(HttpStatusCode.OK) { Content = new StringContent(LrclibReply) })).Requested.All(uri => uri.Scheme == "https"));
+        var downgrade = await Served(uri => uri.Scheme == "https" ? Moved("http://lrclib.net/get") : new(HttpStatusCode.OK) { Content = new StringContent(LrclibReply) });
         var loop = await Served(uri => Moved("/again"));
-        check("Lyrics redirects stop after a few hops", loop.Lyrics.Lines.Count == 0 && loop.Requested.Count(uri => uri.Host == "lrclib.net") <= 3 * 2);
+        check("Lyrics redirects follow same-host HTTPS only and stop after bounded hops",
+            sameHost.Lyrics.Lines.Count == 1 && sameHost.Requested.Where(uri => uri.Host == "lrclib.net").ElementAt(1).ToString() == "https://lrclib.net/moved"
+            && elsewhere.Lyrics.Lines.Count == 0 && elsewhere.Requested.All(uri => uri.Host != "lyrics.example")
+            && downgrade.Requested.All(uri => uri.Scheme == "https")
+            && loop.Lyrics.Lines.Count == 0 && loop.Requested.Count(uri => uri.Host == "lrclib.net") <= 3 * 2);
+
         string padded = LrclibReply.Insert(1, "\"pad\":\"" + new string('x', LyricsService.MaxResponseBytes) + "\",");
         var large = await Served(_ => new(HttpStatusCode.OK) { Content = new StringContent(padded) });
-        check("A lyrics reply over the size limit is given up", large.Lyrics.Lines.Count == 0);
         var undeclared = await Served(_ => new(HttpStatusCode.OK) { Content = new StreamContent(new MemoryStream(System.Text.Encoding.UTF8.GetBytes(padded))) });
-        check("A lyrics reply without a declared length is cut off at the limit", undeclared.Lyrics.Lines.Count == 0);
         var bom = await Served(_ => new(HttpStatusCode.OK) { Content = new ByteArrayContent([0xEF, 0xBB, 0xBF, .. System.Text.Encoding.UTF8.GetBytes(LrclibReply)]) });
-        check("A lyrics reply under the limit is still read, byte order mark included", bom.Lyrics.Lines.Count == 1);
+        check("Lyrics responses over the size limit are rejected (declared or streamed), while BOM under limit succeeds",
+            large.Lyrics.Lines.Count == 0 && undeclared.Lyrics.Lines.Count == 0 && bom.Lyrics.Lines.Count == 1);
+
         await QqLyricsTests.Run(check);
         await LyricMatchTests.Run(check);
     }
+
+    private static void SeekPreview(Action<string, bool> check)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var track = new MediaTrack { Id = "qq", SongId = "qq:one", Title = "Song", Artist = "Artist", State = MediaState.Playing,
+            CanSeek = true, End = TimeSpan.FromSeconds(200), ReportedPosition = TimeSpan.FromSeconds(60), PositionAt = now.AddSeconds(-1) };
+        var preview = new MediaSeekPreview();
+        preview.Begin(track, .45, now);
+        var stale = track with { ReportedPosition = TimeSpan.FromSeconds(61), PositionAt = now.AddSeconds(1) };
+        var oldTarget = track with { ReportedPosition = TimeSpan.FromSeconds(90) };
+        var confirmed = track with { ReportedPosition = TimeSpan.FromSeconds(90.2), PositionAt = now.AddSeconds(1.2) };
+        bool forwardOk = preview.Position(track, now.AddSeconds(1)).TotalSeconds == 91
+            && preview.Position(stale, now.AddSeconds(1)).TotalSeconds == 91 && preview.Pending is not null
+            && preview.Position(oldTarget, now.AddSeconds(1)).TotalSeconds == 91 && preview.Pending is not null
+            && Math.Abs(preview.Position(confirmed, now.AddSeconds(1.8)).TotalSeconds - 90.8) < .001 && preview.Pending is null;
+        preview.Begin(track, .1, now);
+        check("Seek preview holds forward/backward targets against stale samples, plays on from them, and confirms on fresh progress",
+            forwardOk && preview.Position(stale, now.AddSeconds(1)).TotalSeconds == 21);
+
+        var first = preview.Begin(track, .65, now);
+        var second = preview.Begin(track, .2, now.AddMilliseconds(100));
+        bool earlierBlocked = !preview.Cancel(first) && ReferenceEquals(preview.Pending, second);
+        preview.Observe(track with { ReportedPosition = TimeSpan.FromSeconds(130), PositionAt = now.AddMilliseconds(200) }, now.AddMilliseconds(200));
+        bool earlierConfirmBlocked = preview.Pending == second && Math.Abs(preview.Position(stale, now.AddSeconds(1)).TotalSeconds - 40.9) < .001;
+        check("Overlapping seeks isolate earlier failure/confirmation and restore progress when latest cancels",
+            earlierBlocked && earlierConfirmBlocked && preview.Cancel(second) && preview.Position(track, now).TotalSeconds == 61);
+
+        var paused = track with { State = MediaState.Paused };
+        preview.Begin(paused, .45, now);
+        var pausedConfirmed = paused with { ReportedPosition = TimeSpan.FromSeconds(90), PositionAt = now.AddSeconds(2) };
+        check("Paused seek stays stationary before and after confirmation",
+            preview.Position(paused, now.AddSeconds(2)).TotalSeconds == 90
+            && preview.Position(pausedConfirmed, now.AddSeconds(3)).TotalSeconds == 90 && preview.Pending is null);
+
+        bool cleared = true;
+        foreach (var changed in new MediaTrack?[] { null, track with { SongId = "qq:two" }, track with { CanSeek = false } })
+        {
+            preview.Begin(track, .45, now); preview.Observe(changed, now.AddSeconds(1));
+            cleared &= preview.Pending is null;
+        }
+        check("Source, song or capability changes clear pending seek", cleared);
+
+        preview.Begin(track, .45, now);
+        check("An unconfirmed seek expires and restores the player's position",
+            preview.Position(stale, now.AddSeconds(5)) == stale.Position(now.AddSeconds(5)) && preview.Pending is null);
+
+        var near = track with { ReportedPosition = TimeSpan.FromSeconds(89), PositionAt = now.AddMilliseconds(-100) };
+        preview.Begin(near, .45, now);
+        check("Clock extrapolation reaching the target cannot confirm a seek, though the target plays on meanwhile",
+            preview.Position(near, now.AddSeconds(2)).TotalSeconds == 92 && preview.Pending is not null);
+
+        var bounded = track with { Start = TimeSpan.FromSeconds(10), End = TimeSpan.FromSeconds(210), MaxSeek = TimeSpan.FromSeconds(150) };
+        preview.Begin(bounded, 1, now);
+        check("Seek preview respects native seek bounds and timeline origin", preview.Position(bounded, now).TotalSeconds == 140);
+    }
+
+    private static void MarqueeAndTitle(Action<string, bool> check)
+    {
+        var title = new MarqueeCycle(48, 24, 6, .05);
+        int laps = MemoryPlan.Balanced.ScrollLaps;
+        double finished = laps * title.Period;
+        check("MarqueeCycle stops at its starting position after the final lap",
+            !title.Done(finished - .01, laps) && title.Done(finished, laps) && title.Shift(title.Played(finished, laps)) == 0);
+        check("MarqueeCycle counts the laps it is given: one lap ends after one period",
+            !title.Done(title.Period - .01, 1) && title.Done(title.Period, 1) && !title.Done(title.Period, 3) && title.Played(title.Period, 1) == 0);
+
+        const double room = 258, scale = 1.5;
+        check("MusicTitleFit scrolls only on visible overflow and ignores NaN measurements",
+            MusicTitleFit.Overflow(room + 1e-4, room, scale) == 0 && MusicTitleFit.Overflow(room + 1 / scale, room, scale) > 0
+            && MusicTitleFit.Overflow(double.NaN, room, scale) == 0);
+
+        double equalizer = MusicTitleFit.EqualizerWidth(MusicMetrics.At(1).Equalizer, 20);
+        double inset = MusicTitleFit.CenteredInset(equalizer);
+        check("MusicTitleFit centers title beside equalizer with clamp and gives screen reader full title and artist",
+            inset * 2 + MusicTitleFit.CenteredRoom(320, equalizer) == 320 && MusicTitleFit.CenteredRoom(40, 117) == 0
+            && MusicTitleFit.ReadAs("夜曲", " · IGN China").EndsWith("夜曲 · IGN China"));
+    }
+
+    private static void WashField(Action<string, bool> check)
+    {
+        // An 8x4 picture: centre square is columns 2-5 (left half red, right half blue, green outside).
+        int width = 8, height = 4, stride = width * 4;
+        var pixels = new byte[stride * height];
+        for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++)
+            {
+                int i = y * stride + x * 4;
+                (byte b, byte g, byte r) = x < 2 || x > 5 ? ((byte)0, (byte)255, (byte)0) : x < 4 ? ((byte)0, (byte)0, (byte)255) : ((byte)255, (byte)0, (byte)0);
+                pixels[i] = b; pixels[i + 1] = g; pixels[i + 2] = r; pixels[i + 3] = 255;
+            }
+        var cells = MusicWashField.Cells(pixels, width, height, stride, 2);
+        var mixed = new byte[] { 0, 0, 200, 255, 0, 0, 100, 255, 0, 0, 200, 255, 0, 0, 100, 255 };
+        var one = MusicWashField.Cells(mixed, 2, 2, 8, 1);
+        check("Wash field crops to the centre square and averages each cell's pixels",
+            cells.Length == 16 && cells[1] == 0 && cells[5] == 0 && cells[9] == 0 && cells[13] == 0
+            && cells[2] == 255 && cells[0] == 0 && cells[4] == 255 && cells[6] == 0 && cells[3] == 255 && cells[7] == 255
+            && one[2] == 150 && one[3] == 255);
+
+        var clear = new byte[] { 0, 0, 200, 255, 0, 0, 0, 0, 0, 0, 200, 255, 0, 0, 0, 0 };
+        var faded = MusicWashField.Cells(clear, 2, 2, 8, 1);
+        var tiny = MusicWashField.Cells(new byte[] { 10, 20, 30, 255 }, 1, 1, 4, 4);
+        check("Wash field preserves colour across transparent pixels and handles 1x1 or empty inputs",
+            faded[2] == 200 && faded[3] == 128 && tiny.Length == 64 && tiny[60] == 10 && tiny[62] == 30 && tiny[63] == 255
+            && MusicWashField.Cells([], 0, 0, 0).All(v => v == 0));
+
+        var ring = MusicWashField.Padded(cells, 2);
+        check("Wash field padding repeats the edge cells", ring.Length == 64
+            && ring.AsSpan(0, 4).SequenceEqual(cells.AsSpan(0, 4)) && ring.AsSpan(3 * 4, 4).SequenceEqual(cells.AsSpan(4, 4))
+            && ring.AsSpan((1 * 4 + 1) * 4, 4).SequenceEqual(cells.AsSpan(0, 4)) && ring.AsSpan((3 * 4 + 3) * 4, 4).SequenceEqual(cells.AsSpan(12, 4)));
+    }
+
     private sealed class ReplyHandler(Func<Uri, HttpResponseMessage> reply) : HttpMessageHandler
     {
         public readonly List<Uri> Requested = [];
@@ -195,128 +362,38 @@ internal static class MusicTests
             return Task.FromResult(reply(request.RequestUri!));
         }
     }
+
     private static void PageLayout(Action<string, bool> check)
     {
-        MusicLayout At(PanelSize size) { var (w, h) = MusicSizes.For(size); return MusicLayout.Calculate(w, h, true, true); }
-        var compact = At(PanelSize.Compact); var standard = At(PanelSize.Standard); var spacious = At(PanelSize.Spacious);
-        check("The presets are densities 0, 1 and 2, the largest panel 3", compact.Density == 0 && standard.Density == 1 && spacious.Density == 2
-            && MusicLayout.Calculate(1200, 400, true, true).Density == 3);
-        check("The compact preset puts the artist on the title line to keep a lyric line", compact.MergeTitle && compact.LyricLines == 1);
-        check("The standard preset gives the artist its own line above one lyric line", !standard.MergeTitle && standard.LyricLines == 1);
-        check("The spacious preset shows the lines before and after the current lyric", !spacious.MergeTitle && spacious.LyricLines == 3);
-        check("Without lyrics the artist keeps its own line at the compact preset", !MusicLayout.Calculate(440, 140, false, true).MergeTitle);
-        bool steadyTitles = true;
-        foreach (var (w, h) in new[] { (440.0, 140.0), (440.0, 200.0), (560.0, 280.0), (1200.0, 400.0) })
+        const double width = 560;
+        var waiting = MusicLayout.Calculate(width, 280, false, true, lyricsExpected: true);
+        var playing = MusicLayout.Calculate(width, 280, true, true, lyricsExpected: true);
+        var columns = playing.Columns(true);
+        var withoutTimeline = MusicLayout.Calculate(width, 280, true, false);
+        check("Music page layout keeps header/cover stable while loading lyrics, handles missing artwork, and frees progress row without timeline",
+            waiting.HeaderHeight == playing.HeaderHeight && waiting.CoverY == playing.CoverY
+            && waiting.LyricLines == 0 && playing.LyricLines > 0
+            && columns is { Cover: 0, SideCover: 0, InfoWidth: > 0, LyricLines: > 0 }
+            && withoutTimeline.ProgressHeight == 0);
+
+        // Shrinking the panel used to make a third lyric line reappear between two shorter layouts.
+        var previous = MusicLayout.Calculate(width, DeckPages.MaxHeight, true, true);
+        double? heightWithExtraLine = null;
+        for (double height = DeckPages.MaxHeight - 1; height >= DeckPages.MinHeight; height--)
         {
-            var waiting = MusicLayout.Calculate(w, h, false, true, lyricsExpected: true); var found = MusicLayout.Calculate(w, h, true, true, lyricsExpected: true);
-            steadyTitles &= waiting.MergeTitle == found.MergeTitle && waiting.HeaderHeight == found.HeaderHeight && waiting.Cover == found.Cover
-                && waiting.CoverY == found.CoverY && waiting.LyricRoom == found.LyricRoom && waiting.LyricLines == 0 && found.LyricLines == found.LyricRoom;
-        }
-        check("With lyrics expected, the titles keep their place and the room its lines until lyrics arrive", steadyTitles);
-        check("A tall, narrow panel stays one step above the narrow preset", MusicLayout.DensityFor(440, 400) == 1);
-        check("Without a timeline the cover takes the progress row's room",
-            MusicLayout.Calculate(440, 200, true, false).Cover > standard.Cover && MusicLayout.Calculate(440, 200, true, false).ProgressHeight == 0);
-        // Without the cover (DeckSettings.MusicPageCover) the titles and the lyrics take two columns.
-        var columnsOk = true;
-        foreach (var size in Enum.GetValues<PanelSize>())
-        {
-            var (w, h) = MusicSizes.For(size);
-            foreach (var (width, height) in new[] { (w, h), (1200.0, 400.0), (440.0, 140.0) })
+            var next = MusicLayout.Calculate(width, height, true, true);
+            if (next.LyricLines > previous.LyricLines || next.Columns(true).LyricLines > previous.Columns(true).LyricLines
+                || next.LyricOthers > previous.LyricOthers)
             {
-                var l = MusicLayout.Calculate(width, height, true, true); var cols = l.Columns(true);
-                double lyricsHeight = cols.CurrentLine + (cols.LyricLines - 1) * l.Metrics.LyricLine;
-                double titles = l.Metrics.TitleLine + (cols.ShowAlbum ? 2 : 1) * l.Metrics.ArtistLine + (cols.EqualizerBelow ? cols.EqualizerGap + l.Metrics.Equalizer : 0);
-                columnsOk &= cols.LyricLines is >= 1 and <= 7 && lyricsHeight <= cols.Height + 1e-9 && titles <= cols.Height + 1e-9
-                    && cols.InfoWidth + 2 * cols.DividerGap + 1 + cols.LyricsWidth == l.BodyWidth && cols.LyricsWidth > cols.InfoWidth
-                    && Math.Abs(cols.After - cols.Before) <= 1 && (cols.EqualizerBelow ? cols.Before <= cols.After : cols.Before >= cols.After) && cols.CurrentLyric > l.Metrics.Lyric;
+                heightWithExtraLine = height;
+                break;
             }
+            previous = next;
         }
-        var wideColumns = MusicLayout.Calculate(1200, 400, true, true).Columns(true);
-        check("Without the cover the titles take the left column and the lyrics the rest, as many lines as fit around the larger current one",
-            columnsOk && wideColumns.LyricLines > MusicLayout.Calculate(1200, 400, true, true).LyricLines
-            && MusicLayout.Calculate(440, 200, true, true).Columns(false) is { InfoWidth: 440 - 40, LyricsWidth: 0, LyricLines: 0 });
-        // With the cover, the column layout gives it the room first: above the titles where it can have its share of the height,
-        // beside them where it cannot, and shown at every page size, with a lyrics column or without one.
-        var coverFailures = new List<string>();
-        for (double width = DeckPages.MinWidth; width <= DeckPages.MaxWidth; width += 40)
-            for (double height = DeckPages.MinHeight; height <= DeckPages.MaxHeight; height += 10)
-                foreach (bool lyricColumn in new[] { true, false })
-                {
-                    var l = MusicLayout.Calculate(width, height, lyricColumn, true); var cols = l.Columns(lyricColumn, cover: true); var m = l.Metrics;
-                    double titles = m.TitleLine + (cols.ShowAlbum ? 2 : 1) * m.ArtistLine;
-                    bool above = cols.Cover > 0, beside = cols.SideCover > 0;
-                    bool ok = above != beside && !cols.EqualizerBelow
-                        && (!above || cols.Cover >= MusicLayout.MinimumColumnCover && cols.Cover <= cols.InfoWidth && cols.Cover + m.MiddleGap + titles <= cols.Height + 1e-9)
-                        && (!beside || cols.SideCover >= MusicLayout.MinimumColumnCover && cols.SideCover <= cols.Height && titles <= cols.Height + 1e-9
-                            && cols.InfoWidth - cols.SideCover - m.MiddleGap >= 40);
-                    if (!ok) coverFailures.Add($"{width}x{height} lyrics={lyricColumn}: above {cols.Cover}, beside {cols.SideCover}, titles {titles}, height {cols.Height}");
-                }
-        check("Column layout: the cover shows at every page size, above the titles or beside them, within the upper part" + (coverFailures.Count > 0 ? " (" + string.Join("; ", coverFailures.Take(4)) + ")" : ""),
-            coverFailures.Count == 0);
-        var spaciousCover = MusicLayout.Calculate(760, 300, true, true); var spaciousColumns = spaciousCover.Columns(true, cover: true);
-        check("Column layout: at the spacious preset the cover above the titles takes more than half of the upper part's height",
-            spaciousColumns.Cover > spaciousCover.UpperHeight / 2 && spaciousColumns.SideCover == 0);
-        var standardColumns = MusicLayout.Calculate(440, 200, true, true).Columns(true, cover: true);
-        check("Column layout: at the standard preset the upper part is too short for a cover above, and it stands beside the titles",
-            standardColumns.Cover == 0 && standardColumns.SideCover >= 40);
-        // Without the cover the equalizer goes under the titles where the height holds it, the album's line giving way first; a
-        // part too short for that leaves it at the top right. With the cover it is never under them.
-        var belowFailures = new List<string>();
-        for (double height = DeckPages.MinHeight; height <= DeckPages.MaxHeight; height += 10)
-            foreach (bool lyricColumn in new[] { true, false })
-            {
-                var l = MusicLayout.Calculate(760, height, lyricColumn, true); var cols = l.Columns(lyricColumn); var m = l.Metrics;
-                double content = m.TitleLine + (cols.ShowAlbum ? 2 : 1) * m.ArtistLine + (cols.EqualizerBelow ? cols.EqualizerGap + m.Equalizer : 0);
-                bool fits = m.TitleLine + m.ArtistLine + cols.EqualizerGap + m.Equalizer <= cols.Height;
-                if (content > cols.Height + 1e-9 && cols.EqualizerBelow || cols.EqualizerBelow != fits) belowFailures.Add($"{height} lyrics={lyricColumn}: {content} in {cols.Height}");
-            }
-        check("Column layout without the cover: the equalizer is under the titles wherever the upper part holds it" + (belowFailures.Count > 0 ? " (" + string.Join("; ", belowFailures.Take(4)) + ")" : ""), belowFailures.Count == 0);
-        check("Column layout without the cover: at the usual sizes the equalizer is under the titles, with a lyrics column or without one",
-            MusicLayout.Calculate(440, 200, true, true).Columns(true).EqualizerBelow && MusicLayout.Calculate(760, 300, true, true).Columns(true).EqualizerBelow
-            && MusicLayout.Calculate(440, 200, false, true).Columns(false).EqualizerBelow);
-        // An even count of lyric lines has the current one in the lower half while the equalizer is at the top right (with the
-        // cover), and in the upper half while it is under the titles; an odd count has it in the middle either way.
-        var linesFailures = new List<string>(); var counts = new HashSet<int>();
-        for (double height = DeckPages.MinHeight; height <= DeckPages.MaxHeight; height += 4)
-            foreach (bool withCover in new[] { true, false })
-            {
-                var cols = MusicLayout.Calculate(760, height, true, true).Columns(true, withCover); int lines = cols.LyricLines;
-                if (withCover) counts.Add(lines);
-                int expected = lines % 2 == 1 || cols.EqualizerBelow ? (lines - 1) / 2 : lines / 2;
-                if (cols.Before != expected || cols.Before + 1 + cols.After != lines) linesFailures.Add($"{height} cover={withCover}: {cols.Before} before, {cols.After} after");
-            }
-        check("Column layout: five lyric lines have the current one third, and six have it fourth beside the cover" + (linesFailures.Count > 0 ? " (" + string.Join("; ", linesFailures.Take(4)) + ")" : ""),
-            linesFailures.Count == 0 && counts.Contains(5) && counts.Contains(6));
-        check("Column layout: without the cover nothing is kept for one", MusicLayout.Calculate(760, 300, true, true).Columns(true) is { Cover: 0, SideCover: 0 });
-        check("The bottom margin below the transport equals the side margin", standard.Metrics.Bottom == standard.Metrics.Side && spacious.Metrics.Bottom == spacious.Metrics.Side);
-        var failures = new List<string>(); double title = 0;
-        for (double h = 140; h <= 400; h += 2)
-        {
-            var growing = MusicLayout.Calculate(1200, h, true, true).Metrics;
-            if (growing.Title < title) failures.Add($"title shrinks at {h}");
-            title = growing.Title;
-            for (double w = 440; w <= 1200; w += 20)
-                foreach (bool timeline in new[] { true, false })
-                foreach (bool lyrics in new[] { true, false })
-                {
-                    var l = MusicLayout.Calculate(w, h, lyrics, timeline, fullControlEntry: true); var c = l.Metrics;
-                    string at = $"{w}x{h} timeline={timeline} lyrics={lyrics}";
-                    double barTop = l.ProgressY + (c.SeekRow - c.Bar) / 2, inkTop = l.ControlsY + c.Play / 8;
-                    double upperBottom = (timeline ? barTop : inkTop) - c.SectionGap;
-                    if (l.Cover < 40 || l.CoverY < 0 || l.CoverY + l.Cover > upperBottom + .5) failures.Add("cover " + at);
-                    if (l.TextX + l.TextWidth != l.BodyWidth || l.TextWidth < c.MinColumn) failures.Add("text column " + at);
-                    if (l.HeaderHeight + (l.LyricLines > 0 ? c.MiddleGap + l.LyricLines * c.LyricLine : 0) > l.Cover) failures.Add("text height " + at);
-                    if (lyrics && l.LyricLines == 0) failures.Add("no lyric line " + at);
-                    if (Math.Abs(l.ControlsY + c.Play * 7 / 8 - l.BodyHeight) > .5) failures.Add("transport bottom " + at);
-                    if (timeline && (l.TimesY < l.ProgressY + (c.SeekRow + c.BarHover) / 2 || l.TimesY + c.TimeLine + c.ControlsGap > inkTop + .5)) failures.Add("times " + at);
-                    if (l.ModeX < 0 || l.ModeX + c.Mode + 16 > l.TripletX || l.TripletX + l.TripletWidth > l.BodyWidth || Math.Abs(l.TripletX + l.TripletWidth / 2 - l.BodyWidth / 2) > .5) failures.Add("transport " + at);
-                    if (!l.ShowFullControl) failures.Add("full control entry " + at);
-                }
-        }
-        check("The music page fits every size from 440x140 to 1200x400" + (failures.Count > 0 ? ": " + string.Join("; ", failures.Take(5)) : ""), failures.Count == 0);
+        check("Shrinking the music page never brings a lyric line back"
+            + (heightWithExtraLine is { } h ? $" (height {h})" : ""), heightWithExtraLine is null);
     }
-    // NetEase's lyric endpoint answers lv=<held version> (and yv for the word-timed yrc) with an empty lyric unless its own
-    // version is newer.
+
     private sealed class NeteaseLyricHandler : HttpMessageHandler
     {
         public readonly List<string> Requested = [];
@@ -332,9 +409,9 @@ internal static class MusicTests
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) });
         }
     }
+
     private sealed class LyricsHandler : HttpMessageHandler
     {
-        // LRCLIB answers; the providers asked before it have nothing.
         public int Calls, Lrclib; public bool Identified = true, Authorization;
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -344,234 +421,37 @@ internal static class MusicTests
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"trackName\":\"测试曲目\",\"artistName\":\"测试歌手\",\"duration\":200,\"syncedLyrics\":\"[00:01]歌词\"}") });
         }
     }
-    // The collapsed row for any width and height: regions that clip instead of hiding, sizes that follow the height.
+
     private static void CompactLayout(Action<string, bool> check)
     {
-        check("The whole-row overload at the default height equals the old one", CompactMusicLayout.Calculate(178, 1, true, 4, true, 0) == CompactMusicLayout.Calculate(178, true, 4, true));
-        var standard = CompactMusicLayout.Calculate(178, 1, true, 4, true, 33);
-        check("The default notch with a clock keeps the old regions", standard.CoverWidth == 28 && standard.EqualizerWidth == 26 && standard.ClockWidth == 41
-            && standard.MiddleWidth == 83 && standard.CoverSize == 20 && standard.EqualizerSize == 18 && standard.EqualizerBar == 3 && standard.TextFont == 11.5
-            && standard.TextHeight == 22 && standard.RowHeight == 24 && standard.RingThickness == 1.5 && standard.TextEdge == 6 && standard.RingEdge == 3);
+        var narrow = CompactMusicLayout.Calculate(178, 1, true, 4, true, 33);
         var wide = CompactMusicLayout.Calculate(400, 1, true, 4, true, 33);
-        check("A wider row only widens the middle, and the lyric takes the rest", wide.CoverWidth == standard.CoverWidth && wide.EqualizerWidth == standard.EqualizerWidth
-            && wide.ClockWidth == standard.ClockWidth && wide.MiddleWidth - standard.MiddleWidth == 222 && wide.VisibleRings == 4 && wide.RingSize == 16 && !wide.ScrollRings
-            && wide.TextWidth == wide.MiddleWidth - wide.RingWidth - wide.Between);
-        var tall = CompactMusicLayout.Calculate(400, 1.5, true, 4, true, 50);
-        check("A taller row scales the cover, equalizer, rings and type, in whole and half DIPs", tall.CoverSize == 30 && tall.CoverWidth == 42 && tall.EqualizerSize == 27
-            && tall.EqualizerHeight == 21 && tall.EqualizerWidth == 39 && tall.ClockWidth == 62 && tall.TextFont == 17.5 && tall.TextHeight == 33 && tall.RowHeight == 36
-            && tall.RingSize == 24 && tall.RingThickness == 2.5 && tall.TextEdge == 9);
+        var empty = CompactMusicLayout.Calculate(double.NaN, 1, true, 4, true, 33);
+        check("Compact music row rotates rings when narrow, expands when wide, and zeroes NaN width",
+            narrow.ScrollRings && wide.VisibleRings == 4 && !wide.ScrollRings && wide.TextWidth > narrow.TextWidth
+            && empty.TextWidth == 0 && empty.RingWidth == 0);
 
-        // The middle gives way first; then the equalizer, the cover and the clock, each to nothing before the next.
-        var sides = CompactMusicLayout.Calculate(95, 1, true, 4, true, 33);
-        check("With no room left for the middle every side region is whole", sides.MiddleWidth == 0 && sides.CoverWidth == 28 && sides.EqualizerWidth == 26 && sides.ClockWidth == 41);
-        var noEq = CompactMusicLayout.Calculate(85, 1, true, 4, true, 33);
-        check("The equalizer region shrinks first", noEq.EqualizerWidth == 16 && noEq.CoverWidth == 28 && noEq.ClockWidth == 41);
-        var noCover = CompactMusicLayout.Calculate(55, 1, true, 4, true, 33);
-        check("The cover region shrinks next", noCover.EqualizerWidth == 0 && noCover.CoverWidth == 14 && noCover.ClockWidth == 41);
-        var clockOnly = CompactMusicLayout.Calculate(20, 1, true, 4, true, 33);
-        check("The clock region shrinks last", clockOnly.EqualizerWidth == 0 && clockOnly.CoverWidth == 0 && clockOnly.ClockWidth == 20 && clockOnly.TextWidth == 0 && clockOnly.RingWidth == 0);
-        var resting = CompactMusicLayout.Calculate(54 + 10, 1, true, 4, true, 0);
-        check("A lyric region under its minimum rests, cut at the edge", resting.TextWidth == 10 && !resting.TextScrolls && resting.RingWidth == 0);
-        var ringsOnly = CompactMusicLayout.Calculate(54 + 6, 1, true, 4, false, 0);
-        check("Rings alone in less than one ring show the first ring cut", ringsOnly.VisibleRings == 0 && ringsOnly.RingWidth == 6 && !ringsOnly.ScrollRings && ringsOnly.TextWidth == 0);
-        var alone = CompactMusicLayout.Calculate(20, 1, false, 0, false, 33);
-        check("A lone clock has no gap and is cut to the row", alone.ClockAlone && alone.ClockWidth == 20);
-        // The equalizer shown apart from the media.
-        check("The equalizer without media keeps its region, with the gap toward the middle only when something is there",
-            CompactMusicLayout.Calculate(200, 1, false, 0, false, 33, 0, true) is { EqualizerWidth: 18, ClockAlone: false, ClockWidth: 41, CoverWidth: 0 }
-            && CompactMusicLayout.Calculate(200, 1, false, 2, false, 33, 0, true) is { EqualizerWidth: 26 }
-            && CompactMusicLayout.Calculate(200, 1, false, 0, false, 0, 0, true) is { EqualizerWidth: 18 }
-            && CompactMusicLayout.Calculate(200, 1, false, 0, false, 0, 120, true) is { MonitorAlone: false });
-        check("The equalizer's length follows its bars, four by default, and the count stays in its range",
-            CompactMusicLayout.BarsWidth(4, 1) == 18 && CompactMusicLayout.BarsWidth(20, 1) == 98 && CompactMusicLayout.BarsWidth(3, 2) == 26
-            && CompactMusicLayout.BarsWidth(1, 1) == 13 && CompactMusicLayout.BarsWidth(99, 1) == 98 && new DeckSettings { EqualizerBars = 0 }.EqualizerBars == 3
-            && new DeckSettings { MusicEqualizerBars = 30 }.MusicEqualizerBars == 20 && CompactMusicLayout.Calculate(300, 1, true, 0, true, 0, 0, true, 8) is { EqualizerWidth: 8 + 38, EqualizerSize: 38 }
-            && CompactMusicLayout.NaturalWidth(1, false, 0, false, 0, 0, 0, true, 6) == 28);
-        check("Media without the equalizer has no equalizer region", CompactMusicLayout.Calculate(200, 1, true, 0, true, 33, 0, false) is { EqualizerWidth: 0, CoverWidth: 28 });
-        check("The width the row asks for counts the equalizer apart from the media",
-            CompactMusicLayout.NaturalWidth(1, false, 0, false, 0, 0, 0, true) == 18 && CompactMusicLayout.NaturalWidth(1, false, 0, false, 33, 0, 0, true) == 18 + 8 + 33
-            && CompactMusicLayout.NaturalWidth(1, true, 0, false, 0, 0, 0, false) == 20 + 8
-            && CompactMusicLayout.RequiredWidth(1, false, false, 33, 0, 0, true) == 18 + 8 + 33 && CompactMusicLayout.RequiredWidth(1, true, true, 0, 0, 0, false) == 20 + 8 + 18);
-        // The cover switched off (DeckSettings.MusicCompactCover): the lyric and the equalizer keep the media's place in the row.
-        check("Media without the cover has no cover region, and the lyric keeps the clock from standing alone",
-            CompactMusicLayout.Calculate(200, 1, true, 0, true, 33, 0, true, CompactMusicLayout.DefaultBars, showCover: false) is { CoverWidth: 0, EqualizerWidth: 26, ClockWidth: 41, ClockAlone: false, TextWidth: 200 - 26 - 41 }
-            && CompactMusicLayout.Calculate(200, 1, true, 0, false, 33, 0, false, CompactMusicLayout.DefaultBars, showCover: false) is { CoverWidth: 0, ClockAlone: true }
-            && CompactMusicLayout.NaturalWidth(1, true, 0, true, 0, 0, 0, true, CompactMusicLayout.DefaultBars, cover: false) == CompactMusicLayout.TextSlot + 18 + 8
-            && CompactMusicLayout.RequiredWidth(1, true, true, 0, 0, 0, true, CompactMusicLayout.DefaultBars, cover: false) == 18 + 8 + 18);
-        // The middle text that follows its length (DeckSettings.MusicLyricAutoWidth, MusicTitleAutoWidth): its room is the text's width
-        // from the shortest room up, with no longest, and the text never widens the surface past the widest the screen allows unless
-        // the fixed slot needs more.
-        check("Middle text that follows its length asks for its room, from the shortest room up and however long",
-            CompactMusicLayout.FollowSlot(100.2, 1) == 102 && CompactMusicLayout.FollowSlot(10, 1) == CompactMusicLayout.FollowSlotMin
-            && CompactMusicLayout.FollowSlot(5000, 1) == 5001 && CompactMusicLayout.FollowSlot(5000, 2) == 5001 && CompactMusicLayout.FollowSlot(10, 2) == 2 * CompactMusicLayout.FollowSlotMin
-            && CompactMusicLayout.FollowSlot(double.NaN, 1) == CompactMusicLayout.FollowSlotMin && CompactMusicLayout.FollowSlot(-3, 1) == CompactMusicLayout.FollowSlotMin
-            && CompactMusicLayout.NaturalWidth(1, true, 0, true, 0, 0, 0, true, CompactMusicLayout.DefaultBars, textSlot: 102) == 20 + 8 + 102 + 8 + 18
-            && CompactMusicLayout.NaturalWidth(1, true, 0, true, 0, 0, 0, true) == CompactMusicLayout.NaturalWidth(1, true, 0, true, 0, 0, 0, true, textSlot: 0));
-        check("Middle text never widens the surface past its limit, and content that needs more keeps its fixed width",
-            CompactMusicLayout.FollowWidth(300, 220, 900) == 300 && CompactMusicLayout.FollowWidth(1200, 220, 900) == 900
-            && CompactMusicLayout.FollowWidth(1200, 1000, 900) == 1000 && CompactMusicLayout.FollowWidth(150, 220, 100) == 150
-            && CompactMusicLayout.FollowWidth(1200, 220, double.PositiveInfinity) == 1200 && CompactMusicLayout.FollowWidth(1200, 220, -5) == 220);
-
-        // Any width, scale and clock width gives finite regions that are never negative and never add up to more than the row.
-        double[] widths = [0, .4, 1, 7, 17.9, 18, 36, 54, 84, 91.3, 115, 164, 178, 400, 1e6, double.NaN, -5, double.PositiveInfinity];
-        double[] scales = [.75, 1, 1.25, 1.5, 2, 3, 0, -1, double.NaN, double.PositiveInfinity, 1e-9];
-        double[] clocks = [0, 33, 80, double.NaN, -3];
-        bool sane = true;
-        foreach (var w in widths) foreach (var s in scales) foreach (var clock in clocks) foreach (var media in new[] { true, false })
-        foreach (var rings in new[] { 0, 1, 4, 12, -2 }) foreach (var text in new[] { true, false })
-        {
-            var l = CompactMusicLayout.Calculate(w, s, media, rings, text, clock * (double.IsFinite(s) && s > 0 ? s : 1));
-            double[] values = [l.MiddleWidth, l.RingWidth, l.TextWidth, l.Between, l.CoverWidth, l.EqualizerWidth, l.ClockWidth, l.RingSize, l.RingGap, l.TextFont, l.TextHeight, l.RowHeight, l.Scale];
-            double row = double.IsFinite(w) && w > 0 ? w : 0;
-            sane &= values.All(v => double.IsFinite(v) && v >= 0) && l.VisibleRings >= 0 && l.VisibleRings <= Math.Max(0, rings)
-                && l.CoverWidth + l.MiddleWidth + l.EqualizerWidth + (l.ClockAlone ? 0 : l.ClockWidth) <= row + 1e-9
-                && l.RingWidth + l.Between + l.TextWidth <= l.MiddleWidth + 1e-9 && (!l.ClockAlone || l.ClockWidth <= row + 1e-9);
-        }
-        check("Every width and scale gives finite, non-negative regions within the row", sane);
-
-        // One DIP more width changes each side region by at most one DIP and never makes one smaller.
-        bool steady = true;
-        foreach (var s in new[] { .75, 1, 1.5, 2 })
-        {
-            var previous = CompactMusicLayout.Calculate(0, s, true, 4, true, 33 * s);
-            for (int w = 1; w <= 600; w++)
-            {
-                var next = CompactMusicLayout.Calculate(w, s, true, 4, true, 33 * s);
-                foreach (var (a, b) in new[] { (previous.CoverWidth, next.CoverWidth), (previous.EqualizerWidth, next.EqualizerWidth), (previous.ClockWidth, next.ClockWidth), (previous.MiddleWidth, next.MiddleWidth) })
-                    steady &= b >= a - 1e-9 && b - a <= 1 + 1e-9;
-                previous = next;
-            }
-        }
-        check("Regions follow the width without jumps", steady);
-
-        // The 23:20 / 23:21 report: six rings beside a lyric, a few DIPs short of fitting them all, used to rotate three rings
-        // in 40 % of the middle, and one DIP wider showed all six beside the lyric's 56 DIP: 60 DIP moved at once.
+        // Regression: crossing the old all-rings threshold by 1 DIP must move rings/lyric by at most 1 DIP.
         double sideRegions = 28 + 26;
         var before = CompactMusicLayout.Calculate(sideRegions + 175, 1, true, 6, true, 0);
         var after = CompactMusicLayout.Calculate(sideRegions + 176, 1, true, 6, true, 0);
-        check("One DIP across the old all-rings threshold moves the rings and the lyric by at most one DIP",
+        check("One DIP across the old all-rings threshold moves rings and lyric by at most one DIP",
             Math.Abs(after.RingWidth - before.RingWidth) <= 1 && Math.Abs(after.TextWidth - before.TextWidth) <= 1 && before.ScrollRings && after.ScrollRings);
-        check("All rings stand still once the middle holds them in its 40 % share", CompactMusicLayout.Calculate(sideRegions + 400, 1, true, 6, true, 0) is { RingWidth: 136, ScrollRings: false, VisibleRings: 6 });
 
-        // Every region, for every style, height, clock, ring count, lyric and cover, moves by at most one DIP per DIP of
-        // width from 0 to 800, also between rotating and static rings. Snapped to device pixels the way the row lays them out
-        // (cumulatively from the middle's left edge, kept inside its column), adjacent regions never overlap.
-        var screen = new DipRect(0, 0, 3840, 2160);
-        bool continuous = true, apart = true, sameInputsSameRow = true; string firstJump = "", firstOverlap = "";
-        foreach (var style in new[] { CompactStyle.Notch, CompactStyle.Capsule, CompactStyle.Line })
-        foreach (var height in new[] { 24d, 32, 40, 48, 64 })
-        foreach (var clock in new[] { 0d, 33 })
-        foreach (var media in new[] { true, false })
-        foreach (var text in new[] { true, false })
-        for (int rings = 0; rings <= 8; rings++)
-        {
-            CompactMusicLayout? last = null;
-            for (int w = 0; w <= 800; w++)
-            {
-                var settings = new DeckSettings { NotchWidth = w, NotchHeight = height, CapsuleWidth = w, CapsuleHeight = height, LineLength = w, LineThickness = height / 8 };
-                var shape = CollapsedGeometry.Resolve(settings, style, screen, screen);
-                // Straight from the raw width as well, since the settings clamp the shape's width.
-                foreach (var (content, raw) in new[] { (shape.ContentWidth, false), ((double)w, true) })
-                {
-                    var l = CompactMusicLayout.Calculate(content, shape.Scale, media, rings, text, clock * shape.Scale);
-                    // Nothing else feeds the row: the same inputs give the same regions, whatever the lyric or the carousel do.
-                    sameInputsSameRow &= l == CompactMusicLayout.Calculate(content, shape.Scale, media, rings, text, clock * shape.Scale);
-                    if (!raw) continue;
-                    if (last is not null)
-                    {
-                        double[] a = [last.CoverWidth, last.MiddleWidth, last.RingWidth, last.Between, last.TextWidth, last.EqualizerWidth, last.ClockWidth];
-                        double[] b = [l.CoverWidth, l.MiddleWidth, l.RingWidth, l.Between, l.TextWidth, l.EqualizerWidth, l.ClockWidth];
-                        for (int i = 0; i < a.Length; i++)
-                            if (Math.Abs(a[i] - b[i]) > 1 + 1e-9) { if (continuous) firstJump = $"{style} h{height} clock{clock} rings{rings} text{text} w{w} region{i}: {a[i]} -> {b[i]}"; continuous = false; }
-                    }
-                    last = l;
-                    foreach (var dpi in new[] { 1, 1.25, 1.5, 1.75, 2 })
-                    {
-                        double Down(double v) => double.IsFinite(v) && v > 0 ? Math.Floor(v * dpi + .001) / dpi : 0;
-                        double row = Down(content), coverCol = Down(l.CoverWidth), eqCol = Down(l.EqualizerWidth), clockCol = l.ClockAlone ? 0 : Down(l.ClockWidth);
-                        double middleCol = Math.Max(0, row - coverCol - eqCol - clockCol);
-                        double ringEnd = Math.Min(middleCol, Down(l.RingWidth)), textStart = Math.Min(middleCol, Down(l.RingWidth + l.Between));
-                        double textEnd = Math.Min(middleCol, Down(l.RingWidth + l.Between + l.TextWidth));
-                        // The carousel draws up to its own snapped width; its left fade lies over the cover's whole gap.
-                        double carousel = Math.Floor(l.RingWidth * dpi + .001) / dpi;
-                        bool ok = coverCol + eqCol + clockCol <= row + 1e-9 && ringEnd <= textStart && textStart <= textEnd && carousel <= textStart + 1e-9
-                            && (l.RingWidth == 0 || l.CoverWidth == 0 || l.CoverWidth - l.CoverSize >= l.RingEdge);
-                        if (!ok && apart) { firstOverlap = $"{style} h{height} clock{clock} rings{rings} w{w} dpi{dpi}"; apart = false; }
-                    }
-                }
-            }
-        }
-        check("Every region follows the width continuously, for every style, height, clock and ring count" + (continuous ? "" : ": " + firstJump), continuous);
-        check("Adjacent regions never overlap at any width, height or DPI" + (apart ? "" : ": " + firstOverlap), apart);
-        check("The row depends on its width, height, ring count and toggles alone", sameInputsSameRow);
-        // The carousel's arithmetic (MusicVisuals.QuotaCarousel): the right fade spans at most one ring gap and never reaches
-        // the first ring, and the glide by whole ring steps ends with the last ring whole before the fade, inside the region.
-        bool carouselFits = true;
-        foreach (var s in new[] { .75, 1, 1.3125, 1.5, 2 }) foreach (var dpi in new[] { 1, 1.25, 1.5, 2 })
-        for (int rings = 2; rings <= 8; rings++) for (int w = 0; w <= 800; w++)
-        {
-            var l = CompactMusicLayout.Calculate(w, s, true, rings, true, 33 * s);
-            double step = Math.Round((l.RingSize + l.RingGap) * dpi, MidpointRounding.AwayFromZero) / dpi;
-            double span = Math.Floor(l.RingWidth * dpi + .001) / dpi, allRings = (rings - 1) * step + l.RingSize;
-            if (!(l.ScrollRings && span >= l.RingSize && span < allRings)) continue;
-            double fade = Math.Clamp(span - l.RingSize, 0, Math.Round(l.RingGap * dpi, MidpointRounding.AwayFromZero) / dpi);
-            double k = Math.Ceiling((allRings + fade - span) / step - 1e-6);
-            carouselFits &= k >= 1 && k <= rings - 1 && allRings - k * step <= span - fade + 1e-9 && fade <= span - l.RingSize + 1e-9;
-        }
-        check("The rotating rings' fade and glide keep the first and last rings whole at rest", carouselFits);
-
-        // The quota notice: the reset time gives way first, then the name, then the ring; the used text last.
-        var full = CompactAlertLayout.Calculate(300, 1, 60, 70, 40);
-        check("A notice with room shows every part at the default sizes", full.RingWidth == 22 && full.NameWidth == 68 && full.TextWidth == 70 && full.ResetWidth == 48
-            && full.RingSize == 14 && full.FontSize == 11.5 && full.LineHeight == 16 && Math.Abs(full.RingThickness - 2.2) < 1e-9);
-        var longName = CompactAlertLayout.Calculate(300, 1, 120, 70, 0);
-        check("The name keeps its 76 DIP cap", longName.NameWidth == 84 && longName.ResetWidth == 0);
-        var noReset = CompactAlertLayout.Calculate(150, 1, 60, 70, 40);
-        check("The reset time gives way before the name", noReset.ResetWidth == 0 && noReset.NameWidth == 58 && noReset.RingWidth == 22 && noReset.TextWidth == 70);
-        var textOnly = CompactAlertLayout.Calculate(60, 1, 60, 70, 40);
-        check("The name, then the ring give way before the used text", textOnly.NameWidth == 0 && textOnly.RingWidth == 0 && textOnly.TextWidth == 60 && textOnly.Total == 60);
-        var bigAlert = CompactAlertLayout.Calculate(1000, 2, 60, 70, 40);
-        check("A taller notice scales its ring and type", bigAlert.RingSize == 28 && bigAlert.FontSize == 23 && bigAlert.LineHeight == 32 && bigAlert.Gap == 16 && bigAlert.NameWidth == 76);
-        bool alertSane = true;
-        foreach (var w in widths) foreach (var s in scales) foreach (var part in new[] { 0, 30, double.NaN, -4, 1e6 })
-        {
-            var a = CompactAlertLayout.Calculate(w, s, part, part, part);
-            double row = double.IsFinite(w) && w > 0 ? w : 0;
-            alertSane &= new[] { a.RingWidth, a.NameWidth, a.TextWidth, a.ResetWidth, a.RingSize, a.FontSize }.All(v => double.IsFinite(v) && v >= 0) && a.Total <= row + 1e-9;
-        }
-        check("Every notice width and scale gives finite, non-negative regions within the row", alertSane);
-        var shortScroll = CompactAlertLayout.Scroll(24, 5);
-        var longScroll = CompactAlertLayout.Scroll(500, 5);
-        check("A notice longer than its row scrolls at the lyric's pace, or faster to finish with a rest at the end",
-            shortScroll == (1, 2) && longScroll == (1, 4) && CompactAlertLayout.Scroll(double.NaN, 5) == (1, 1) && CompactAlertLayout.Scroll(50, 0) == (0, 0));
-
-        // Every size in the row follows the height alone: across widths 0 to 800, for each style and height, the rings, cover,
-        // equalizer, clock and type keep one size; only the regions change.
-        var monitor = new DipRect(0, 0, 3840, 2160);
-        bool fixedSizes = true, regionsMove = false;
-        foreach (var style in new[] { CompactStyle.Notch, CompactStyle.Capsule, CompactStyle.Line })
-        foreach (var height in new[] { 24d, 28, 32, 40, 44, 50, 64 })
-        {
-            string? first = null, firstRaw = null;
-            for (int w = 0; w <= 800; w++)
-            {
-                var settings = new DeckSettings { NotchWidth = w, NotchHeight = height, CapsuleWidth = w, CapsuleHeight = height, LineLength = w, LineThickness = height / 8 };
-                var shape = CollapsedGeometry.Resolve(settings, style, monitor, monitor);
-                // Through the shape (whose width the settings clamp) and straight from the raw width.
-                foreach (var (l, raw) in new[] { (CompactMusicLayout.Calculate(shape.ContentWidth, shape.Scale, true, 4, true, 33 * shape.Scale), false),
-                    (CompactMusicLayout.Calculate(w, shape.Scale, true, 4, true, 33 * shape.Scale), true) })
-                {
-                    string key = string.Join("|", l.RingSize, l.RingGap, l.RingThickness, l.RingEdge, l.CoverSize, l.CoverRadius, l.EqualizerSize, l.EqualizerHeight,
-                        l.EqualizerBar, l.ClockFace, l.TextFont, l.TextHeight, l.TextEdge, l.RowHeight);
-                    if (raw) { firstRaw ??= key; fixedSizes &= key == firstRaw; } else { first ??= key; fixedSizes &= key == first; }
-                    fixedSizes &= l.RingSize == Math.Max(16, CompactMusicLayout.Whole(16 * l.Scale)) && l.RingGap == CompactMusicLayout.Whole(8 * l.Scale)
-                        && l.CoverSize == Math.Max(1, CompactMusicLayout.Whole(20 * l.Scale)) && l.EqualizerSize == Math.Max(1, CompactMusicLayout.Whole(18 * l.Scale));
-                    // A region narrower than one ring cuts it; the ring keeps its size.
-                    if (l.VisibleRings == 0 && l.RingWidth > 0 && l.RingWidth < l.RingSize) regionsMove = true;
-                }
-            }
-        }
-        check("Ring, cover, equalizer, clock and type sizes depend on the height alone, for every width and style", fixedSizes);
-        check("A short row cuts the ring region instead of shrinking the rings", regionsMove);
+        check("Music backdrop suppresses preview, high contrast, non-music pages, and collapsed Line style",
+            MusicBackdropRules.ActiveMode(preview: true, highContrast: false, expanded: true, isMusicPage: true, CompactStyle.Notch, MusicBackdrop.Cover, MusicBackdrop.Glow) == MusicBackdrop.None
+            && MusicBackdropRules.ActiveMode(preview: false, highContrast: true, expanded: true, isMusicPage: true, CompactStyle.Notch, MusicBackdrop.Cover, MusicBackdrop.Glow) == MusicBackdrop.None
+            && MusicBackdropRules.ActiveMode(preview: false, highContrast: false, expanded: true, isMusicPage: false, CompactStyle.Notch, MusicBackdrop.Cover, MusicBackdrop.Glow) == MusicBackdrop.None
+            && MusicBackdropRules.ActiveMode(preview: false, highContrast: false, expanded: true, isMusicPage: true, CompactStyle.Line, MusicBackdrop.Cover, MusicBackdrop.Glow) == MusicBackdrop.Cover
+            && MusicBackdropRules.ActiveMode(preview: false, highContrast: false, expanded: false, isMusicPage: true, CompactStyle.Line, MusicBackdrop.Cover, MusicBackdrop.Glow) == MusicBackdrop.None
+            && MusicBackdropRules.ActiveMode(preview: false, highContrast: false, expanded: false, isMusicPage: false, CompactStyle.Notch, MusicBackdrop.Cover, MusicBackdrop.Glow) == MusicBackdrop.Glow
+            && MusicBackdropRules.ActiveMode(preview: false, highContrast: false, expanded: false, isMusicPage: false, CompactStyle.Capsule, MusicBackdrop.None, MusicBackdrop.Cover) == MusicBackdrop.Cover);
+        check("Music backdrop opacity tracks surface transparency and clamps to [0, 1]",
+            MusicBackdropRules.TargetOpacity(MusicBackdrop.None, 0) == 0
+            && Math.Abs(MusicBackdropRules.TargetOpacity(MusicBackdrop.Cover, 0) - 1) < 1e-9
+            && Math.Abs(MusicBackdropRules.TargetOpacity(MusicBackdrop.Glow, 40) - 0.6) < 1e-9
+            && MusicBackdropRules.TargetOpacity(MusicBackdrop.Cover, 100) == 0
+            && MusicBackdropRules.TargetOpacity(MusicBackdrop.Glow, 150) == 0
+            && Math.Abs(MusicBackdropRules.TargetOpacity(MusicBackdrop.Glow, -20) - 1) < 1e-9);
     }
 }

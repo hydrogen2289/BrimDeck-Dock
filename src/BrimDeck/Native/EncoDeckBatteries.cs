@@ -38,7 +38,7 @@ internal sealed class EncoDeckBatteries(Dispatcher dispatcher, Action<DeviceSour
     }
 
     public void Refresh() => Try();
-    public void ReadNow() => Try();
+    public void ReadNow(bool woke) => Try();
 
     // The Bluetooth source's list: a device that connects (EncoDeck's headset among them) is the moment to look for EncoDeck.
     public void Consider(IReadOnlyList<DeviceBattery> bluetooth)
@@ -90,16 +90,17 @@ internal sealed class EncoDeckBatteries(Dispatcher dispatcher, Action<DeviceSour
     }
 
     // One ask. A connect timeout of 0 makes one attempt: with no pipe it fails at once, and a pipe busy with another client
-    // gets the pipe's own short default wait. CurrentUserOnly takes only a pipe of this user's (another user's program cannot
+    // gets the pipe's own short default wait. Only a pipe of this user's is asked (PipeOwner: another user's program cannot
     // stand in for EncoDeck), and Identification does not let the other end act as BrimDeck.
     private static async Task<string?> ReadOnceAsync()
     {
         try
         {
             using var pipe = new NamedPipeClientStream(".", EncoDeckBattery.PipeName, PipeDirection.InOut,
-                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly, TokenImpersonationLevel.Identification);
+                PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
             using var timeout = new CancellationTokenSource(Answer);
             await pipe.ConnectAsync(0, timeout.Token);
+            if (!PipeOwner.IsMine(pipe)) return null;
             await pipe.WriteAsync(EncoDeckBattery.Request, timeout.Token);
             await pipe.FlushAsync(timeout.Token);
             using var content = new MemoryStream();

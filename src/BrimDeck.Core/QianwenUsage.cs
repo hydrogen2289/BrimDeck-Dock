@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
@@ -135,61 +136,94 @@ public static class QianwenUsage
         return new(token, expires, account);
     }
 
+    // Cached cs-data console tokens keyed by (edition, access token) to avoid a GenerateCLIAccessToken round-trip on every refresh.
+    private static readonly ConcurrentDictionary<(ProviderId Edition, string AccessToken), string> ConsoleTokens = new();
+    internal static void ClearConsoleTokens() => ConsoleTokens.Clear();
+    internal static void ClearConsoleToken(ProviderId edition)
+    {
+        foreach (var key in ConsoleTokens.Keys)
+            if (key.Edition == edition) ConsoleTokens.TryRemove(key, out _);
+    }
+
     // Reads every part the account has. A part that fails is named in the warnings while the others are shown; a refused sign-in
     // stops the reading.
     public static async Task<Reading> ReadAsync(HttpClient http, Edition edition, Session session, DateTimeOffset now, CancellationToken ct)
     {
         if (session.Expired(now)) throw new RejectedException();
         var client = new Gateway(http, edition, session.AccessToken, ct);
-        var metrics = new List<UsageMetric>();
-        var warnings = new List<string>();
-        var plans = new List<(string Part, string Name)>();
-        var failed = new List<string>();
         bool Failed(Exception ex) => ex is InvalidDataException or JsonException or HttpRequestException or FormatException or InvalidOperationException ||
             ex is OperationCanceledException && !ct.IsCancellationRequested;
-        async Task Part(string part, Func<Task> read, string chinese, string english)
+
+        async Task<(List<UsageMetric> Metrics, List<(string Part, string Name)> Plans, string? FailedPart, string? Warning)> RunPart(
+            string part, Func<List<UsageMetric>, List<(string Part, string Name)>, Task> read, string chinese, string english)
         {
-            try { await read(); }
-            catch (Exception ex) when (Failed(ex)) { failed.Add(part); warnings.Add(Loc.T(chinese + "暂时无法读取", english + " cannot be read right now")); }
+            var partMetrics = new List<UsageMetric>();
+            var partPlans = new List<(string Part, string Name)>();
+            try
+            {
+                await read(partMetrics, partPlans);
+                return (partMetrics, partPlans, null, null);
+            }
+            catch (Exception ex) when (Failed(ex))
+            {
+                return (partMetrics, partPlans, part, Loc.T(chinese + "暂时无法读取", english + " cannot be read right now"));
+            }
         }
 
-        await Part("personal", async () =>
+        // Probe personal first (verifying the main access token via DescribeFrInstances before fanning out, so a refused sign-in
+        // stops after one request).
+        var personalResult = await RunPart("personal", async (partMetrics, partPlans) =>
         {
-            // The newer personal edition (China only) and the older one, each shown when the account has it. One that cannot be read
-            // does not keep the other from being shown.
-            Exception? solo = null;
+            Exception? olderErr = null;
+            Plan? older = null;
+            try { older = Instances(await client.CallAsync("DescribeFrInstances", PlanQuery(edition.PersonalCode, 10)), "个人版"); }
+            catch (Exception ex) when (Failed(ex)) { olderErr = ex; }
+
+            Exception? soloErr = null;
             if (edition.China)
-                try { if (await SoloAsync(client) is { } plan) { plans.Add(("personal", plan.Name)); metrics.Add(plan.Metric); } }
-                catch (Exception ex) when (Failed(ex)) { solo = ex; }
-            if (Instances(await client.CallAsync("DescribeFrInstances", PlanQuery(edition.PersonalCode, 10)), "个人版") is { } older)
-            { plans.Add(("personal", older.Name)); metrics.Add(older.Metric with { Id = "personal-older" }); }
-            if (solo is not null) throw new InvalidDataException(solo.Message, solo);
+                try { if (await SoloAsync(client) is { } plan) { partPlans.Add(("personal", plan.Name)); partMetrics.Add(plan.Metric); } }
+                catch (Exception ex) when (Failed(ex)) { soloErr = ex; }
+
+            if (older is not null) { partPlans.Add(("personal", older.Name)); partMetrics.Add(older.Metric with { Id = "personal-older" }); }
+            if (olderErr is not null) throw olderErr;
+            if (soloErr is not null) throw new InvalidDataException(soloErr.Message, soloErr);
         }, "个人版 Token Plan ", "The personal Token Plan");
 
-        await Part("team", async () =>
+        // Remaining parts are independent once the sign-in is accepted; run them concurrently and merge in deterministic order.
+        var teamTask = RunPart("team", async (partMetrics, partPlans) =>
         {
-            // Both requests describe the same team plan, as the CLIs read them: the seats when the account has them, otherwise the
-            // plan as it was bought before seats. Seats that cannot be read still leave the older reading.
-            // QwenCloud asks for seats only for accounts it has moved to them (QuerySubscriptionGray), as its CLI does; an account it
-            // cannot tell about is read the older way.
             Plan? team = null; Exception? seats = null;
             if (edition.China || await SeatAccountAsync(client))
                 try { team = Seats(await client.CallAsync("GetSeatSubscriptionSummary", new() { ["productCode"] = edition.TeamCode })); }
                 catch (Exception ex) when (Failed(ex)) { seats = ex; }
             team ??= Instances(await client.CallAsync("DescribeFrInstances", PlanQuery(edition.TeamCode, 10)), "团队版");
-            if (team is not null) { plans.Add(("team", team.Name)); metrics.Add(team.Metric); }
+            if (team is not null) { partPlans.Add(("team", team.Name)); partMetrics.Add(team.Metric); }
             var addon = AddonPacks(await client.CallAsync("DescribeFrInstances", PlanQuery(edition.AddonCode, 100)));
-            if (addon is not null) metrics.Add(addon);
+            if (addon is not null) partMetrics.Add(addon);
             if (team is null && seats is not null) throw new InvalidDataException(seats.Message, seats);
         }, "团队版 Token Plan ", "The team Token Plan");
 
-        if (edition.China)
-            await Part("balance", async () => metrics.Add(Balance(await client.CallAsync("GetFundAccountAvailableAmount", []), edition.Currency)), "账户余额", "The balance");
+        var balanceTask = edition.China
+            ? RunPart("balance", async (partMetrics, _) => partMetrics.Add(Balance(await client.CallAsync("GetFundAccountAvailableAmount", []), edition.Currency)), "账户余额", "The balance")
+            : Task.FromResult((Metrics: new List<UsageMetric>(), Plans: new List<(string Part, string Name)>(), FailedPart: (string?)null, Warning: (string?)null));
 
-        await Part("month", async () => metrics.Add(edition.China
+        var monthTask = RunPart("month", async (partMetrics, _) => partMetrics.Add(edition.China
             ? MonthCharge(CostAnalysisTotal(await client.CallAsync("MaasDescribeCostAnalysis", CostAnalysisQuery(now))), edition.Currency, now)
             : MonthCharge(await ConsumeTotalAsync(client, now), edition.Currency, now)), "本月扣费", "This month's charges");
 
+        await Task.WhenAll(teamTask, balanceTask, monthTask);
+
+        var metrics = new List<UsageMetric>();
+        var warnings = new List<string>();
+        var plans = new List<(string Part, string Name)>();
+        var failed = new List<string>();
+        foreach (var r in new[] { personalResult, teamTask.Result, balanceTask.Result, monthTask.Result })
+        {
+            metrics.AddRange(r.Metrics);
+            plans.AddRange(r.Plans);
+            if (r.FailedPart is not null) failed.Add(r.FailedPart);
+            if (r.Warning is not null) warnings.Add(r.Warning);
+        }
         return new(metrics, string.Join(" · ", plans.Select(plan => plan.Name)), warnings) { Failed = failed, Plans = plans };
     }
 
@@ -210,9 +244,10 @@ public static class QianwenUsage
     {
         var subscription = await client.CsDataAsync("zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/subscription", new() { ["commodityCode"] = SoloCode });
         if (subscription.ValueKind != JsonValueKind.Object) return null;
-        var config = await client.CsDataAsync("zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/quota-config", []);
-        var usage = await client.CsDataAsync("zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage", []);
-        return Solo(subscription, config, usage);
+        var configTask = client.CsDataAsync("zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/quota-config", []);
+        var usageTask = client.CsDataAsync("zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage", []);
+        await Task.WhenAll(configTask, usageTask);
+        return Solo(subscription, configTask.Result, usageTask.Result);
     }
 
     public static Plan? Solo(JsonElement subscription, JsonElement config, JsonElement usage)
@@ -398,11 +433,11 @@ public static class QianwenUsage
 
     private static string Base64Url(byte[] bytes) => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
-    // The account requests of one reading. cs-data takes a console token of its own, issued with the sign-in and issued again once
+    // The account requests of one reading. cs-data takes a console token of its own, cached per access token and issued again once
     // when cs-data no longer accepts it.
     private sealed class Gateway(HttpClient http, Edition edition, string token, CancellationToken ct)
     {
-        private string? _console;
+        private string? _console = ConsoleTokens.TryGetValue((edition.Id, token), out var cached) ? cached : null;
 
         public async Task<JsonElement> CallAsync(string action, Dictionary<string, string> parameters, string product = "BssOpenAPI-V3", string? version = null)
         {
@@ -412,7 +447,11 @@ public static class QianwenUsage
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
             using var doc = await SendAsync(http, request, ct);
             var code = doc.RootElement.Get("code").Text();
-            if (code is "ConsoleNeedLogin" or "NotLogin" or "TokenExpired") throw new RejectedException();
+            if (code is "ConsoleNeedLogin" or "NotLogin" or "TokenExpired")
+            {
+                ConsoleTokens.TryRemove((edition.Id, token), out _);
+                throw new RejectedException();
+            }
             if (code != "200") throw new InvalidDataException(code);
             return Copy(doc.RootElement.Get("data"));
         }
@@ -421,20 +460,21 @@ public static class QianwenUsage
         {
             for (int attempt = 0; ; attempt++)
             {
-                _console ??= await ConsoleTokenAsync();
+                var current = _console ??= await ConsoleTokenAsync();
                 var data = new Dictionary<string, object>();
                 foreach (var (key, value) in parameters) data[key] = value;
                 data["cornerstoneParam"] = new Dictionary<string, object> { ["protocol"] = "V2", ["console"] = "ONE_CONSOLE", ["productCode"] = "p_efm", ["switchUserType"] = 3, ["consoleSite"] = "QIANWENAI" };
                 var json = JsonSerializer.Serialize(new Dictionary<string, object> { ["Api"] = api, ["V"] = "1.0", ["Data"] = data });
                 using var request = new HttpRequestMessage(HttpMethod.Post, $"{CsData}?action=BroadScopeAspnGateway&product=sfm_bailian&api={Uri.EscapeDataString(api)}")
                 { Content = new FormUrlEncodedContent([new("params", json), new("region", edition.Region)]) };
-                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _console);
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", current);
                 using var doc = await SendAsync(http, request, ct);
                 var root = doc.RootElement;
                 if (root.Get("code").Text() != "200" || root.Get("successResponse").ValueKind != JsonValueKind.True) throw new InvalidDataException(root.Get("code").Text());
                 var envelope = root.Get("data");
                 if (envelope.Get("errorCode").Text() == "BailianGateway.Login.NotLogined")
                 {
+                    ConsoleTokens.TryRemove((edition.Id, token), out _);
                     if (attempt > 0) throw new RejectedException();
                     _console = null;
                     continue;
@@ -453,6 +493,8 @@ public static class QianwenUsage
             var data = await CallAsync("GenerateCLIAccessToken", [], "ModelStudioRegional", "2026-02-10");
             var console = data.Get("cliAccessToken").Text();
             if (console.Length == 0 || console == token) throw new InvalidDataException();
+            if (ConsoleTokens.Count > 16) ConsoleTokens.Clear();
+            ConsoleTokens[(edition.Id, token)] = console;
             return console;
         }
     }

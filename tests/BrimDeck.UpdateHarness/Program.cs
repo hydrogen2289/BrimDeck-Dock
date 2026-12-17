@@ -6,6 +6,14 @@ using BrimDeck.Updates;
 // one, with its own identity and data folder, so the test never touches the user's BrimDeck installation or settings.
 // Like BrimDeck.exe, the new portable version also runs as the helper that replaces the old version's files.
 if (PortableUpdate.TryRun(args, out var helperExit)) { Environment.ExitCode = helperExit; return; }
+if (args is ["--delete-data", var home])
+{
+    // The uninstaller runs independently of the process that started the update.
+    var parent = Directory.GetParent(home)?.FullName;
+    Environment.ExitCode = parent is not null && File.Exists(Path.Combine(parent, ".update-test-root"))
+        && DataHome.Same(home, Path.Combine(parent, "user-data")) && DataRemoval.DeleteMoved(home) ? 0 : 1;
+    return;
+}
 var testRoot = Environment.GetEnvironmentVariable("BRIMDECK_UPDATE_TEST_ROOT");
 var appId = Environment.GetEnvironmentVariable("BRIMDECK_UPDATE_TEST_APPID");
 var mutexPrefix = Environment.GetEnvironmentVariable("BRIMDECK_UPDATE_TEST_MUTEX");

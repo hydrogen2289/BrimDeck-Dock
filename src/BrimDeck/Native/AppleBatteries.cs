@@ -8,8 +8,9 @@ namespace BrimDeck.Native;
 
 // AirPods and Beats: each bud's and the case's charge, from Apple's proximity pairing advertisement (AppleAdvert), which they
 // send while out of the case or with its lid open. A passive scan (no requests sent) runs only while the page or the collapsed
-// reading shows and an AirPods or Beats device is connected over Bluetooth; only a strong signal (the buds next to the PC)
-// whose family (AirPods or Beats, when the model is known) matches the connected device's name counts. The advertisement carries no address to match
+// reading shows and an AirPods or Beats device is connected over Bluetooth (by its name, or by Apple's id for one the user
+// renamed: AppleAdvert.Owns); only a strong signal (the buds next to the PC) whose family (AirPods or Beats, when the model is
+// known and the name tells one) matches the connected device's counts. The advertisement carries no address to match
 // (it rotates), so a neighbour's AirPods of the same family right next to the PC could be read instead; the signal threshold
 // keeps that to arm's length. Its entry takes the connected device's key, replacing the single level Windows has for it.
 internal sealed class AppleBatteries(Dispatcher dispatcher, Action<DeviceSource, IReadOnlyList<DeviceBattery>> report) : IDeviceSource
@@ -25,8 +26,19 @@ internal sealed class AppleBatteries(Dispatcher dispatcher, Action<DeviceSource,
     // The parts of earbuds, or the one level of a single-unit model (AirPods Max, the one-piece Beats), and the exact AirPods
     // model (AppleAdvert.Product), shown in place of a plain name such as "AirPods".
     private (IReadOnlyList<PartBattery> Parts, BatteryRead? Single, string? Product, DateTimeOffset At)? _last;
+    // The kind each device's advertisement told (AppleAdvert.Kind), by its key, for this session; the roster gives it to the
+    // device (DeviceRoster.Told), also once the buds go quiet in their case, so renamed earbuds keep their icon rather than the
+    // headphones of their Bluetooth class.
+    private readonly Dictionary<string, DeviceKind> _kinds = new(StringComparer.Ordinal);
+    public IReadOnlyDictionary<string, DeviceKind> Kinds => _kinds;
     private DispatcherTimer? _retry;
     private TimeSpan _backOff = FirstRetry;
+    // Deduplicates identical raw BLE payloads on the watcher thread before parsing or marshaling to the UI thread;
+    // still forwards at least every RefreshMs (< Fresh) so the freshness deadline keeps advancing.
+    private const long RefreshMs = 10_000;
+    private readonly object _bleGate = new();
+    private byte[]? _lastRawBytes;
+    private long _lastDispatchedAt;
 
     // It adds to what the Bluetooth source lists; it never lists a device of its own.
     public bool Listed => true;
@@ -35,7 +47,7 @@ internal sealed class AppleBatteries(Dispatcher dispatcher, Action<DeviceSource,
     public void Start(DeviceDemand demand) { _demand = demand; Update(); }
     public void Stop() { _demand = DeviceDemand.None; _target = null; _last = null; Update(); report(DeviceSource.Apple, []); }
     public void Refresh() { }
-    public void ReadNow() { }
+    public void ReadNow(bool woke) { }
     public void Dispose() => Stop();
 
     // Every list the Bluetooth source reports: whether an Apple device is connected, which the scan is for.
@@ -43,13 +55,17 @@ internal sealed class AppleBatteries(Dispatcher dispatcher, Action<DeviceSource,
     // the scan going once they disconnect.
     public void Consider(IReadOnlyList<DeviceBattery> connected)
     {
-        var target = connected.FirstOrDefault(device => device.Address is not null && IsApple(device.Name));
-        if (target?.Key != _target?.Key) _last = null;
+        // One whose name tells its family first: it is the more certain of two.
+        var target = connected.Where(AppleAdvert.Owns).OrderBy(device => AppleAdvert.Family(device.Name) is null).FirstOrDefault();
+        if (target?.Key != _target?.Key)
+        {
+            _last = null;
+            lock (_bleGate) { _lastRawBytes = null; _lastDispatchedAt = 0; }
+        }
         _target = target is null ? null : target with { Source = DeviceSource.Bluetooth };
         Update();
     }
     private void Expire(object? sender, EventArgs e) { _stale?.Stop(); Publish(); }
-    private static bool IsApple(string name) => name.Contains("AirPods", StringComparison.OrdinalIgnoreCase) || name.Contains("Beats", StringComparison.OrdinalIgnoreCase);
 
     private void Update()
     {
@@ -83,6 +99,7 @@ internal sealed class AppleBatteries(Dispatcher dispatcher, Action<DeviceSource,
         _watcher.Stopped -= Stopped;
         try { _watcher.Stop(); } catch { }
         _watcher = null;
+        lock (_bleGate) { _lastRawBytes = null; _lastDispatchedAt = 0; }
     }
 
     // Stopped by the stack rather than by Drop: started again after a while (Update), while it is still wanted.
@@ -110,24 +127,33 @@ internal sealed class AppleBatteries(Dispatcher dispatcher, Action<DeviceSource,
         {
             if (data.CompanyId != AppleAdvert.Company) continue;
             var bytes = data.Data.ToArray();
+            long now = Environment.TickCount64;
+            lock (_bleGate)
+            {
+                if (_lastRawBytes is { } prev && prev.AsSpan().SequenceEqual(bytes) && now - _lastDispatchedAt < RefreshMs)
+                    continue;
+            }
             if (AppleAdvert.Parts(bytes) is not { } parts) continue;
             // A model not in the table (a newer one) is read all the same, as earbuds, the layout every known model shares.
             var model = AppleAdvert.Model(bytes);
             var product = AppleAdvert.Product(bytes);
             var single = AppleAdvert.Single(bytes);
+            var kind = AppleAdvert.Kind(bytes);
             if (parts.Count == 0 && single is null) continue;
+            lock (_bleGate) { _lastRawBytes = bytes; _lastDispatchedAt = now; }
             dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
             {
                 // A scan that hears again has recovered: a later abort starts the back-off from the beginning.
                 _backOff = FirstRetry;
                 if (_target is not { } target) return;
-                // A known model's family must be the connected device's: AirPods for "Koooki's AirPods Pro", Beats for
-                // "Powerbeats Pro". An unknown model's family is not known, so any AirPods or Beats device takes it.
-                string? family = model is null ? null : model.Contains("Beats", StringComparison.OrdinalIgnoreCase) ? "Beats" : "AirPods";
-                if (family is not null && !target.Name.Contains(family, StringComparison.OrdinalIgnoreCase)) return;
+                // A known model's family must be the one the connected device's name tells: AirPods for "Koooki's AirPods Pro",
+                // Beats for "Powerbeats Pro". An unknown model, or a renamed device found by Apple's id, takes any.
+                if (!AppleAdvert.Fits(model, target.Name)) return;
+                bool learned = kind is { } told && (!_kinds.TryGetValue(target.Key, out var known) || known != told);
+                if (kind is { } k) _kinds[target.Key] = k;
                 bool same = _last is { } last && last.Parts.SequenceEqual(parts) && last.Single == single && last.Product == product;
                 _last = (parts, single, product, DateTimeOffset.UtcNow);
-                if (!same) Publish();
+                if (!same || learned) Publish();
             });
         }
     }

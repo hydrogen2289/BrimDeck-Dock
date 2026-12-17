@@ -26,7 +26,7 @@ public sealed class RuleCondition
 {
     public RuleField Field { get; set; }
     public RuleTest Test { get; set; }
-    // Kind: ClipKind names; FileType: FileKind names.
+    // Kind: ContentKind names (ClipContent); FileType: FileKind names.
     public List<string> Values { get; set; } = [];
     // Text and FileName: the text, the TextFormat's name or the pattern. Site, Source and Extension: items separated by commas.
     // Folder: the folder's path.
@@ -99,7 +99,7 @@ public static class ShelfRules
     // ---- One condition ----
     static bool Test(RuleCondition condition, ClipEntry clip) => condition.Field switch
     {
-        RuleField.Kind => condition.Values.Contains(clip.Kind.ToString()),
+        RuleField.Kind => condition.Values.Contains(ClipContent.Of(clip).ToString()),
         RuleField.Text => clip.Kind != ClipKind.Image && TestText(condition, clip.Text),
         RuleField.Site => clip.Kind == ClipKind.Link && Uri.TryCreate(clip.Text.Trim(), UriKind.Absolute, out var uri) && Items(condition.Value).Any(site => OnSite(uri.Host, site)),
         RuleField.Source => ClipboardExclusions.Excludes(Items(condition.Value), clip.Source),
@@ -219,9 +219,19 @@ public static class ShelfRules
         RuleTest.Contains => Loc.T("包含", "contains"), RuleTest.StartsWith => Loc.T("开头是", "starts with"), RuleTest.EndsWith => Loc.T("结尾是", "ends with"),
         RuleTest.Format => Loc.T("是", "is"), _ => Loc.T("符合正则", "matches regex")
     };
-    public static string Name(ClipKind kind) => kind switch
+    public static string Name(ContentKind kind) => kind switch
     {
-        ClipKind.Link => Loc.T("链接", "Link"), ClipKind.Code => Loc.T("代码", "Code"), ClipKind.Color => Loc.T("颜色", "Color"), ClipKind.Image => Loc.T("图片", "Picture"), _ => Loc.T("文字", "Text")
+        ContentKind.Emoji => Loc.T("表情", "Emoji"), ContentKind.Symbol => Loc.T("符号", "Symbol"), ContentKind.Formula => Loc.T("公式", "Formula"),
+        ContentKind.Link => Loc.T("链接", "Link"), ContentKind.Code => Loc.T("代码", "Code"), ContentKind.Color => Loc.T("颜色", "Color"), ContentKind.Image => Loc.T("图片", "Picture"), _ => Loc.T("文字", "Text")
+    };
+    // Shown under the pointer on the kinds that text is told apart into; null for the others.
+    public static string? Example(ContentKind kind) => kind switch
+    {
+        ContentKind.Text => Loc.T("不包括表情、符号和公式", "Not emoji, symbols or formulas"),
+        ContentKind.Emoji => "😀 👍 🎉",
+        ContentKind.Symbol => "→ ★ ℃ ① ±",
+        ContentKind.Formula => Loc.T("LaTeX、MathML、a² + b² = c²", "LaTeX, MathML, a² + b² = c²"),
+        _ => null
     };
     public static string Name(TextFormat format) => format switch
     {
@@ -255,7 +265,7 @@ public static class ShelfRules
         string Apps() => string.Join(Loc.T("、", ", "), Items(c.Value).Select(ClipboardExclusions.ProcessName));
         return c.Field switch
         {
-            RuleField.Kind => string.Join(or, c.Values.Select(v => Enum.TryParse<ClipKind>(v, out var k) ? Name(k) : v)),
+            RuleField.Kind => string.Join(or, c.Values.Select(v => Enum.TryParse<ContentKind>(v, out var k) ? Name(k) : v)),
             RuleField.FileType => string.Join(or, c.Values.Select(v => Enum.TryParse<FileKind>(v, out var k) ? Name(k) : v)),
             RuleField.Site => Loc.T($"{list} 的链接", $"links to {list}"),
             RuleField.Source => Loc.T($"来自 {Apps()}", $"from {Apps()}"),

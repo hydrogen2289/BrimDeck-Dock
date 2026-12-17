@@ -42,7 +42,7 @@ public static partial class LanClipboardLink
         CancellationToken cancellation)
     {
         using var network = new NetworkLifetime(cancellation);
-        await RunOnCurrentNetworkAsync(config, false, (stream, _, token) => session(stream, token), network.Token);
+        await RunOnCurrentNetworkAsync(config, false, (stream, _, token) => session(stream, token), network.Token).ConfigureAwait(false);
     }
 
     // located: the host answered from another address than the one known; the caller keeps it for the next connection.
@@ -50,7 +50,7 @@ public static partial class LanClipboardLink
         Func<SslStream, bool, CancellationToken, Task> session, CancellationToken cancellation, Action<IPAddress, int>? located = null)
     {
         using var network = new NetworkLifetime(cancellation);
-        await RunOnCurrentNetworkAsync(config, true, session, network.Token, located);
+        await RunOnCurrentNetworkAsync(config, true, session, network.Token, located).ConfigureAwait(false);
     }
 
     // A computer that leaves and comes back, a laptop above all, may return with another address. So the host listens on
@@ -81,18 +81,18 @@ public static partial class LanClipboardLink
                 pending = listeners.Select(entry => entry.Listener.AcceptTcpClientAsync(cancellation).AsTask()).ToArray();
                 while (!cancellation.IsCancellationRequested)
                 {
-                    var ready = await Task.WhenAny(pending);
+                    var ready = await Task.WhenAny(pending).ConfigureAwait(false);
                     int index = Array.IndexOf(pending, ready);
-                    using var peer = await ready;
+                    using var peer = await ready.ConfigureAwait(false);
                     pending[index] = listeners[index].Listener.AcceptTcpClientAsync(cancellation).AsTask();
                     using var timeout = Timed(cancellation);
                     try
                     {
                         ValidateRemote(peer, listeners[index].Adapter);
-                        using var stream = await SecureServerAsync(peer, cert, timeout.Token);
-                        byte mode = await ReadProofAsync(stream, Sync, config.Key, timeout.Token, allowImages);
-                        await stream.WriteAsync(new[] { mode }, timeout.Token);
-                        await session(stream, mode == SyncWithImages, cancellation);
+                        using var stream = await SecureServerAsync(peer, cert, timeout.Token).ConfigureAwait(false);
+                        byte mode = await ReadProofAsync(stream, Sync, config.Key, timeout.Token, allowImages).ConfigureAwait(false);
+                        await stream.WriteAsync(new[] { mode }, timeout.Token).ConfigureAwait(false);
+                        await session(stream, mode == SyncWithImages, cancellation).ConfigureAwait(false);
                     }
                     catch (Exception ex) when (RejectedConnection(ex) && !cancellation.IsCancellationRequested) { }
                 }
@@ -103,47 +103,47 @@ public static partial class LanClipboardLink
                 foreach (var entry in listeners) entry.Listener.Stop();
                 foreach (var task in pending)
                 {
-                    try { (await task).Dispose(); }
+                    try { (await task.ConfigureAwait(false)).Dispose(); }
                     catch (Exception ex) when (ex is OperationCanceledException or SocketException or ObjectDisposedException) { }
                 }
-                await answers;
+                await answers.ConfigureAwait(false);
             }
         }
         else
         {
             (ConnectedPeer Peer, byte Mode) connection;
-            try { connection = await DialAsync(IPAddress.Parse(config.Address), config.Port); }
+            try { connection = await DialAsync(IPAddress.Parse(config.Address), config.Port).ConfigureAwait(false); }
             catch (IOException known) when (!cancellation.IsCancellationRequested)
             {
                 // The host is not where it was: it is asked for on this computer's local networks.
                 connection = default;
-                foreach (var device in await LanDiscovery.FindLinkAsync(LanNetwork.Interfaces(), LinkId(config.Key), cancellation))
+                foreach (var device in await LanDiscovery.FindLinkAsync(LanNetwork.Interfaces(), LinkId(config.Key), cancellation).ConfigureAwait(false))
                 {
-                    try { connection = await DialAsync(device.Address, device.Port); }
+                    try { connection = await DialAsync(device.Address, device.Port).ConfigureAwait(false); }
                     catch (IOException) when (!cancellation.IsCancellationRequested) { continue; }
                     located?.Invoke(device.Address, device.Port);
                     break;
                 }
                 if (connection.Peer is null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(known);
             }
-            using (connection.Peer) await session(connection.Peer.Stream, connection.Mode == SyncWithImages, cancellation);
+            using (connection.Peer) await session(connection.Peer.Stream, connection.Mode == SyncWithImages, cancellation).ConfigureAwait(false);
 
             // A host of a version that syncs text only refuses the request for pictures; it is then asked for text alone.
             // A host that did not answer at all is not asked twice.
             async Task<(ConnectedPeer Peer, byte Mode)> DialAsync(IPAddress address, int port)
             {
                 byte mode = allowImages ? SyncWithImages : Sync;
-                try { return (await ConnectSyncAsync(address, port, mode), mode); }
+                try { return (await ConnectSyncAsync(address, port, mode).ConfigureAwait(false), mode); }
                 catch (IOException ex) when (allowImages && ex is not LanPeerOffSubnetException && ex.InnerException is not (SocketException or OperationCanceledException)
                     && !cancellation.IsCancellationRequested)
-                { return (await ConnectSyncAsync(address, port, Sync), Sync); }
+                { return (await ConnectSyncAsync(address, port, Sync).ConfigureAwait(false), Sync); }
             }
             Task<ConnectedPeer> ConnectSyncAsync(IPAddress address, int port, byte requestMode) =>
                 ConnectAsync(address, port, config.Fingerprint, async (stream, token) =>
                 {
-                    await WriteProofAsync(stream, requestMode, config.Key, token);
+                    await WriteProofAsync(stream, requestMode, config.Key, token).ConfigureAwait(false);
                     byte[] accepted = new byte[1];
-                    await stream.ReadExactlyAsync(accepted, token);
+                    await stream.ReadExactlyAsync(accepted, token).ConfigureAwait(false);
                     if (accepted[0] != requestMode) throw new AuthenticationException("LAN authentication failed.");
                 }, cancellation);
         }
@@ -194,9 +194,9 @@ public static partial class LanClipboardLink
             try
             {
                 socket = new TcpClient(new IPEndPoint(local, 0)) { NoDelay = true };
-                await socket.ConnectAsync(address, port, timeout.Token);
-                stream = await SecureClientAsync(socket, pin, timeout.Token);
-                await authenticate(stream, timeout.Token);
+                await socket.ConnectAsync(address, port, timeout.Token).ConfigureAwait(false);
+                stream = await SecureClientAsync(socket, pin, timeout.Token).ConfigureAwait(false);
+                await authenticate(stream, timeout.Token).ConfigureAwait(false);
                 var result = new ConnectedPeer(socket, stream);
                 socket = null;
                 stream = null;
@@ -305,8 +305,8 @@ public static partial class LanClipboardLink
         var bytes = SyncTransport.TextBytes(text);
         byte[] length = new byte[4];
         BinaryPrimitives.WriteInt32BigEndian(length, bytes.Length);
-        await stream.WriteAsync(length, ct);
-        await stream.WriteAsync(bytes, ct);
+        await stream.WriteAsync(length, ct).ConfigureAwait(false);
+        await stream.WriteAsync(bytes, ct).ConfigureAwait(false);
     }
 
     public static async Task WriteImageAsync(Stream stream, LanPng image, CancellationToken ct)
@@ -315,17 +315,17 @@ public static partial class LanClipboardLink
             throw new InvalidDataException("Invalid LAN image size.");
         byte[] header = new byte[4];
         BinaryPrimitives.WriteInt32BigEndian(header, -image.Bytes.Length);
-        await stream.WriteAsync(header, ct);
-        await stream.WriteAsync(image.Bytes, ct);
+        await stream.WriteAsync(header, ct).ConfigureAwait(false);
+        await stream.WriteAsync(image.Bytes, ct).ConfigureAwait(false);
     }
 
     public static async Task<string?> ReadTextAsync(Stream stream, CancellationToken ct) =>
-        (await ReadContentAsync(stream, false, ct) as LanClipboardContent.Text)?.Value;
+        (await ReadContentAsync(stream, false, ct).ConfigureAwait(false) as LanClipboardContent.Text)?.Value;
 
     public static async Task<LanClipboardContent?> ReadContentAsync(Stream stream, bool allowImages, CancellationToken ct)
     {
         byte[] header = new byte[4];
-        await stream.ReadExactlyAsync(header, ct);
+        await stream.ReadExactlyAsync(header, ct).ConfigureAwait(false);
         int length = BinaryPrimitives.ReadInt32BigEndian(header);
         if (length == 0) return null; // Keepalive
         if (length == int.MinValue && allowImages) return new LanClipboardContent.Unpaired();
@@ -333,12 +333,12 @@ public static partial class LanClipboardLink
         {
             if (length < -LanPng.MaxBytes) throw new InvalidDataException("Invalid LAN image frame length.");
             byte[] png = new byte[-length];
-            await stream.ReadExactlyAsync(png, ct);
-            return new LanClipboardContent.Image(await Task.Run(() => LanPng.Validate(png, ct), ct));
+            await stream.ReadExactlyAsync(png, ct).ConfigureAwait(false);
+            return new LanClipboardContent.Image(await Task.Run(() => LanPng.Validate(png, ct), ct).ConfigureAwait(false));
         }
         if (length is < 0 or > SyncTransport.MaxTextBytes) throw new InvalidDataException("Invalid LAN clipboard frame length.");
         byte[] bytes = new byte[length];
-        await stream.ReadExactlyAsync(bytes, ct);
+        await stream.ReadExactlyAsync(bytes, ct).ConfigureAwait(false);
         try { return new LanClipboardContent.Text(SyncTransport.Utf8.GetString(bytes)); }
         catch (DecoderFallbackException ex) { throw new InvalidDataException("Invalid UTF-8 in LAN clipboard frame.", ex); }
     }

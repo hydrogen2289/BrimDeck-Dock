@@ -222,6 +222,7 @@ static class DeviceReadTests
 
     private static void Merges(Action<string, bool> check)
     {
+        // Audeze Maxwell on cable and dongle is one entry (the cable's); Corsair/CompxSplit are covered in DeviceProtocolTests.
         DeviceBattery Audeze(string product, int? percent, bool asleep = false) => new("audeze:3329:" + product, "Audeze Maxwell", DeviceKind.Headphones, DeviceSource.Hid, percent)
             { Hardware = "3329:" + product, Asleep = asleep };
         var dongle = Audeze("4B19", 80);
@@ -229,25 +230,5 @@ static class DeviceReadTests
             Dongles.Shadowed(dongle, [dongle, Audeze("4B1A", 81)]) && Dongles.Shadowed(Audeze("4B18", 80), [Audeze("4B1A", 81)])
             && !Dongles.Shadowed(dongle, [dongle]) && !Dongles.Shadowed(dongle, [dongle, Audeze("4B1A", null, asleep: true)])
             && !Dongles.Shadowed(Audeze("4B1A", 81), [Audeze("4B1A", 81), dongle]));
-
-        check("Corsair: the charge state is asked only of the Virtuoso SE and XT, not of the Void v2 family",
-            Corsair.AsksCharging(Corsair.Find(Corsair.Vendor, 0x0A40)!) && Corsair.AsksCharging(Corsair.Find(Corsair.Vendor, 0x0A62)!)
-            && !Corsair.AsksCharging(Corsair.Find(Corsair.Vendor, 0x2A08)!) && !Corsair.AsksCharging(Corsair.Find(Corsair.Vendor, 0x0A97)!)
-            && !Corsair.AsksCharging(Corsair.Find(Corsair.Vendor, 0x1B7F)!));
-
-        static byte[] Compx(params byte[] head)
-        {
-            var frame = new byte[17]; head.CopyTo(frame, 0);
-            int sum = 0; for (int i = 0; i < 16; i++) sum += frame[i];
-            frame[16] = (byte)(0x55 - sum);
-            return frame;
-        }
-        var dareu = Dongles.CompxSplitFind(0x260D, 0x1074)!;
-        var endgame = Dongles.CompxSplitFind(0x3367, 0x1961)!;
-        check("Compx split: DAREU's answer is checked as its sources check it (data, not an acknowledgement), the Endgame's lengths too",
-            Dongles.CompxSplitBattery(dareu, Compx(0x09, 0x04, 0x00, 0x00, 0x00, 0x0B, 0x5A)) == new BatteryRead(90)
-            && Dongles.CompxSplitBattery(dareu, Compx(0x09, 0x04, 0x01, 0x00, 0x00, 0x02, 0x5A)) is null
-            && Dongles.CompxSplitBattery(endgame, Compx(0x09, 0x04, 0x00, 0x00, 0x00, 0x0B, 0x5A)) is null
-            && Dongles.CompxSplitBattery(endgame, Compx(0x09, 0x04, 0x00, 0x00, 0x00, 0x02, 0x5A)) == new BatteryRead(90));
     }
 }

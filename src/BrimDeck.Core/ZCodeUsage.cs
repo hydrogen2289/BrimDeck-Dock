@@ -18,6 +18,24 @@ public static class ZCodeUsage
     // The name ZCode gives its key in the system's credential store.
     private const string KeyService = "ZCode Credential Encryption";
     public static string Database(string home) => Path.Combine(home, "cli", "db", "db.sqlite");
+
+    // The CLI reads the hook configuration first. storage.sessionDbPath moves just the DB,
+    // independently of that config file, the account and the desktop's Electron profile.
+    internal static string SessionDatabase(string home, string? configured)
+    {
+        if (string.IsNullOrWhiteSpace(configured))
+        {
+            try
+            {
+                using var doc = SharedFile.ReadJson(Path.Combine(home, "cli", "config.json"));
+                configured = doc?.RootElement.Get("storage").Get("sessionDbPath").Text();
+            }
+            catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException) { }
+        }
+        if (configured?.StartsWith("~/", StringComparison.Ordinal) == true && Path.GetDirectoryName(home) is { } profile)
+            configured = Path.Combine(profile, configured[2..]);
+        return DataLocations.AbsolutePath(configured) ?? Database(home);
+    }
     public static string Credentials(string home) => Path.Combine(home, "v2", "credentials.json");
 
     // ZCode stores each credential encrypted (base64url, AES-256-GCM), in one of two forms; a file can hold both.
@@ -70,15 +88,26 @@ public static class ZCodeUsage
         return new(family, apiKeyName is null ? "" : Value(apiKeyName).Trim(), Value("zcodejwttoken").Trim(), Value($"oauth:{family}:access_token").Trim(), DeviceMid(home));
     }
 
-    // The Start Plan balance requires ZCode's device id, which ZCode keeps in v2	elemetry-state.json.
+    // The Start Plan balance requires ZCode's device id, which ZCode keeps in v2\telemetry-state.json.
+    private static readonly object DeviceMidGate = new();
+    private static string _deviceMidPath = "";
+    private static SqliteUsageCache.FileStamp? _deviceMidStamp;
+    private static string _deviceMidValue = "";
+
     private static string DeviceMid(string home)
     {
         try
         {
             var path = Path.Combine(home, "v2", "telemetry-state.json");
-            if (!File.Exists(path)) return "";
+            var stamp = SqliteUsageCache.ReadFileStamp(path);
+            if (stamp is null) return "";
+            lock (DeviceMidGate)
+                if (_deviceMidPath.Equals(path, StringComparison.OrdinalIgnoreCase) && _deviceMidStamp == stamp)
+                    return _deviceMidValue;
             using var doc = SharedFile.Parse(path);
-            return Guid.TryParse(doc.RootElement.Get("deviceMid").Text(), out var id) ? id.ToString() : "";
+            var id = Guid.TryParse(doc.RootElement.Get("deviceMid").Text(), out var parsed) ? parsed.ToString() : "";
+            lock (DeviceMidGate) { _deviceMidPath = path; _deviceMidStamp = stamp; _deviceMidValue = id; }
+            return id;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { return ""; }
     }
@@ -165,17 +194,41 @@ public static class ZCodeUsage
         { Id = "zcode-mcp", Used = (decimal)Math.Max(0, used), Total = (decimal)usage.Get("limit").Number()!.Value, Unit = "次", ResetAt = data.Get("next_refresh_at").Date() };
     }
 
+    private sealed record CachedZCode(List<TokenEntry> Entries, DateTimeOffset? NextFuture);
+
     public static void Read(ProviderSnapshot snapshot, IDesktopSources desktop, string home, DateTimeOffset start, DateTimeOffset now)
+        => Read(snapshot, desktop, home, start, now, null);
+
+    internal static void Read(ProviderSnapshot snapshot, IDesktopSources desktop, string home, DateTimeOffset start, DateTimeOffset now, SqliteUsageCache? cache, string? configured = null)
     {
-        var database = Database(home);
+        var database = SessionDatabase(home, configured);
         snapshot.UsageAvailable = File.Exists(database);
         if (!snapshot.UsageAvailable) { snapshot.UsageNote = Loc.T("未找到本机 ZCode 记录。", "No local ZCode records were found."); return; }
+        var stamp = cache is not null ? SqliteUsageCache.ReadDbStamp(database) : null;
+        var slot = "zcode:tokens:" + database;
+        if (cache is not null && stamp is { } s && cache.TryGet(slot, (s, start), out CachedZCode cached)
+            && (cached.NextFuture is null || now < cached.NextFuture))
+        {
+            snapshot.Entries = cached.Entries;
+            snapshot.UsageNote = Loc.T($"本机 ZCode {start.LocalDateTime:yyyy-MM-dd} 起 · {cached.Entries.Count} 次模型请求", $"Local ZCode since {start.LocalDateTime:yyyy-MM-dd} · " + Loc.Count(cached.Entries.Count, "model request", "model requests"));
+            return;
+        }
         var rows = desktop.QueryDatabase(database,
             "SELECT id, model_id, COALESCE(completed_at, started_at), input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens " +
             "FROM model_usage WHERE status <> 'running' AND started_at >= " + start.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture));
         if (rows is null) { snapshot.UsageComplete = false; snapshot.UsageNote = Loc.T("ZCode 记录暂时无法读取。", "The ZCode records cannot be read right now."); return; }
-        snapshot.Entries = Parse(rows).Where(e => e.Time >= start && e.Time <= now && e.Total > 0).OrderBy(e => e.Time).ToList();
-        snapshot.UsageNote = Loc.T($"本机 ZCode {start.LocalDateTime:yyyy-MM-dd} 起 · {snapshot.Entries.Count} 次模型请求", $"Local ZCode since {start.LocalDateTime:yyyy-MM-dd} · " + Loc.Count(snapshot.Entries.Count, "model request", "model requests"));
+        var entries = new List<TokenEntry>();
+        DateTimeOffset? nextFuture = null;
+        foreach (var e in Parse(rows))
+        {
+            if (e.Total <= 0) continue;
+            if (e.Time > now) { if (nextFuture is null || e.Time < nextFuture) nextFuture = e.Time; continue; }
+            if (e.Time >= start) entries.Add(e);
+        }
+        entries.Sort((a, b) => a.Time.CompareTo(b.Time));
+        if (cache is not null && stamp is { } st) cache.Set(ProviderId.ZCode, slot, (st, start), new CachedZCode(entries, nextFuture));
+        snapshot.Entries = entries;
+        snapshot.UsageNote = Loc.T($"本机 ZCode {start.LocalDateTime:yyyy-MM-dd} 起 · {entries.Count} 次模型请求", $"Local ZCode since {start.LocalDateTime:yyyy-MM-dd} · " + Loc.Count(entries.Count, "model request", "model requests"));
     }
 
     public static IEnumerable<TokenEntry> Parse(IEnumerable<string?[]> rows)
@@ -262,7 +315,8 @@ public sealed class LatestResponse
             var root = await load(timeout.Token);
             if (accept(root)) result = root; else error = new InvalidDataException();
         }
-        catch (Exception ex) when (ex is HttpRequestException or JsonException or InvalidOperationException or OperationCanceledException) { error = ex; }
+        // Every failure is kept here: a caller that took the last result does not wait for this task, so nothing else would see it.
+        catch (Exception ex) when (ex is not OutOfMemoryException) { error = ex; }
         lock (_sync)
         {
             if (account != _account) return;

@@ -15,34 +15,31 @@ internal static class LayoutRetryTests
         {
             window.Show();
             Pump(DispatcherPriority.ApplicationIdle);
-            // The button is laid out once, then its parent is collapsed and the button changes: invalid measure, old width.
             parent.Visibility = Visibility.Collapsed;
             button.Width = 80;
             Pump(DispatcherPriority.ApplicationIdle);
             bool ready() => LayoutRetry.Laid(button);
-            check("a button under a collapsed parent is not ready although it has a width", !ready() && button.ActualWidth > 0);
+            bool notReadyCollapsed = !ready() && button.ActualWidth > 0;
 
             int ran = 0, posted = 0;
             var hooks = Dispatcher.CurrentDispatcher.Hooks;
             DispatcherHookEventHandler count = (_, e) => { if (e.Operation.Priority == DispatcherPriority.Loaded) posted++; };
             hooks.OperationPosted += count;
             LayoutRetry.WhenReady(window, ready, () => ran++);
-            // One frame ended by a timer, so the pump itself posts next to nothing while the retry is watched.
             var wait = new DispatcherFrame();
             var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
             timer.Tick += (_, _) => { timer.Stop(); wait.Continue = false; };
             timer.Start();
             Dispatcher.PushFrame(wait);
             hooks.OperationPosted -= count;
-            Console.WriteLine($"  (Loaded-priority posts while waiting: {posted})");
-            check("waiting for a collapsed parent does not keep posting to the dispatcher", posted < 5);
-            check("it has not run while the button cannot be laid out", ran == 0);
+            check($"waiting under a collapsed parent does not spin dispatcher (posted {posted}) or fire early",
+                notReadyCollapsed && posted < 5 && ran == 0);
 
             parent.Visibility = Visibility.Visible;
             Pump(DispatcherPriority.ApplicationIdle);
-            check("it runs once the button is laid out", ran == 1);
+            bool ranOnce = ran == 1;
             parent.InvalidateMeasure(); Pump(DispatcherPriority.ApplicationIdle);
-            check("and only once", ran == 1);
+            check("LayoutRetry runs once when the button is laid out and does not fire again", ranOnce && ran == 1);
         }
         finally { window.Close(); }
     }

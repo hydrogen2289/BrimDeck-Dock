@@ -170,17 +170,25 @@ public static class QwenWorkUsage
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return []; }
     }
 
-    public static string TextsFile(string roaming, Edition edition) => Path.Combine(DataFolder(roaming, edition), "data", "dynamic-text", "qwenwork.json");
+    public static string TextsFile(string roaming, Edition edition) => TextsFile(DataFolder(roaming, edition));
+    private static string TextsFile(string folder) => Path.Combine(folder, "data", "dynamic-text", "qwenwork.json");
 
     // The names the app shows for its model levels, in the display language: data.<zh|en>.model.<id>.label.
-    public static Dictionary<string, string> LevelNames(string file)
+    public static Dictionary<string, string> LevelNames(string file) => LevelNames(file, null, ProviderId.QwenWorkCn);
+
+    internal static Dictionary<string, string> LevelNames(string file, SqliteUsageCache? cache, ProviderId provider)
     {
+        var stamp = cache is not null ? SqliteUsageCache.ReadFileStamp(file) : null;
+        var slot = "qwenwork:texts:" + file;
+        bool english = Loc.IsEnglish;
+        if (cache is not null && stamp is { } s && cache.TryGet(slot, (s, english), out Dictionary<string, string> cached))
+            return cached;
         var names = new Dictionary<string, string>(StringComparer.Ordinal);
         try
         {
             using var doc = SharedFile.ReadJson(file);
             if (doc is null) return names;
-            foreach (var language in Loc.IsEnglish ? new[] { "en", "zh" } : ["zh", "en"])
+            foreach (var language in english ? new[] { "en", "zh" } : ["zh", "en"])
             {
                 var models = doc.RootElement.Get("data").Get(language).Get("model");
                 if (models.ValueKind != JsonValueKind.Object) continue;
@@ -189,6 +197,7 @@ public static class QwenWorkUsage
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
+        if (cache is not null && stamp is { } st) cache.Set(provider, slot, (st, english), names);
         return names;
     }
 
@@ -198,11 +207,35 @@ public static class QwenWorkUsage
 
     // home is the edition's engine folder (DataLocations.QwenWorkCnHome or QwenWorkHome).
     public static void ReadTokens(ProviderSnapshot snapshot, IDesktopSources desktop, string home, string roaming, Edition edition, DateTimeOffset start, DateTimeOffset now)
+        => ReadTokens(snapshot, desktop, home, DataFolder(roaming, edition), edition, start, now, null);
+
+    internal static void ReadTokens(ProviderSnapshot snapshot, IDesktopSources desktop, string home, string folder, Edition edition, DateTimeOffset start, DateTimeOffset now, SqliteUsageCache? cache)
     {
         var name = ProviderCatalog.Name(edition.Id);
         var databases = Databases(home);
         snapshot.UsageAvailable = databases.Count > 0;
         if (!snapshot.UsageAvailable) { snapshot.UsageNote = Loc.T(Loc.Joined($"未找到本机 {name} 记录。"), $"No local {name} records were found."); return; }
+        var textsFile = TextsFile(folder);
+        var textsStamp = cache is not null ? SqliteUsageCache.ReadFileStamp(textsFile) : null;
+        bool english = Loc.IsEnglish;
+        var dbStamps = cache is not null ? new SqliteUsageCache.DbStamp[databases.Count] : null;
+        bool cacheable = cache is not null;
+        if (cacheable)
+        {
+            for (int i = 0; i < databases.Count; i++)
+            {
+                if (SqliteUsageCache.ReadDbStamp(databases[i]) is { } ds) dbStamps![i] = ds;
+                else { cacheable = false; break; }
+            }
+        }
+        var slot = $"qwenwork:tokens:{edition.Id}:{home}";
+        var stampKey = cacheable ? string.Join('|', databases.Select((db, i) => $"{db}:{dbStamps![i]}")) : "";
+        if (cacheable && cache!.TryGet(slot, (stampKey, textsStamp, english, start), out OpenCodeSqliteReader.CachedRows cached)
+            && (cached.NextFuture is null || now < cached.NextFuture))
+        {
+            Apply(snapshot, name, cached, start);
+            return;
+        }
         var since = start.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture);
         var rows = new List<string?[]>();
         bool complete = true;
@@ -211,29 +244,33 @@ public static class QwenWorkUsage
             var found = desktop.QueryDatabase(database, $"SELECT {Fields} FROM message WHERE json_extract(data, '$.role') = 'assistant' AND time_created >= {since}");
             if (found is null) complete = false; else rows.AddRange(found);
         }
-        var names = LevelNames(TextsFile(roaming, edition));
-        snapshot.Entries = Parse(rows, names, edition).Where(e => e.Time >= start && e.Time <= now && e.Total > 0).OrderBy(e => e.Time).ToList();
-        snapshot.UsageComplete = complete;
-        int sessions = rows.Where(row => row.Length > 1 && row[1] is not null).Select(row => row[1]).Distinct().Count();
-        snapshot.UsageNote = Loc.T(Loc.Joined($"本机 {name} {start.LocalDateTime:yyyy-MM-dd} 起 · {sessions} 个会话 · {snapshot.Entries.Count} 次模型请求"),
-            $"Local {name} since {start.LocalDateTime:yyyy-MM-dd} · " + Loc.Count(sessions, "session", "sessions") + " · " + Loc.Count(snapshot.Entries.Count, "model request", "model requests"));
-        if (!complete) snapshot.UsageNote += Loc.T(" · 部分记录未能读取", " · Some records could not be read");
+        var names = LevelNames(textsFile, cache, edition.Id);
+        var built = OpenCodeSqliteReader.BuildResult(Parse(rows, names, edition), rows, start, now, complete);
+        if (cacheable && complete) cache!.Set(edition.Id, slot, (stampKey, textsStamp, english, start), built);
+        Apply(snapshot, name, built, start);
+    }
+
+    private static void Apply(ProviderSnapshot snapshot, string name, OpenCodeSqliteReader.CachedRows result, DateTimeOffset start)
+    {
+        snapshot.Entries = result.Entries;
+        snapshot.UsageComplete = result.Complete;
+        snapshot.UsageNote = Loc.T(Loc.Joined($"本机 {name} {start.LocalDateTime:yyyy-MM-dd} 起 · {result.Sessions} 个会话 · {result.Entries.Count} 次模型请求"),
+            $"Local {name} since {start.LocalDateTime:yyyy-MM-dd} · " + Loc.Count(result.Sessions, "session", "sessions") + " · " + Loc.Count(result.Entries.Count, "model request", "model requests"));
+        if (!result.Complete) snapshot.UsageNote += Loc.T(" · 部分记录未能读取", " · Some records could not be read");
     }
 
     // Rows of: id, session, time (ms), model, input, cache read, cache write, output, reasoning, cost. A cost of 0 is OpenCode's for
     // a model it has no price for, so it is left for BrimDeck's own prices.
     public static IEnumerable<TokenEntry> Parse(IEnumerable<string?[]> rows, IReadOnlyDictionary<string, string> names, Edition edition)
     {
+        var prefix = ProviderCatalog.Key(edition.Id) + ":";
         foreach (var row in rows)
         {
-            if (row.Length < 10 || string.IsNullOrEmpty(row[0]) || !long.TryParse(row[2], out var millis)) continue;
-            long Count(int i) => double.TryParse(row[i], NumberStyles.Float, CultureInfo.InvariantCulture, out var value) && double.IsFinite(value) ? (long)Math.Clamp(value, 0, 1e15) : 0;
-            DateTimeOffset time;
-            try { time = DateTimeOffset.FromUnixTimeMilliseconds(millis).ToLocalTime(); }
-            catch (ArgumentOutOfRangeException) { continue; }
-            decimal? cost = decimal.TryParse(row[9], NumberStyles.Float, CultureInfo.InvariantCulture, out var amount) && amount > 0 ? amount : null;
+            if (row.Length < 10 || string.IsNullOrEmpty(row[0]) || !OpenCodeSqliteReader.TryParseMillis(row[2], out var time)) continue;
             var model = row[3] ?? "";
-            yield return new TokenEntry(ProviderCatalog.Key(edition.Id) + ":" + row[0], time, names.GetValueOrDefault(model, model), Count(4), Count(5), Count(6), 0, Count(7) + Count(8), cost);
+            yield return new TokenEntry(prefix + row[0], time, names.GetValueOrDefault(model, model),
+                OpenCodeSqliteReader.ParseCount(row[4]), OpenCodeSqliteReader.ParseCount(row[5]), OpenCodeSqliteReader.ParseCount(row[6]),
+                0, OpenCodeSqliteReader.ParseCount(row[7]) + OpenCodeSqliteReader.ParseCount(row[8]), OpenCodeSqliteReader.ParseCost(row[9], requirePositive: true));
         }
     }
 }

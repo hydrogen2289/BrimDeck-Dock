@@ -4,6 +4,7 @@ using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using BrimDeck.Core;
@@ -18,6 +19,7 @@ namespace BrimDeck;
 public partial class MainWindow
 {
     private bool _editCommitting;
+    private System.Windows.Threading.DispatcherTimer? _searchDebounce;
 
     // ---- Header ----
     private void RenderShelfToolbar(double width)
@@ -59,7 +61,7 @@ public partial class MainWindow
             // "×" at the right: it empties the box, or closes the search when the box is already empty.
             // A plain cross, drawn in a 20 DIP square about its middle (10, 10) so it sits centered; a cross laid out by its own bounds
             // is pushed off by its pen. The square is what takes the press.
-            var cross = new Path { Data = Geometry.Parse("M 6.5,6.5 L 13.5,13.5 M 13.5,6.5 L 6.5,13.5"), Stroke = UI.Brush(Look.Tertiary), StrokeThickness = 1.4,
+            var cross = new Path { Data = CachedGeometry("M 6.5,6.5 L 13.5,13.5 M 13.5,6.5 L 6.5,13.5"), Stroke = UI.Brush(Look.Tertiary), StrokeThickness = 1.4,
                 StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round };
             var clear = new Border { Width = 20, Height = 20, Background = Brushes.Transparent, Child = cross, Cursor = Cursors.Hand,
                 HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 0) };
@@ -74,12 +76,17 @@ public partial class MainWindow
                 box.Text = ""; box.Focus();
             };
             host.Children.Add(clear);
-            host.Children.Add(new Path { Data = Geometry.Parse("M 10.5,3.5 A 7,7 0 1 1 10.5,17.5 A 7,7 0 1 1 10.5,3.5 Z M 15.6,15.6 L 21,21"), Stroke = UI.Brush(Look.Tertiary), StrokeThickness = 2,
+            host.Children.Add(new Path { Data = CachedGeometry("M 10.5,3.5 A 7,7 0 1 1 10.5,17.5 A 7,7 0 1 1 10.5,3.5 Z M 15.6,15.6 L 21,21"), Stroke = UI.Brush(Look.Tertiary), StrokeThickness = 2,
                 Stretch = Stretch.Uniform, Width = 12, Height = 12, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(9, 0, 0, 0), IsHitTestVisible = false });
             // The text starts 28 in (the box's padding 26 and the text box's own 2), where the caret blinks; the hint starts just after
             // it, so the caret does not cross its first letter.
             // It names the columns shown (DeckSettings.ShelfShown), and so does the box.
-            string what = Settings.ShelfShown switch
+            // On "表情" and "符号" the clipboard's side looks through the page shown (MainWindow.ShelfPicker.cs).
+            var page = Settings.ShelfShown == ShelfShown.Files ? null : PickerShown;
+            bool alone = Settings.ShelfShown == ShelfShown.Clipboard;
+            string what = page is PickerPage.Emoji ? (alone ? Loc.T("搜索表情", "Search emoji") : Loc.T("搜索表情与文件", "Search emoji and files"))
+                : page is PickerPage.Symbols ? (alone ? Loc.T("搜索符号", "Search symbols") : Loc.T("搜索符号与文件", "Search symbols and files"))
+                : Settings.ShelfShown switch
             {
                 ShelfShown.Clipboard => Loc.T("搜索剪贴板", "Search clipboard"),
                 ShelfShown.Files => Loc.T("搜索文件", "Search files"),
@@ -100,7 +107,7 @@ public partial class MainWindow
         {
             // Drawn as the search button beside it is: a 24-unit drawing with a 2-unit pen shown at 15, in the same glyph style
             // (dimmed at rest, brighter under the pointer), so the two weigh the same.
-            var arrow = new Path { Data = Geometry.Parse("M 4.5,15 V 19.5 H 19.5 V 15 M 12,4 V 14.5 M 7.5,10 L 12,14.5 L 16.5,10"), StrokeThickness = 2,
+            var arrow = new Path { Data = CachedGeometry("M 4.5,15 V 19.5 H 19.5 V 15 M 12,4 V 14.5 M 7.5,10 L 12,14.5 L 16.5,10"), StrokeThickness = 2,
                 StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, StrokeLineJoin = PenLineJoin.Round };
             arrow.SetBinding(Shape.StrokeProperty, new System.Windows.Data.Binding(nameof(Button.Foreground)) { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.FindAncestor, typeof(Button), 1) });
             var canvas = new Canvas { Width = 24, Height = 24 };
@@ -118,7 +125,7 @@ public partial class MainWindow
     }
     private Button ToolbarGlyph(string data, string name, Action click)
     {
-        var path = new Path { Data = Geometry.Parse(data), StrokeThickness = 1.6, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, StrokeLineJoin = PenLineJoin.Round,
+        var path = new Path { Data = CachedGeometry(data), StrokeThickness = 1.6, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, StrokeLineJoin = PenLineJoin.Round,
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
         path.SetBinding(Shape.StrokeProperty, new System.Windows.Data.Binding(nameof(Button.Foreground)) { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.FindAncestor, typeof(Button), 1) });
         var button = new Button { Style = (Style)FindResource("PanelIconButton"), Width = 28, Height = _header.ButtonHeight, Content = path, ToolTip = name, Margin = new Thickness(1, 0, 0, 0) };
@@ -136,18 +143,27 @@ public partial class MainWindow
         {
             _shelfQuery = box.Text;
             if (box.Parent is Grid host) foreach (var hint in host.Children.OfType<TextBlock>().Where(t => Equals(t.Tag, "hint"))) hint.Visibility = box.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-            if (_shelfSearching && IsShelfPage) RenderShelf();
+            if (!_shelfSearching || !IsShelfPage) return;
+            if (box.Text.Length == 0) { _searchDebounce?.Stop(); RenderShelf(); return; }
+            if (_searchDebounce is null)
+            {
+                _searchDebounce = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background, Dispatcher) { Interval = TimeSpan.FromMilliseconds(150) };
+                _searchDebounce.Tick += (_, _) => { _searchDebounce.Stop(); if (_shelfSearching && IsShelfPage) RenderShelf(); };
+            }
+            _searchDebounce.Stop(); _searchDebounce.Start();
         };
         return box;
     }
     private void ShelfSearch_Click(object sender, RoutedEventArgs e)
     {
+        _searchDebounce?.Stop();
         _shelfSearching = true; _shelfDetail = null; _shelfQuery = _searchBox?.Text ?? "";
         RenderShelf();
         BeginTyping(_searchBox);
     }
     private void CloseSearch()
     {
+        _searchDebounce?.Stop();
         _shelfSearching = false; _shelfQuery = "";
         if (_searchBox is not null) _searchBox.Text = "";
         EndTyping();
@@ -159,7 +175,7 @@ public partial class MainWindow
     {
         if (!_expanded || !IsShelfPage) return false;
         if (_shelfMenu?.IsOpen == true) { _shelfMenu.IsOpen = false; return true; }
-        if (_shelfEdit is not null) { _shelfEdit = null; EndTyping(); RenderShelf(); return true; }
+        if (_shelfEdit is not null) { LeaveEdit(); EndTyping(); RenderShelf(); return true; }
         if (_shelfSearching) { CloseSearch(); return true; }
         if (_shelfDetail is not null) { CloseDetail(); return true; }
         return false;
@@ -168,9 +184,10 @@ public partial class MainWindow
     // opening only when one of them was ended: a page closed as it was built opens as it is.
     private void ResetShelf()
     {
+        _searchDebounce?.Stop();
         bool ended = _shelfEdit is not null || _shelfDetail is not null || _shelfSearching || _shelfQuery.Length > 0 || _picked.Count > 0;
         if (_shelfEdit is not null || _shelfSearching) EndTyping();
-        _shelfEdit = null; _shelfDetail = null; _shelfSearching = false; _shelfQuery = ""; _picked.Clear();
+        _shelfEdit = null; _editingNote = false; _editReturn = null; _shelfDetail = null; _shelfSearching = false; _shelfQuery = ""; _picked.Clear();
         if (_searchBox is not null) _searchBox.Text = "";
         _shelfMenu?.SetCurrentValue(ContextMenu.IsOpenProperty, false);
         if (ended && IsShelfPage) _shelfStale = true;
@@ -183,11 +200,19 @@ public partial class MainWindow
         var foreground = PasteInput.Foreground;
         if (PasteInput.IsOther(foreground)) _app.Shelf.TypingTarget = foreground;
         Activate();
-        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, () => { box.Focus(); Keyboard.Focus(box); if (box is TextBox text) text.CaretIndex = text.Text.Length; });
+        // Before the clicked box's own focusing (TakeKeyboardOnClick runs ahead of it), and again in case the activation came later.
+        HoldKeyboard();
+        TraceTyping(box, foreground);
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, () => { HoldKeyboard(); box.Focus(); Keyboard.Focus(box); if (box is TextBox text) text.CaretIndex = text.Text.Length; });
+    }
+    // The panel in front with no window of this thread holding the keyboard takes it, or no box of it could (ThreadFocus).
+    private void HoldKeyboard()
+    {
+        if (ThreadFocus.Restore(new WindowInteropHelper(this).Handle)) PlannerTrace.Note("keyboard focus was with no window; given to the panel");
     }
     // The panel opens without taking the keyboard, so a box that lost it (the panel closed and opened again, or another window was
     // used) takes it back when it is clicked.
-    private void TakeKeyboardOnClick(TextBox box) => box.PreviewMouseLeftButtonDown += (_, _) => { if (!IsActive || !box.IsKeyboardFocusWithin) BeginTyping(box); };
+    private void TakeKeyboardOnClick(Control box) => box.PreviewMouseLeftButtonDown += (_, _) => { if (!IsActive || !box.IsKeyboardFocusWithin) BeginTyping(box); };
     private void EndTyping()
     {
         // A panel holding the keyboard for a hotkey keeps it until it closes (PanelKeyboard): the focus goes back to the search
@@ -198,7 +223,7 @@ public partial class MainWindow
                 System.Windows.Threading.DispatcherPriority.Input);
             return;
         }
-        if (IsActive && PasteInput.IsOther(_app.Shelf.TypingTarget)) PasteInput.Activate(_app.Shelf.TypingTarget);
+        if (IsActive && PasteInput.IsOther(_app.Shelf.TypingTarget)) { PlannerTrace.Note("keyboard given back", stack: true); PasteInput.Activate(_app.Shelf.TypingTarget); }
     }
     private void RefocusTyping()
     {
@@ -208,7 +233,7 @@ public partial class MainWindow
     }
     private void BeginEdit(Guid id)
     {
-        _shelfEdit = id; _shelfDetail = null;
+        _shelfEdit = id; _editingNote = false; _editReturn = null; _shelfDetail = null;
         _editBox = NewEditBox();
         _editBox.Text = ShelfData.Clips.FirstOrDefault(c => c.Id == id)?.Text ?? "";
         RenderShelf();
@@ -223,9 +248,76 @@ public partial class MainWindow
         box.PreviewKeyDown += (_, e) => { if (e.Key == Key.Enter && Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) { e.Handled = true; CommitText(); } };
         return box;
     }
+    // The typing ends: back to the details it was begun from, if the entry is still there, else to the list.
+    private void LeaveEdit()
+    {
+        _shelfEdit = null; _editingNote = false;
+        if (_editReturn is { } back && Find(back.Side, back.Id) is not null) _shelfDetail = back;
+        _editReturn = null;
+    }
+
+    // ---- An entry's note ----
+    // Written in place of the list as a text is edited: one line, the entry it is for shown above it. Enter saves, Esc cancels;
+    // saved empty, the note is gone.
+    private void BeginNote(Guid id)
+    {
+        if (ShelfData.Clips.FirstOrDefault(c => c.Id == id) is not { } clip) return;
+        CloseMenu();
+        _editReturn = _shelfDetail; _shelfDetail = null;
+        _shelfEdit = id; _editingNote = true;
+        _editBox = NewNoteBox();
+        _editBox.Text = clip.Note;
+        RenderShelf();
+        BeginTyping(_editBox);
+    }
+    private TextBox NewNoteBox()
+    {
+        var box = new TextBox { Style = (Style)FindResource("ShelfTextBox"), AcceptsReturn = false, TextWrapping = TextWrapping.NoWrap, MaxLength = Shelf.MaxNote,
+            Padding = new Thickness(8, 0, 8, 0), VerticalContentAlignment = VerticalAlignment.Center };
+        AutomationProperties.SetName(box, Loc.T("备注", "Note"));
+        TakeKeyboardOnClick(box);
+        box.PreviewKeyDown += (_, e) => { if (e.Key == Key.Enter) { e.Handled = true; CommitNote(); } };
+        return box;
+    }
+    private FrameworkElement NoteEditor(ShelfLayout layout)
+    {
+        var box = _editBox ??= NewNoteBox();
+        (box.Parent as Panel)?.Children.Remove(box);
+        box.FontSize = layout.Body; box.Height = layout.Row + 6;
+        var panel = new StackPanel();
+        var clip = ShelfData.Clips.FirstOrDefault(c => c.Id == _shelfEdit);
+        string what = clip is null ? "" : clip.Kind == ClipKind.Image ? Loc.T("图片", "Picture") + $"  {clip.PixelWidth}×{clip.PixelHeight}" : Shelf.FirstLine(clip.Text).First;
+        panel.Children.Add(Label(Loc.T("备注 · ", "Note · ") + Shelf.Shown(what, layout.ClipColumn, layout.Aux), layout.Aux, Look.Tertiary, HorizontalAlignment.Left));
+        box.Margin = new Thickness(0, 6, 0, 0);
+        panel.Children.Add(box);
+        var bar = new Grid { Margin = new Thickness(0, 6, 0, 0) };
+        bar.ColumnDefinitions.Add(new ColumnDefinition()); bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        bar.Children.Add(Label(Loc.T("Enter 保存 · Esc 取消 · 留空则删除备注", "Enter saves · Esc cancels · Empty removes the note"), layout.Aux, Look.Tertiary, HorizontalAlignment.Left));
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal };
+        var cancel = PillButton(Loc.T("取消", "Cancel"), false, () => { LeaveEdit(); EndTyping(); RenderShelf(); });
+        var save = PillButton(Loc.T("保存", "Save"), true, CommitNote); save.Margin = new Thickness(6, 0, 0, 0);
+        buttons.Children.Add(cancel); buttons.Children.Add(save);
+        Grid.SetColumn(buttons, 1); bar.Children.Add(buttons);
+        panel.Children.Add(bar);
+        return panel;
+    }
+    private void CommitNote()
+    {
+        if (_shelfEdit is not { } id || !_editingNote || _editBox is null) return;
+        string note = Shelf.CleanNote(_editBox.Text);
+        _editCommitting = true;
+        LeaveEdit();
+        if (ShelfData.Clips.FirstOrDefault(c => c.Id == id) is { } clip) clip.Note = note;
+        EndTyping();
+        _editCommitting = false;
+        _app.Shelf.Edited();
+        RenderShelf();
+    }
+
     // A text entry edited in place of the list. Ctrl+Enter saves, Esc cancels. New phrases are written in the settings.
     private FrameworkElement TextEditor(ShelfLayout layout)
     {
+        if (_editingNote) return NoteEditor(layout);
         var box = _editBox ??= NewEditBox();
         (box.Parent as Panel)?.Children.Remove(box);
         box.FontSize = layout.Body;
@@ -282,9 +374,10 @@ public partial class MainWindow
     {
         bool wide = ShelfLayout.DetailSide(ContentCanvas.Width);
         var grid = new Grid();
-        FrameworkElement content = side == ShelfSide.Clipboard ? ClipDetail((ClipEntry)Find(side, id)!, layout) : FileDetail((TransferFile)Find(side, id)!, layout);
-        var facts = side == ShelfSide.Clipboard ? ClipFacts((ClipEntry)Find(side, id)!) : FileFacts((TransferFile)Find(side, id)!);
-        var actions = side == ShelfSide.Clipboard ? ClipActions((ClipEntry)Find(side, id)!) : FileActions((TransferFile)Find(side, id)!);
+        var entry = Find(side, id)!;
+        FrameworkElement content = side == ShelfSide.Clipboard ? ClipDetail((ClipEntry)entry, layout) : FileDetail((TransferFile)entry, layout);
+        var facts = side == ShelfSide.Clipboard ? ClipFacts((ClipEntry)entry) : FileFacts((TransferFile)entry);
+        var actions = side == ShelfSide.Clipboard ? ClipActions((ClipEntry)entry) : FileActions((TransferFile)entry);
         if (wide)
         {
             grid.ColumnDefinitions.Add(new ColumnDefinition());
@@ -362,8 +455,28 @@ public partial class MainWindow
         {
             case ClipKind.Image:
             {
-                var image = new Image { Source = _app.Shelf.Picture(clip.Id), Stretch = Stretch.Uniform, StretchDirection = StretchDirection.DownOnly, HorizontalAlignment = HorizontalAlignment.Center };
+                var image = new Image { Source = _app.Shelf.CachedThumb(clip.Id), Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Center };
                 RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.HighQuality);
+                CancellationTokenSource? reading = null;
+                async void LoadPicture(object sender, DependencyPropertyChangedEventArgs args)
+                {
+                    if (!image.IsVisible) { reading?.Cancel(); return; }
+                    using var request = new CancellationTokenSource();
+                    reading = request;
+                    try
+                    {
+                        var picture = await _app.Shelf.ReadDetailPicture(clip.Id, request.Token);
+                        if (!request.IsCancellationRequested)
+                        {
+                            image.IsVisibleChanged -= LoadPicture;
+                            image.StretchDirection = StretchDirection.DownOnly;
+                            image.Source = picture;
+                        }
+                    }
+                    catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+                    finally { if (ReferenceEquals(reading, request)) reading = null; }
+                }
+                image.IsVisibleChanged += LoadPicture;
                 return new Border { Child = image, Margin = new Thickness(0, 2, 0, 2) };
             }
             case ClipKind.Color when Shelf.TryColor(clip.Text, out var c):
@@ -379,8 +492,8 @@ public partial class MainWindow
                     bool copyOnly = Settings.ClipboardClickCopyOnly;
                     var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 2), Cursor = Cursors.Hand, Background = Brushes.Transparent,
                         ToolTip = copyOnly ? Loc.T("单击复制这种写法", "Click to copy this form") : Loc.T("单击粘贴这种写法", "Click to paste this form") };
-                    row.Children.Add(new TextBlock { Text = name, Width = 40, FontFamily = UI.PanelFont, FontSize = layout.Aux, Foreground = UI.Brush(Look.Tertiary), VerticalAlignment = VerticalAlignment.Center });
-                    var text = new TextBlock { Text = value, FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = size - 1, Foreground = UI.Brush(Look.Primary), VerticalAlignment = VerticalAlignment.Center };
+                    row.Children.Add(new BrowserLabel { Text = name, Width = 40, FontFamily = UI.PanelFont, FontSize = layout.Aux, Foreground = UI.Brush(Look.Tertiary), VerticalAlignment = VerticalAlignment.Center });
+                    var text = new BrowserLabel { Text = value, FontFamily = MonoAsciiFont, FontSize = size - 1, Foreground = UI.Brush(Look.Primary), VerticalAlignment = VerticalAlignment.Center };
                     row.Children.Add(text);
                     row.MouseEnter += (_, _) => text.Foreground = UI.Brush(Look.Accent);
                     row.MouseLeave += (_, _) => text.Foreground = UI.Brush(Look.Primary);
@@ -388,7 +501,7 @@ public partial class MainWindow
                     {
                         e.Handled = true;
                         if (!copyOnly) _app.Shelf.Paste(ShelfService.TextData(value), result => text.Text = value + "  " + PasteWord(result));
-                        else if (_app.Shelf.Put(ShelfService.TextData(value))) text.Text = value + "  " + Loc.T("已复制", "Copied");
+                        else text.Text = value + "  " + (_app.Shelf.Put(ShelfService.TextData(value)) ? Loc.T("已复制", "Copied") : ClipboardBusyWord);
                     };
                     forms.Children.Add(row);
                 }
@@ -409,10 +522,10 @@ public partial class MainWindow
             case ClipKind.Code:
             {
                 var lines = clip.Text.Replace("\r\n", "\n").Split('\n');
-                var font = new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI");
+                var font = MonoFont;
                 var grid = new Grid();
                 grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); grid.ColumnDefinitions.Add(new ColumnDefinition());
-                var numbers = new TextBlock { Text = string.Join("\n", Enumerable.Range(1, lines.Length)), FontFamily = font, FontSize = size - 1.5, Foreground = UI.Brush(Look.Tertiary),
+                var numbers = new BrowserLabel { Text = string.Join("\n", Enumerable.Range(1, lines.Length)), FontFamily = font, FontSize = size - 1.5, Foreground = UI.Brush(Look.Tertiary),
                     TextAlignment = TextAlignment.Right, Margin = new Thickness(0, 0, 12, 0) };
                 var code = ReadOnlyText(string.Join("\n", lines), size - 1.5, font); code.TextWrapping = TextWrapping.NoWrap;
                 Grid.SetColumn(code, 1); grid.Children.Add(numbers); grid.Children.Add(code);
@@ -428,7 +541,12 @@ public partial class MainWindow
         var grid = new Grid { VerticalAlignment = VerticalAlignment.Top };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); grid.ColumnDefinitions.Add(new ColumnDefinition());
         double icon = layout.Tier == ShelfTier.Compact ? 32 : 48;
-        var image = new Image { Source = ShelfFiles.Icon(file.Path), Width = icon, Height = icon, VerticalAlignment = VerticalAlignment.Top, Opacity = exists ? 1 : .45, Margin = new Thickness(0, 2, 14, 0) };
+        // Read at the pixels it covers, the panel's scale included, as the tiles' pictures are (LargeSource): the Explorer's icon
+        // (ShelfFiles.Icon) is 32 pixels at 100 %, stretched to 48 and blurred, more so at a panel scale of 150 %. Until it arrives
+        // (FileIconsChanged builds the detail again), and for a file that is gone, the Explorer's icon stands in.
+        int pixels = (int)Math.Ceiling(icon * VisualTreeHelper.GetDpi(this).DpiScaleX * Math.Max(1, _scale));
+        var source = (exists ? ShelfFiles.Large(file.Path, pixels) : null) ?? ShelfFiles.Icon(file.Path);
+        var image = new Image { Source = source, Width = icon, Height = icon, VerticalAlignment = VerticalAlignment.Top, Opacity = exists ? 1 : .45, Margin = new Thickness(0, 2, 14, 0) };
         RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.HighQuality);
         grid.Children.Add(image);
         var text = new StackPanel();
@@ -450,6 +568,9 @@ public partial class MainWindow
         facts.Add(clip.Kind == ClipKind.Image ? (Loc.T("尺寸", "Size"), $"{clip.PixelWidth} × {clip.PixelHeight}", null)
             : (Loc.T("长度", "Length"), Loc.T($"{clip.Text.Length} 字 · {Shelf.LineCount(clip.Text)} 行", $"{clip.Text.Length} chars · {Shelf.LineCount(clip.Text)} lines"), null));
         facts.Add((Loc.T("分类", "Category"), CategoryNames(ShelfSide.Clipboard, clip.Categories), target => OpenMenu(CategoryChoices(ShelfSide.Clipboard, [clip.Id]), target)));
+        // The note, cut short here (the row and the editor show it whole); a click writes it.
+        string note = clip.Note.Length == 0 ? Loc.T("添加备注", "Add note") : clip.Note.Length > NoteFact ? Shelf.Cut(clip.Note, NoteFact).TrimEnd() + "…" : clip.Note;
+        facts.Add((Loc.T("备注", "Note"), note, _ => BeginNote(clip.Id)));
         return facts;
     }
     private List<(string Label, string Value, Action<FrameworkElement>? Change)> FileFacts(TransferFile file)
@@ -462,6 +583,7 @@ public partial class MainWindow
         facts.Add((Loc.T("分类", "Category"), CategoryNames(ShelfSide.Files, file.Categories), target => OpenMenu(CategoryChoices(ShelfSide.Files, [file.Id]), target)));
         return facts;
     }
+    private const int NoteFact = 16;
     // The categories an entry is in, in their order, or "无".
     private string CategoryNames(ShelfSide side, List<Guid> ids) => ShelfData.Categories(side).Where(c => ids.Contains(c.Id)).Select(Shelf.CategoryName).ToList() is { Count: > 0 } names
         ? string.Join(Loc.T("、", ", "), names) : Loc.T("无", "None");
@@ -482,6 +604,7 @@ public partial class MainWindow
             var menu = NewMenu();
             menu.Items.Add(Item(Loc.T("只复制，不粘贴", "Copy only"), () => CopyClip(clip), MenuIcons.Copy));
             if (clip.Kind != ClipKind.Image) menu.Items.Add(Item(Loc.T("编辑…", "Edit…"), () => BeginEdit(clip.Id), MenuIcons.Edit));
+            menu.Items.Add(NoteItem(clip));
             AddFiling(menu, clip);
             menu.Items.Add(Separator());
             menu.Items.Add(Item(Loc.T("删除", "Delete"), () => DeleteClips([clip]), MenuIcons.Delete, danger: true));
@@ -573,7 +696,7 @@ public partial class MainWindow
         }
         if (gone.Count > 0) RemoveFiles(gone);
     }
-    private void CopyPath(TransferFile file) { if (_app.Shelf.Put(ShelfService.TextData(file.Path))) Flash(file.Id, Loc.T("已复制路径", "Path copied")); }
+    private void CopyPath(TransferFile file) => Flash(file.Id, _app.Shelf.Put(ShelfService.TextData(file.Path)) ? Loc.T("已复制路径", "Path copied") : ClipboardBusyWord);
 
     // ---- Menus ----
     // The panel's menus only use and file what is here; categories and phrases are made and changed in the settings. A row has an
@@ -595,18 +718,20 @@ public partial class MainWindow
     }
     private ContextMenu NewMenu() => new() { Style = (Style)FindResource("ShelfMenu") };
     // check: null for an action; false or true for a choice, whose check column shows the one chosen.
-    private MenuItem Item(string label, Action act, string? icon = null, string? hint = null, bool danger = false, bool? check = null, bool enabled = true, string? dot = null, bool star = false)
+    private MenuItem Item(string label, Action act, string? icon = null, string? hint = null, bool danger = false, bool? check = null, bool enabled = true, string? dot = null, bool star = false,
+        FrameworkElement? glyph = null)
     {
         string color = danger ? Look.Hex("danger") : Look.Primary;
         var header = new DockPanel { LastChildFill = true };
         void Lead(FrameworkElement part) { DockPanel.SetDock(part, System.Windows.Controls.Dock.Left); header.Children.Add(part); }
         if (check is { } chosen)
-            Lead(new Path { Data = Geometry.Parse("M 1.5,5.2 L 4,7.7 L 8.5,2.5"), Stroke = UI.Brush(Look.Primary), StrokeThickness = 1.6, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round,
+            Lead(new Path { Data = CachedGeometry("M 1.5,5.2 L 4,7.7 L 8.5,2.5"), Stroke = UI.Brush(Look.Primary), StrokeThickness = 1.6, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round,
                 StrokeLineJoin = PenLineJoin.Round, Width = 10, Height = 10, Margin = new Thickness(1, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center, Visibility = chosen ? Visibility.Visible : Visibility.Hidden });
         if (icon is not null) Lead(MenuGlyph(icon, danger ? color : Look.Secondary));
+        if (glyph is not null) Lead(glyph);
         if (star) { var mark = StarGlyph(10, Look.Secondary, filled: false); mark.Margin = new Thickness(0, 0, 7, 0); mark.VerticalAlignment = VerticalAlignment.Center; Lead(mark); }
         if (dot is not null) Lead(new Ellipse { Width = 7, Height = 7, Fill = UI.Brush(dot), Margin = new Thickness(1, 0, 7, 0), VerticalAlignment = VerticalAlignment.Center });
-        var text = new TextBlock { Text = label, Foreground = UI.Brush(color), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        var text = new BrowserLabel { Text = label, Foreground = UI.Brush(color), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
         header.Children.Add(text);
         var item = new MenuItem { Style = (Style)FindResource("ShelfMenuItem"), Header = header, InputGestureText = hint ?? "", IsEnabled = enabled, ToolTip = label };
         item.ToolTipOpening += (_, e) => { if (!UI.IsCut(text)) e.Handled = true; };
@@ -625,7 +750,7 @@ public partial class MainWindow
     {
         var header = new DockPanel { LastChildFill = true };
         var glyph = MenuGlyph(icon, Look.Secondary); DockPanel.SetDock(glyph, System.Windows.Controls.Dock.Left); header.Children.Add(glyph);
-        header.Children.Add(new TextBlock { Text = label, Foreground = UI.Brush(Look.Primary), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis });
+        header.Children.Add(new BrowserLabel { Text = label, Foreground = UI.Brush(Look.Primary), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis });
         var item = new MenuItem { Style = (Style)FindResource("ShelfMenuItem"), Header = header };
         AutomationProperties.SetName(item, label);
         foreach (var child in items) item.Items.Add(child);
@@ -636,7 +761,7 @@ public partial class MainWindow
     // A 14 DIP line icon drawn on a 16 grid.
     private static Path MenuGlyph(string data, string color) => new()
     {
-        Data = Geometry.Parse(data), Stroke = UI.Brush(color), StrokeThickness = 1.4, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, StrokeLineJoin = PenLineJoin.Round,
+        Data = CachedGeometry(data), Stroke = UI.Brush(color), StrokeThickness = 1.4, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, StrokeLineJoin = PenLineJoin.Round,
         Width = 16, Height = 16, LayoutTransform = new ScaleTransform(.875, .875), Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center
     };
     private Separator Separator() => new() { Style = (Style)FindResource("ShelfMenuSeparator") };
@@ -647,14 +772,30 @@ public partial class MainWindow
         if (_shelfMenu is { IsOpen: true } menu) menu.IsOpen = false;
     }
     // The menu's frame keeps 12 DIP around it for its shadow (ShelfResources.xaml); the offsets take that back.
-    private void OpenMenu(ContextMenu menu, FrameworkElement target, bool atPointer = false)
+    // 从按钮下方弹出时，偏移量按按钮的坐标计算，WPF 换算到屏幕时已经乘上面板的缩放；
+    // 跟随鼠标弹出时，WPF 只按屏幕 DPI 换算偏移量，所以只在这种情况下乘 _scale。
+    // alignRight: the menu's right edge under the button's (a button at the panel's right edge).
+    private void OpenMenu(ContextMenu menu, FrameworkElement target, bool atPointer = false, bool alignRight = false)
     {
         CloseMenu();
         _shelfMenu = menu;
         menu.PlacementTarget = target;
         menu.Placement = atPointer ? PlacementMode.MousePoint : PlacementMode.Bottom;
-        menu.HorizontalOffset = -12 * _scale;
-        menu.VerticalOffset = (atPointer ? -12 : 4 - 12) * _scale;
+        double scale = atPointer ? _scale : 1;
+        menu.HorizontalOffset = -12 * scale;
+        menu.VerticalOffset = (atPointer ? -12 : 4 - 12) * scale;
+        if (alignRight && !atPointer)
+        {
+            // The sizes come in screen units: k turns the button's DIP into them, the panel's scale and the display's together,
+            // which the menu's frame (scaled as the panel) takes too.
+            menu.Placement = PlacementMode.Custom;
+            menu.HorizontalOffset = menu.VerticalOffset = 0;
+            menu.CustomPopupPlacementCallback = (popup, button, _) =>
+            {
+                double k = target.ActualWidth > 0 ? button.Width / target.ActualWidth : 1;
+                return [new CustomPopupPlacement(new Point(button.Width - popup.Width + 12 * k, button.Height + (4 - 12) * k), PopupPrimaryAxis.Horizontal)];
+            };
+        }
         UI.Scale(menu, _scale);
         // The panel does not take the foreground, so a press in another app goes to that app and the menu never learns of it:
         // the menu would stay open, and hold the panel open with it. A press outside this app's windows closes it.
@@ -683,11 +824,13 @@ public partial class MainWindow
         menu.Items.Add(Separator());
         menu.Items.Add(Item(Loc.T("查看详情", "Details"), () => OpenDetail(ShelfSide.Clipboard, clip.Id), MenuIcons.Details));
         if (textual) menu.Items.Add(Item(Loc.T("编辑…", "Edit…"), () => BeginEdit(clip.Id), MenuIcons.Edit));
+        menu.Items.Add(NoteItem(clip));
         AddFiling(menu, clip);
         menu.Items.Add(Separator());
         menu.Items.Add(Item(Loc.T("删除", "Delete"), () => DeleteClips([clip]), MenuIcons.Delete, danger: true));
         return menu;
     }
+    private MenuItem NoteItem(ClipEntry clip) => Item(clip.Note.Length > 0 ? Loc.T("修改备注…", "Edit note…") : Loc.T("添加备注…", "Add note…"), () => BeginNote(clip.Id), NoteData);
     // "加入常用" (or "移出常用") on its own row, and the user's categories, when there are any, in a menu beside it.
     private void AddFiling(ContextMenu menu, ClipEntry clip)
     {
@@ -760,7 +903,7 @@ public partial class MainWindow
         var menu = NewMenu();
         var selected = side == ShelfSide.Clipboard ? _clipTab : _fileTab;
         string Number(Guid id) => (side == ShelfSide.Clipboard ? ShelfData.Clips.Count(c => c.Categories.Contains(id)) : ShelfData.Files.Count(f => f.Categories.Contains(id))).ToString(CultureInfo.InvariantCulture);
-        void Choose(Guid? id) { if (side == ShelfSide.Clipboard) _clipTab = id; else _fileTab = id; _picked.Clear(); RenderShelf(); }
+        void Choose(Guid? id) => ChooseShelfTab(side, id);
         // The check column only when one of them is the one shown, so the menu has no empty column at its left.
         var own = ShelfData.OwnCategories(side).ToList();
         bool chosen = all || own.Any(category => category.Id == selected);

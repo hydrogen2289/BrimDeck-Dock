@@ -32,40 +32,39 @@ internal static class NeteaseBridgeTests
             globalThis.__brimDeckMediaPush=s=>pushes.push(JSON.parse(s));
             globalThis.webpackJsonp={push:entry=>{ for(const module of Object.values(entry[1])) module({}, {}, loader); }};
             globalThis._enterAppTime=1000;
-            check(!run().ready && subscribers.length===0,'startup waits for client window initialization before attaching');
+            const early=!run().ready && subscribers.length===0;
             delete globalThis._enterAppTime;
             let result=run();
-            check(result.ready && result.snapshot.songId==='42' && result.snapshot.durationMs===201000,'existing playback store identified without DOM traversal');
+            check(early && result.ready && result.snapshot.songId==='42' && result.snapshot.durationMs===201000,'waits for window initialization then attaches store without DOM traversal');
             """);
         page.Execute("""
-            check(pushes.at(-1).positionMs===57000,'initial paused position reads current-track storage only');
+            const initialPos=pushes.at(-1).positionMs===57000;
             result=run();
-            check(listeners.playprogress.length===1 && subscribers.length===1,'reconnect does not add duplicate subscriptions');
+            check(initialPos && listeners.playprogress.length===1 && subscribers.length===1,'reads initial paused position and avoids duplicate subscriptions on reconnect');
             const cmd=__brimDeckMusicV2.command;
-            check(cmd({command:'seek',seconds:80,songId:'42'}).dispatched && actions.at(-1).type==='playing/setPlayingPosition' && actions.at(-1).payload.duration===80,'seek dispatch uses seconds');
+            const seekOk=cmd({command:'seek',seconds:80,songId:'42'}).dispatched && actions.at(-1).type==='playing/setPlayingPosition' && actions.at(-1).payload.duration===80;
             const before=actions.length;
-            check(!cmd({command:'seek',seconds:80,songId:'43'}).dispatched && actions.length===before,'stale-song seek rejected before dispatch');
-            check(!cmd({command:'seek',seconds:202,songId:'42'}).dispatched,'seek beyond duration rejected');
-            check(cmd({command:'shuffle'}).dispatched && actions.at(-1).payload.playingMode==='playRandom','shuffle maps to client playback mode');
-            check(cmd({command:'repeat'}).dispatched && actions.at(-1).payload.playingMode==='playOneCycle','list loop advances to single loop');
-            for (const mode of ['playCycle', 'playOneCycle', 'playRandom', 'playOrder'])
-              check(cmd({command:'mode', mode}).dispatched && actions.at(-1).payload.playingMode===mode,'combined mode control selects '+mode);
-            check(cmd({command:'toggle'}).dispatched && actions.at(-1).type==='playing/resume','paused toggle dispatches resume');
-            p.playingState=2;
-            check(cmd({command:'toggle'}).dispatched && actions.at(-1).type==='playing/pause','playing toggle dispatches pause');
-            check(!cmd({command:'deleteAccount'}).dispatched,'unknown command rejected');
+            const seekGuards=!cmd({command:'seek',seconds:80,songId:'43'}).dispatched && actions.length===before && !cmd({command:'seek',seconds:202,songId:'42'}).dispatched;
+            check(seekOk && seekGuards,'seek dispatches seconds and rejects stale song id or out-of-range target');
+            const shuffleOk=cmd({command:'shuffle'}).dispatched && actions.at(-1).payload.playingMode==='playRandom';
+            const repeatOk=cmd({command:'repeat'}).dispatched && actions.at(-1).payload.playingMode==='playOneCycle';
+            const modeOk=cmd({command:'mode',mode:'playOrder'}).dispatched && actions.at(-1).payload.playingMode==='playOrder';
             p.playingMode='playRandom';
-            check(cmd({command:'repeat'}).dispatched && actions.at(-1).payload.playingMode==='playCycle','repeat from shuffle advances from none to list');
+            const repeatFromShuffle=cmd({command:'repeat'}).dispatched && actions.at(-1).payload.playingMode==='playCycle';
+            check(shuffleOk && repeatOk && modeOk && repeatFromShuffle,'shuffle, repeat and combined mode commands map to client playback modes');
+            const resumeOk=cmd({command:'toggle'}).dispatched && actions.at(-1).type==='playing/resume';
+            p.playingState=2;
+            const pauseOk=cmd({command:'toggle'}).dispatched && actions.at(-1).type==='playing/pause';
+            check(resumeOk && pauseOk && !cmd({command:'deleteAccount'}).dispatched,'toggle dispatches resume/pause and unknown commands are rejected');
             p.playingMode='playFm';
-            check(!cmd({command:'mode',mode:'playRandom'}).dispatched,'combined mode control is unavailable in private FM');
-            check(!cmd({command:'previous'}).dispatched && !cmd({command:'shuffle'}).dispatched && !cmd({command:'repeat'}).dispatched,'FM rejects previous and unsupported modes');
+            check(!cmd({command:'mode',mode:'playRandom'}).dispatched && !cmd({command:'previous'}).dispatched && !cmd({command:'shuffle'}).dispatched && !cmd({command:'repeat'}).dispatched,'private FM rejects previous and playback mode changes');
             p.playingMode='playCycle';
             listeners.seek[0]({playId:'42_audio',position:80,code:0});
-            check(pushes.at(-1).positionMs===80000,'real seek event updates timeline');
+            const seekUpdated=pushes.at(-1).positionMs===80000;
             listeners.seek[0]({playId:'41_old',position:150,code:0});
-            check(pushes.at(-1).positionMs===80000,'old track event cannot corrupt current progress');
+            const oldIgnored=pushes.at(-1).positionMs===80000;
             p.resourceTrackId=43;p.resourceName='Next';subscribers[0]();
-            check(pushes.at(-1).positionMs===null && pushes.at(-1).songId==='43','track change clears old time anchor');
+            check(seekUpdated && oldIgnored && pushes.at(-1).positionMs===null && pushes.at(-1).songId==='43','seek updates timeline, ignores stale track events, and clears anchor on track change');
             __brimDeckMusicV2.detach('__brimDeckMediaPush');const previous=pushes.length;
             listeners.seek[0]({playId:'43_audio',position:30,code:0});
             check(pushes.length===previous,'detached bridge sends no events');
@@ -77,8 +76,7 @@ internal static class NeteaseBridgeTests
             clock+=60000;bridge.keepalive('activeClient');clock+=40000;bridge.keepalive('activeClient');
             const activeCount=activePushes;
             listeners.seek[0]({playId:'43_audio',position:31,code:0});
-            check(stalePushes===staleCount && activePushes===activeCount+1,'expired crashed client is removed without disrupting a live client');
-            check(bridge.attach('crashedClient').ready && subscribers.length===1 && listeners.playprogress.length===1,'expired client reconnects without duplicating native subscriptions');
+            check(stalePushes===staleCount && activePushes===activeCount+1 && bridge.attach('crashedClient').ready && subscribers.length===1 && listeners.playprogress.length===1,'expired crashed client is pruned and reconnects without duplicating subscriptions');
             let restarted=true;
             for(let i=0;i<100;i++) { clock+=100000;bridge.keepalive('activeClient');const name='restart'+i;globalThis[name]=()=>{};restarted&&=bridge.attach(name).ready; }
             check(restarted,'repeated abnormal exits cannot exhaust the client subscription limit');
@@ -94,13 +92,13 @@ internal static class NeteaseBridgeTests
             globalThis.performance={now:()=>2000}; Date.now=()=>1;
             globalThis.__brimDeckMediaPush=s=>pushes.push(JSON.parse(s));
             globalThis.webpackJsonp={push:entry=>{ for(const module of Object.values(entry[1])) module({}, {}, loader); }};
-            check(run().ready,'bridge attaches while the restored track id is still missing');
+            globalThis.__attached = run().ready;
             """);
         restored.Execute("""
-            check(pushes.at(-1).positionMs===null,'no saved position is taken without a track id');
+            globalThis.__noPos = pushes.at(-1).positionMs===null;
             q.resourceTrackId='77'; q.resourceName='Restored'; subscribers[0]();
             """);
-        restored.Execute("check(pushes.at(-1).positionMs===39000 && pushes.at(-1).songId==='77','saved paused position is read once the restored track id arrives');");
+        restored.Execute("check(__attached && __noPos && pushes.at(-1).positionMs===39000 && pushes.at(-1).songId==='77','restored paused position waits for track id before reading storage');");
 
         // Liking uses the client's own liked songs and toggle; a bridge left by an earlier BrimDeck stops pushing.
         var liking = Page();
@@ -116,21 +114,20 @@ internal static class NeteaseBridgeTests
             globalThis.__brimDeckMusicV1={version:1,detach:name=>released.push(name)};
             globalThis.webpackJsonp={push:entry=>{ for(const module of Object.values(entry[1])) module({}, {}, loader); }};
             const result=run();
-            check(result.ready && result.snapshot.canLike && result.snapshot.liked,'a liked song is read from the client liked songs');
-            check(released.includes('__brimDeckMediaPush') && released.includes('__brimDeckMediaPush_0123456789abcdef0123456789abcdef'),'an earlier bridge releases its clients');
-            check(__brimDeckMusicV2.version===2 && __brimDeckMusicV1.version===1,'the new bridge installs beside the earlier one');
+            check(released.includes('__brimDeckMediaPush') && released.includes('__brimDeckMediaPush_0123456789abcdef0123456789abcdef') && __brimDeckMusicV2.version===2 && __brimDeckMusicV1.version===1,'V2 bridge installs beside V1 and releases earlier bridge clients');
             const cmd=__brimDeckMusicV2.command;
-            check(cmd({command:'like',songId:'42'}).dispatched && actions.at(-1).type==='async:hostResource/setLikeCurPlayingTrack','like dispatches the client toggle for the current song');
+            const likeOk=cmd({command:'like',songId:'42'}).dispatched && actions.at(-1).type==='async:hostResource/setLikeCurPlayingTrack';
             const count=actions.length;
-            check(!cmd({command:'like',songId:'41'}).dispatched && actions.length===count,'like for a song that is no longer playing is rejected');
+            const staleRejected=!cmd({command:'like',songId:'41'}).dispatched && actions.length===count;
+            check(likeOk && staleRejected,'like dispatches for the current song and rejects stale song ids');
             s['async:hostResource'].likeTracksMap={}; subscribers[0]();
-            check(pushes.at(-1).canLike && pushes.at(-1).liked===false,'a song unliked in the client is pushed');
+            check(result.ready && result.snapshot.canLike && result.snapshot.liked && pushes.at(-1).canLike && pushes.at(-1).liked===false,'liked state is read from client and unlike updates are pushed');
             s.app.isOnline=false; subscribers[0]();
-            check(!pushes.at(-1).canLike && !cmd({command:'like',songId:'42'}).dispatched,'an offline client cannot like');
+            const offlineBlocked=!pushes.at(-1).canLike && !cmd({command:'like',songId:'42'}).dispatched;
             s.app.isOnline=true; s.host={}; subscribers[0]();
-            check(!pushes.at(-1).canLike,'a signed-out client cannot like');
+            const signedOutBlocked=!pushes.at(-1).canLike;
             s.host={uid:7}; s.playing.resourceType='voice'; subscribers[0]();
-            check(!pushes.at(-1).canLike,'podcast episodes are not liked as songs');
+            check(offlineBlocked && signedOutBlocked && !pushes.at(-1).canLike,'offline, signed-out and podcast episodes cannot be liked');
             """);
     }
 }

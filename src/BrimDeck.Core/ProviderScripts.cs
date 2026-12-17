@@ -14,6 +14,7 @@ public static class ProviderScripts
 
     private const string ExampleChinese = """
         // 定义 fetchUsage(ctx)，返回数组（必填，至少一项）。每项是一条配额，每页两条，点击翻页。
+        // 要在名称右侧显示套餐标签，改为返回 { plan: "Pro", items: [ ... ] }：plan 为字符串，选填；items 即下面的数组。
         async function fetchUsage(ctx) {
           // ctx.site：站点地址，字符串，未填写时为空。
           // ctx.secrets.key：API 密钥，字符串，未填写时为空。
@@ -34,6 +35,7 @@ public static class ProviderScripts
 
     private const string ExampleEnglish = """
         // Define fetchUsage(ctx) and return an array (required, at least one item). Each item is one quota; a page shows two, and a click turns the page.
+        // To show a plan tag beside the name, return { plan: "Pro", items: [ ... ] } instead: plan is a string, optional; items is the array below.
         async function fetchUsage(ctx) {
           // ctx.site: the site address, a string; empty when not filled in.
           // ctx.secrets.key: the API key, a string; empty when not filled in.

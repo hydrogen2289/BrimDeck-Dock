@@ -13,22 +13,28 @@ internal sealed class QuotaBar : FrameworkElement
     private PanelLook Look => PanelLook.Of(this);
     // Shares last shown, by quota. Bounded: a quota that no longer exists is forgotten once the table fills.
     private static readonly Dictionary<string, double> Shown = [];
-    private readonly string _key, _color;
+    internal static void ClearStaticCaches() => Shown.Clear();
+    private readonly string _color;
     private Eased _share;
 
     // animate: the panel's own "enable animations" (MainWindow.Animates); the bar is not in a window yet.
     public QuotaBar(string key, double share, string color, bool animate)
     {
-        _key = key; _color = color;
+        _color = color;
         share = Math.Clamp(double.IsFinite(share) ? share : 0, 0, 1);
         _share = new Eased(Shown.TryGetValue(key, out var last) ? last : share);
         if (Shown.Count > 256) Shown.Clear();
         Shown[key] = share;
         SnapsToDevicePixels = true;
-        if (_share.Set(share, animate)) Loaded += (_, _) => Motion.Start(this, Step);
+        if (_share.Set(share, animate)) Loaded += (_, _) => { if (IsVisible) Motion.Start(this, Step); };
     }
 
-    private bool Step(double now) { InvalidateVisual(); return _share.Moving(now); }
+    private bool Step(double now)
+    {
+        if (!IsVisible) return false;
+        InvalidateVisual();
+        return _share.Moving(now);
+    }
 
     protected override Size MeasureOverride(Size availableSize) => new(0, 0);
 

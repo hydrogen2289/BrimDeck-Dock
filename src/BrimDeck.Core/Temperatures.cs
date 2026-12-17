@@ -74,7 +74,7 @@ public static class Temperatures
     }
 
     // A gauge's temperature after its figure, "62 °C", or nothing, so a missing sensor leaves no gap or dash.
-    public static string Detail(double? celsius) => celsius is { } value ? Format(value) + " °C" : "";
+    public static string Detail(double? celsius) => celsius is { } value ? Format(value) + "°C" : "";
 
     // An adapter's kind by its dedicated memory, as Task Manager tells them apart: integrated adapters have little or none of
     // their own. Shown before a temperature read from an adapter other than the one shown.

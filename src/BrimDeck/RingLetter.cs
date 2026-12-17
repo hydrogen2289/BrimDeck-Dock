@@ -41,7 +41,7 @@ internal static class RingLetter
             var place = new Matrix(sx, 0, 0, sy, (box.Left + stroke / 2) / ppd - bounds.X * sx, (box.Top + stroke / 2) / ppd - bounds.Y * sy);
             place = Settle(outline, place, strokeDip, ppd, (int)Math.Round(cell * ppd));
             outline.Transform = new MatrixTransform(place);
-            outline.Freeze();
+            outline = StreamedGeometry.From(outline);
             if (Made.Count > 64) Made.Clear();
             Made[key] = made = (outline, strokeDip);
         }

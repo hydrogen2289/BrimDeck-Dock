@@ -18,8 +18,9 @@ internal interface IDeviceSource : IDisposable
     void Stop();
     // Read again now (the page opened), as far as the source's own interval allows.
     void Refresh();
-    // Read every device at once, whatever the intervals: the computer woke, or the user came back after a while.
-    void ReadNow();
+    // Read every device at once, whatever the intervals: the computer woke (woke), or the user came back after a while. The user
+    // coming back reads a keyboard or mouse only if it is the one used (DeviceUse); the computer waking reads every device.
+    void ReadNow(bool woke);
     // Whether it has listed what is connected since it started (an empty list then means none).
     bool Listed { get; }
 }
@@ -46,6 +47,7 @@ internal sealed class DeviceBatteries : IDisposable
         _linger = new DispatcherTimer(DispatcherPriority.Background, dispatcher) { Interval = MemoryPlan.For(MemoryMode.Balanced).ReadingsLinger };
         _linger.Tick += (_, _) => { _linger.Stop(); Run(_demand); };
         _apple = new AppleBatteries(dispatcher, Report);
+        _roster.Told = _apple.Kinds;
         _encoDeck = new EncoDeckBatteries(dispatcher, Report);
         // Phone Link first: it is the primary reading for a phone, and the Bluetooth source stands in only without it.
         _sources.Add(new PhoneLinkBatteries(dispatcher, Report));
@@ -113,7 +115,7 @@ internal sealed class DeviceBatteries : IDisposable
         if (_running != DeviceDemand.Watch || Environment.TickCount64 - _readNowAt < (long)Again.TotalMilliseconds) return;
         _readNowAt = Environment.TickCount64;
         if (input) DeviceReadStore.Book.Again(_readNowAt, woke: false);
-        foreach (var source in _sources) source.ReadNow();
+        foreach (var source in _sources) source.ReadNow(woke: !input);
     }
 
     private void Idle()
@@ -121,8 +123,9 @@ internal sealed class DeviceBatteries : IDisposable
         var info = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
         if (!GetLastInputInfo(ref info)) return;
         uint idle = unchecked((uint)Environment.TickCount - info.dwTime);
-        if (idle >= Away.TotalMilliseconds) { _away = true; return; }
-        if (_away) { _away = false; ReadNow(input: true); }
+        // A game controller in play counts as the user being there (DeviceUse heard it): Windows does not count it as input.
+        if (idle >= Away.TotalMilliseconds && !DeviceUse.PadUsedWithin((long)Away.TotalMilliseconds)) { _away = true; DevicePolling.Away = true; return; }
+        if (_away) { _away = false; DevicePolling.Away = false; ReadNow(input: true); }
     }
 
     private void PowerModeChanged(object? sender, PowerModeChangedEventArgs e)
@@ -131,7 +134,7 @@ internal sealed class DeviceBatteries : IDisposable
         _dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
         {
             var later = new DispatcherTimer(DispatcherPriority.Background, _dispatcher) { Interval = TimeSpan.FromSeconds(2) };
-            later.Tick += (_, _) => { later.Stop(); DeviceReadStore.Book.Again(Environment.TickCount64, woke: true); _readNowAt = 0; ReadNow(); };
+            later.Tick += (_, _) => { later.Stop(); if (_disposed) return; DeviceReadStore.Book.Again(Environment.TickCount64, woke: true); _readNowAt = 0; ReadNow(); };
             later.Start();
         });
     }
@@ -145,7 +148,8 @@ internal sealed class DeviceBatteries : IDisposable
         if (demand == _running) return;
         var was = _running;
         _running = demand;
-        if (demand == DeviceDemand.Watch) { _away = false; _idle.Start(); } else _idle.Stop();
+        _away = false; DevicePolling.Away = false;
+        if (demand == DeviceDemand.Watch) { _idle.Start(); DeviceUse.Start(); } else { _idle.Stop(); DeviceUse.Stop(); }
         if (demand == DeviceDemand.None)
         {
             foreach (var source in _sources) source.Stop();
@@ -184,7 +188,7 @@ internal sealed class DeviceBatteries : IDisposable
     public void Dispose()
     {
         if (_disposed) return;
-        _disposed = true; _linger.Stop(); _settle?.Stop(); _idle.Stop();
+        _disposed = true; _linger.Stop(); _settle?.Stop(); _idle.Stop(); DeviceUse.Stop();
         SystemEvents.PowerModeChanged -= PowerModeChanged;
         foreach (var source in _sources) { try { source.Dispose(); } catch { } }
     }
@@ -196,9 +200,49 @@ internal sealed class DeviceBatteries : IDisposable
 // levels, read from its cache without reaching the device (BlueGauge). Listen: the PlayStation controllers, which send their
 // state all the time and are only listened to. Gatt: a Bluetooth LE level whose device sends no notices (the Battery Service
 // specification asks not to poll it often). Slow: the receivers whose answer takes seconds (Corsair's, read on a thread of their
-// own). The receivers that send their battery unasked have no interval: they are listened to all the time (PushEvents).
+// own). Local: a file on this computer (Phone Link's card). The receivers that send their battery unasked have no interval:
+// they are listened to all the time (PushEvents).
+//
+// THE RULE FOR EVERY READ THAT REACHES A DEVICE ON A TIMER: its interval is a DeviceAsk, and it is timed only through the
+// DeviceAsk's Due, Left or Timer, which send nothing while the user is away (Away). A keyboard or mouse may count a request
+// from its receiver as use and never reach its own sleep (a LEOBOG Hi98C did). A plain TimeSpan here is for what reaches no
+// device. A brand added to the brand readers (BrandFamilies, Dongles) is asked in HidBatteries' pass and keeps the rule with
+// nothing more; a new source (IDeviceSource) has to be entered in DevicePollingTests, which checks it.
+//
+// EACH DEVICE IS TOLD APART FROM THE OTHERS: due on its timer, a mouse, keyboard, game controller or headset is asked only if it
+// has itself been used since it was last asked (DeviceUse.Due): moved, typed on, played, or sounding. Typing on one keyboard keeps
+// the computer from counting as away, and would otherwise keep an unused wireless mouse from its sleep (#470: a DELUX M800 Pro
+// lost 10 % an hour, 2 % with its reading off). A read made at once (a device that came, the computer woken) still reads it, and
+// tells DeviceUse so (DeviceUse.Asked).
 internal static class DevicePolling
 {
-    public static readonly TimeSpan Ask = TimeSpan.FromSeconds(15), Logitech = TimeSpan.FromSeconds(30), Cached = TimeSpan.FromSeconds(5),
-        Listen = TimeSpan.FromSeconds(5), Gatt = TimeSpan.FromSeconds(60), Slow = TimeSpan.FromSeconds(60);
+    public static readonly DeviceAsk Ask = new(TimeSpan.FromSeconds(15)), Logitech = new(TimeSpan.FromSeconds(30)),
+        Gatt = new(TimeSpan.FromSeconds(60)), Slow = new(TimeSpan.FromSeconds(60));
+    public static readonly TimeSpan Cached = TimeSpan.FromSeconds(5), Listen = TimeSpan.FromSeconds(5), Local = TimeSpan.FromSeconds(15);
+
+    // Set while no keyboard or mouse input has come, and no game controller has been played, for DeviceBatteries.Away (20
+    // seconds). What reaches no device goes on
+    // meanwhile (Windows' cached Bluetooth levels, the PlayStation controllers listened to, the receivers that push their
+    // battery), and so do the reads made at once (a device plugged in or linked again, the computer woken). Input again reads
+    // every device at once (DeviceBatteries.ReadNow).
+    private static volatile bool _away;
+    public static bool Away { get => _away; set => _away = value; }
+}
+
+// The interval of a read that reaches a device (DevicePolling's rule): never due on the timer while the user is away.
+internal readonly record struct DeviceAsk(TimeSpan Interval)
+{
+    public const long Never = -1;
+    public long Milliseconds => (long)Interval.TotalMilliseconds;
+    // Whether the read is due, from when it was last made (Environment.TickCount64, or Never: due at once, as a first read is).
+    public bool Due(long lastAt) => lastAt == Never || !DevicePolling.Away && Environment.TickCount64 - lastAt >= Milliseconds - 50;
+    // How long until it is due, in milliseconds; while the user is away, a whole interval (input wakes the sources at once).
+    public long Left(long lastAt) => lastAt == Never ? 0 : DevicePolling.Away ? Milliseconds : Milliseconds - (Environment.TickCount64 - lastAt);
+    // A timer on the UI thread that reads each interval while the user is present.
+    public DispatcherTimer Timer(Dispatcher dispatcher, Action read)
+    {
+        var timer = new DispatcherTimer(DispatcherPriority.Background, dispatcher) { Interval = Interval };
+        timer.Tick += (_, _) => { if (!DevicePolling.Away) read(); };
+        return timer;
+    }
 }

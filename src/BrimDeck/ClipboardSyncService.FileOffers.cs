@@ -4,7 +4,8 @@ namespace BrimDeck;
 
 internal sealed partial class ClipboardSyncService
 {
-    private CancellationTokenSource? _fileOffersStop;
+    private CancellationTokenSource? _fileOffersLife;
+    private CancellationTokenSource? _fileOffersPollStop;
     private WeTypeIdentity? _fileOfferIdentity;
     private WeTypeReceiveWindow? _inbox;
     private WeTypeFileInvite? _lastOffer;
@@ -54,28 +55,55 @@ internal sealed partial class ClipboardSyncService
         }
     }
 
-    private void ApplyFileOffers()
+    private void ApplyFileOffers(bool forceStart = false)
     {
         var identity = Accounts.WeType;
-        if (identity.Paired && ReferenceEquals(identity, _fileOfferIdentity)) return;
-        _fileOffersStop?.Cancel();
-        _fileOffersStop = null;
-        _fileOfferIdentity = null;
-        _lastOffer = null;
-        _inbox?.Close();
-        if (!identity.Paired || _disposed) return;
-        _fileOfferIdentity = identity;
-        _fileOffersStop = CancellationTokenSource.CreateLinkedTokenSource(_app.Lifetime.Token);
-        _ = WatchFileOffersAsync(identity, _fileOffersStop);
+        if (!identity.Paired || _disposed)
+        {
+            _fileOffersPollStop?.Cancel();
+            _fileOffersPollStop = null;
+            _fileOffersLife?.Cancel();
+            _fileOffersLife?.Dispose();
+            _fileOffersLife = null;
+            _fileOfferIdentity = null;
+            _lastOffer = null;
+            _inbox?.Close();
+            return;
+        }
+        if (!ReferenceEquals(identity, _fileOfferIdentity))
+        {
+            _fileOffersPollStop?.Cancel();
+            _fileOffersPollStop = null;
+            _fileOffersLife?.Cancel();
+            _fileOffersLife?.Dispose();
+            _fileOffersLife = CancellationTokenSource.CreateLinkedTokenSource(_app.Lifetime.Token);
+            _fileOfferIdentity = identity;
+            _lastOffer = null;
+            _inbox?.Close();
+        }
+        // When WeType clipboard sync is active, LatestAsync already piggybacks FileInviteChanged.
+        // When both WeType sync and ClipboardPage are off, only poll while the file inbox window is open.
+        bool shouldPoll = !_workers.ContainsKey(false) && (_app.Settings.ClipboardPage || _inbox != null || forceStart);
+        if (shouldPoll && _fileOffersPollStop == null)
+        {
+            var pollStop = CancellationTokenSource.CreateLinkedTokenSource(_fileOffersLife!.Token);
+            _fileOffersPollStop = pollStop;
+            _ = Task.Run(() => WatchFileOffersAsync(identity, pollStop));
+        }
+        else if (!shouldPoll && _fileOffersPollStop != null)
+        {
+            _fileOffersPollStop.Cancel();
+            _fileOffersPollStop = null;
+        }
     }
 
     internal void OpenFileInbox()
     {
-        ApplyFileOffers();
-        if (_fileOffersStop == null) return;
+        ApplyFileOffers(forceStart: true);
+        if (_fileOffersLife == null) return;
         if (_inbox != null) { _inbox.Activate(); return; }
-        _inbox = new WeTypeReceiveWindow(_app, Accounts.WeType, this, _fileOffersStop.Token);
-        _inbox.Closed += (_, _) => _inbox = null;
+        _inbox = new WeTypeReceiveWindow(_app, Accounts.WeType, this, _fileOffersLife.Token);
+        _inbox.Closed += (_, _) => { _inbox = null; ApplyFileOffers(); };
         _inbox.Show();
     }
 
@@ -100,7 +128,12 @@ internal sealed partial class ClipboardSyncService
 
     private void ObserveFileOffer(WeTypeFileInvite? invite)
     {
-        if (_disposed || _fileOffersStop == null || _fileOffersStop.IsCancellationRequested) return;
+        if (!_app.Dispatcher.CheckAccess())
+        {
+            _ = _app.Dispatcher.BeginInvoke(() => ObserveFileOffer(invite));
+            return;
+        }
+        if (_disposed || _fileOffersLife == null || _fileOffersLife.IsCancellationRequested) return;
         if (invite == null) { _lastOffer = null; return; }
         if (invite.SameOffer(_lastOffer) || _endedOffers.Any(invite.SameOffer)) return;
         if (!_liveOffers.Any(invite.SameOffer))
@@ -155,13 +188,10 @@ internal sealed partial class ClipboardSyncService
                 int seconds = 4;
                 try
                 {
-                    if (!_workers.ContainsKey(false))
-                    {
-                        client ??= new WeTypeSyncClient(identity, Save);
-                        var invite = await client.IncomingFileAsync(stop.Token);
-                        stop.Token.ThrowIfCancellationRequested();
-                        ObserveFileOffer(invite);
-                    }
+                    client ??= new WeTypeSyncClient(identity, Save);
+                    var invite = await client.IncomingFileAsync(stop.Token).ConfigureAwait(false);
+                    stop.Token.ThrowIfCancellationRequested();
+                    ObserveFileOffer(invite);
                 }
                 catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -170,15 +200,18 @@ internal sealed partial class ClipboardSyncService
                     client?.Dispose(); client = null;
                     seconds = 10;
                 }
-                await Task.Delay(TimeSpan.FromSeconds(seconds), stop.Token);
+                await Task.Delay(TimeSpan.FromSeconds(seconds), stop.Token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         finally
         {
             client?.Dispose();
-            if (ReferenceEquals(stop, _fileOffersStop)) { _fileOffersStop = null; _fileOfferIdentity = null; _inbox?.Close(); }
-            stop.Dispose();
+            _ = _app.Dispatcher.BeginInvoke(() =>
+            {
+                if (ReferenceEquals(stop, _fileOffersPollStop)) _fileOffersPollStop = null;
+                stop.Dispose();
+            });
         }
     }
 }

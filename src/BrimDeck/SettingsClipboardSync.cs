@@ -39,8 +39,13 @@ public sealed partial class SettingsWindow
         note.Margin = new Thickness(0, 4, 0, 20); Target.Children.Add(note);
         _syncShape = SyncShape();
         RefreshSyncStatus();
-        // The names the paired WeType devices show can change on those devices at any time.
-        _syncNameTimer ??= new System.Windows.Threading.DispatcherTimer(TimeSpan.FromSeconds(15), System.Windows.Threading.DispatcherPriority.Background, async (_, _) => await ReadSyncNamesAsync(), Dispatcher);
+        // The names the paired WeType devices show can change on those devices at any time; poll only while this page is shown.
+        if (_syncNameTimer is null)
+            _syncNameTimer = new System.Windows.Threading.DispatcherTimer(TimeSpan.FromSeconds(15), System.Windows.Threading.DispatcherPriority.Background, async (_, _) => await ReadSyncNamesAsync(), Dispatcher);
+        else if (!_syncNameTimer.IsEnabled) _syncNameTimer.Start();
+        var watcher = new Border();
+        watcher.Unloaded += (_, _) => _syncNameTimer?.Stop();
+        Target.Children.Add(watcher);
         _ = ReadSyncNamesAsync();
     }
 
@@ -126,11 +131,9 @@ public sealed partial class SettingsWindow
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         var labels = new StackPanel { Margin = new Thickness(0, 0, 16, 0) };
         labels.Children.Add(TextLine(title, 14, TextPrimary, FontWeights.SemiBold));
-        var dot = new Ellipse { Width = 7, Height = 7, Margin = new Thickness(0, 1, 6, 0), VerticalAlignment = VerticalAlignment.Center };
+        var dot = new Ellipse { Width = 7, Height = 7 };
         var status = TextLine("", 12, TextSecondary); status.TextTrimming = TextTrimming.CharacterEllipsis;
-        var state = new DockPanel { Margin = new Thickness(0, 5, 0, 0) };
-        state.Children.Add(dot); state.Children.Add(status);
-        labels.Children.Add(state);
+        labels.Children.Add(new MarkedLine(dot, status, 6) { Margin = new Thickness(0, 5, 0, 0) });
         // Not connected: what this way of syncing is. Connected: what the other side shows, when there is something to say.
         var detail = TextLine(connected ? "" : description, 12, TextSecondary);
         detail.TextWrapping = TextWrapping.Wrap; detail.Margin = new Thickness(0, 6, 0, 0);
@@ -175,7 +178,7 @@ public sealed partial class SettingsWindow
         arrow.RenderTransformOrigin = new Point(0.5, 0.5); arrow.Margin = new Thickness(6, 1, 0, 0);
         arrow.SetBinding(Shape.StrokeProperty, new System.Windows.Data.Binding("Foreground") { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.FindAncestor, typeof(Button), 1) });
         var label = new StackPanel { Orientation = Orientation.Horizontal };
-        label.Children.Add(new TextBlock { Text = Loc.T("高级", "Advanced"), FontSize = 12.5 });
+        label.Children.Add(new BrowserLabel { Text = Loc.T("高级", "Advanced"), FontSize = 12.5 });
         label.Children.Add(arrow);
         var open = ActionButton("", () => { }); open.Content = label;
         open.HorizontalAlignment = HorizontalAlignment.Left; open.Padding = new Thickness(6, 5, 6, 5); open.Margin = new Thickness(-6, 6, 0, 6);

@@ -15,8 +15,11 @@ public sealed partial class LyricsService
     private readonly Func<IEnumerable<string>> _appleCacheRoots;
     // The lyric ID each song was matched to, latest match last, kept in _appleLyricsFile for songs played again after a restart.
     private readonly string? _appleLyricsFile;
-    private readonly OrderedDictionary<string, string> _appleLyricsIds;
+    private OrderedDictionary<string, string>? _appleLyricsIds;
+    private OrderedDictionary<string, string> AppleLyricsIds => _appleLyricsIds ??= LoadAppleLyricsIds(_appleLyricsFile);
     private sealed record AppleCacheEntry(string LyricsId, Lyrics Lyrics, double? Length, double Offset);
+    private sealed record CachedAppleFile(DateTime LastWriteUtc, long Length, string LyricsId, Lyrics Lyrics, double? Duration);
+    private readonly Dictionary<string, CachedAppleFile> _appleFileCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, FileSystemWatcher> _appleWatchers = new();
     // Raised on a worker thread when Apple Music writes a lyric file, which may be late for the song playing.
     public event Action? AppleLyricsWritten;
@@ -36,8 +39,20 @@ public sealed partial class LyricsService
         var started = (now - position).UtcDateTime;
         var entries = new List<AppleCacheEntry>();
         WatchAppleCache();
-        foreach (var file in AppleCacheFiles())
+        var files = AppleCacheFiles();
+        var seen = new HashSet<string>(files.Length, StringComparer.OrdinalIgnoreCase);
+        foreach (var file in files)
         {
+            seen.Add(file.FullName);
+            double offset = Math.Abs((file.CreationTimeUtc - started).TotalSeconds) <= Math.Abs((file.LastWriteTimeUtc - started).TotalSeconds)
+                ? (file.CreationTimeUtc - started).TotalSeconds : (file.LastWriteTimeUtc - started).TotalSeconds;
+            CachedAppleFile? cachedFile;
+            lock (_cacheGate) _appleFileCache.TryGetValue(file.FullName, out cachedFile);
+            if (cachedFile is not null && cachedFile.LastWriteUtc == file.LastWriteTimeUtc && cachedFile.Length == file.Length)
+            {
+                if (cachedFile.Lyrics.Lines.Count > 0) entries.Add(new(cachedFile.LyricsId, cachedFile.Lyrics, cachedFile.Duration, offset));
+                continue;
+            }
             try
             {
                 if (await ReadAppleCacheFile(file.FullName, token) is not { } bytes) continue;
@@ -45,17 +60,26 @@ public sealed partial class LyricsService
                 var root = json.RootElement;
                 if (root.ValueKind != JsonValueKind.Object || Str(root, "status") != "success") continue;
                 var (lyrics, length) = ReadAppleTtml(Str(root, "ttml"));
-                // Seconds from the song's start to the file's creation or last write, whichever is nearer.
-                double offset = new[] { file.CreationTimeUtc, file.LastWriteTimeUtc }.Select(t => (t - started).TotalSeconds).MinBy(Math.Abs);
-                if (lyrics.Lines.Count > 0) entries.Add(new(Str(root, "lyricsId"), lyrics, length, offset));
+                string lyricsId = Str(root, "lyricsId");
+                lock (_cacheGate)
+                {
+                    if (_appleFileCache.Count >= 256) _appleFileCache.Clear();
+                    _appleFileCache[file.FullName] = new(file.LastWriteTimeUtc, file.Length, lyricsId, lyrics, length);
+                }
+                if (lyrics.Lines.Count > 0) entries.Add(new(lyricsId, lyrics, length, offset));
             }
             // A file Apple Music has not finished writing.
             catch (Exception ex) when (ex is JsonException or XmlException) { }
         }
+        lock (_cacheGate)
+        {
+            if (_appleFileCache.Count > seen.Count)
+                foreach (var stale in _appleFileCache.Keys.Where(k => !seen.Contains(k)).ToArray()) _appleFileCache.Remove(stale);
+        }
         double window = AppleCacheWindow.TotalSeconds;
         bool SameLength(AppleCacheEntry entry) => entry.Length is { } seconds && Math.Abs(seconds - track.Duration.TotalSeconds) <= 1;
         // A song played before has no new file; its lyrics are the ones it was matched to, while Apple Music keeps them.
-        var found = (_appleLyricsIds.TryGetValue(track.SongKey, out var id) ? entries.Where(e => e.LyricsId == id && (e.Length is null || SameLength(e))).MinBy(e => Math.Abs(e.Offset)) : null)
+        var found = (AppleLyricsIds.TryGetValue(track.SongKey, out var id) ? entries.Where(e => e.LyricsId == id && (e.Length is null || SameLength(e))).MinBy(e => Math.Abs(e.Offset)) : null)
             // The song's start is known to about a second.
             ?? entries.Where(e => e.Length is null ? e.Offset >= -3 : SameLength(e) && e.Offset >= -window).MinBy(e => Math.Abs(e.Offset));
         // Where the song was when its track was reported, not now: lookups repeated later in the song keep the start seen then.
@@ -72,19 +96,23 @@ public sealed partial class LyricsService
         return found.Lyrics;
     }
 
-    // Each cache folder is watched from the first Apple Music lookup until the service is disposed.
+    // Each cache folder is watched from the first Apple Music lookup until Rest() or disposal.
     private void WatchAppleCache()
     {
         foreach (string root in _appleCacheRoots())
         {
-            if (_appleWatchers.ContainsKey(root)) continue;
+            lock (_cacheGate) if (_appleWatchers.ContainsKey(root)) continue;
             try
             {
                 var watcher = new FileSystemWatcher(root, "ttmlLyrics*.json") { IncludeSubdirectories = true, NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite };
                 watcher.Created += (_, _) => AppleLyricsWritten?.Invoke();
                 watcher.Changed += (_, _) => AppleLyricsWritten?.Invoke();
                 watcher.EnableRaisingEvents = true;
-                _appleWatchers[root] = watcher;
+                lock (_cacheGate)
+                {
+                    if (_appleWatchers.ContainsKey(root)) watcher.Dispose();
+                    else _appleWatchers[root] = watcher;
+                }
             }
             catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException) { }
         }
@@ -92,15 +120,16 @@ public sealed partial class LyricsService
 
     private void RememberAppleLyrics(string song, string lyricsId)
     {
-        if (lyricsId.Length == 0 || _appleLyricsIds.TryGetValue(song, out var known) && known == lyricsId) return;
-        _appleLyricsIds.Remove(song); _appleLyricsIds.Add(song, lyricsId);
-        while (_appleLyricsIds.Count > AppleLyricsIdLimit) _appleLyricsIds.RemoveAt(0);
+        var ids = AppleLyricsIds;
+        if (lyricsId.Length == 0 || ids.TryGetValue(song, out var known) && known == lyricsId) return;
+        ids.Remove(song); ids.Add(song, lyricsId);
+        while (ids.Count > AppleLyricsIdLimit) ids.RemoveAt(0);
         if (_appleLyricsFile is null) return;
         // Written whole and then moved into place; a failed write keeps the previous file.
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(_appleLyricsFile)!);
-            File.WriteAllBytes(_appleLyricsFile + ".tmp", JsonSerializer.SerializeToUtf8Bytes(_appleLyricsIds));
+            File.WriteAllBytes(_appleLyricsFile + ".tmp", JsonSerializer.SerializeToUtf8Bytes(ids));
             File.Move(_appleLyricsFile + ".tmp", _appleLyricsFile, true);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
@@ -108,7 +137,7 @@ public sealed partial class LyricsService
     // A reissue of the song keeps the same title; a song with another title is another song.
     private static string AppleSongTitle(string song) => song.Split('\n')[0];
     private bool AppleLyricsOfAnotherSong(string lyricsId, MediaTrack track)
-        => _appleLyricsIds.Any(pair => pair.Value == lyricsId && AppleSongTitle(pair.Key) != track.Title);
+        => AppleLyricsIds.Any(pair => pair.Value == lyricsId && AppleSongTitle(pair.Key) != track.Title);
     private static OrderedDictionary<string, string> LoadAppleLyricsIds(string? path)
     {
         try

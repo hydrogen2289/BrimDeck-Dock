@@ -39,10 +39,22 @@ public sealed partial class EqualizerSignal
     {
         if (_running != (int)EqualizerMode.Flow) EnterFlow(now);
         // Without input for a while, the player has gone quiet: let the bars fall.
-        double target = !double.IsNaN(_lastInput) && now - _lastInput < IdleSeconds ? FlowTarget(now, dt) : 0;
+        bool active = !double.IsNaN(_lastInput) && now - _lastInput < IdleSeconds;
+        double target = active ? FlowTarget(now, dt) : 0;
         lock (_gate)
         {
+            if (target == 0 && _head < .0005 && _running == (int)EqualizerMode.Flow)
+            {
+                _head = 0;
+                if (_history.Count == 0) return;
+                // Keep pruning stale history until it drains so bars fall cleanly to zero, then stop allocating/locking.
+                if (now - _history[^1].Time > HistorySeconds) { _history.Clear(); return; }
+                bool allZero = true;
+                for (int i = 0; i < _history.Count; i++) if (_history[i].Value != 0) { allZero = false; break; }
+                if (allZero) { _history.Clear(); return; }
+            }
             _head += (target - _head) * (1 - Math.Exp(-dt / (target > _head ? Attack : Release)));
+            if (_head < .0005 && target == 0) _head = 0;
             _history.Add((now, _head));
             int stale = 0;
             while (stale < _history.Count && now - _history[stale].Time > HistorySeconds) stale++;
@@ -102,9 +114,15 @@ public sealed partial class EqualizerSignal
 
     private double FlowTarget(double now, double dt)
     {
+        // Digital silence or 1-LSB dither needs no 2048-point FFT (matches Spectrum's QuietPeak gate).
+        int start = (_write + (WindowSize - FlowWindow)) % WindowSize;
+        bool loud = false;
+        for (int i = 0; i < FlowWindow; i++)
+            if (Math.Abs(_samples[(start + i) % WindowSize]) >= QuietPeak) { loud = true; break; }
+        if (!loud) return 0;
         EnsureFft(FlowWindow);
         var real = _real!; var imaginary = _imaginary!;
-        for (int i = 0; i < FlowWindow; i++) { real[i] = _samples[(_write + (WindowSize - FlowWindow) + i) % WindowSize] * FlowTables.Hann[i]; imaginary[i] = 0; }
+        for (int i = 0; i < FlowWindow; i++) { real[i] = _samples[(start + i) % WindowSize] * FlowTables.Hann[i]; imaginary[i] = 0; }
         Fft(real, imaginary, FlowWindow, FlowTables.Cos, FlowTables.Sin);
         double level = 0;
         for (int b = 0; b < Edges.Length - 1; b++)

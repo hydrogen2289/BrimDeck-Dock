@@ -137,6 +137,43 @@ internal static class PortableUpdateTests
             && File.ReadAllText(Path.Combine(blocked, @"runtimes\old.dll")) == "old" && PortableUpdate.Files(blocked).Contains(@"runtimes\old.dll")
             && !File.Exists(Path.Combine(blocked, @"shared\kept.dll")) && Directory.GetDirectories(blocked, ".brimdeck-update-*").Length == 0);
 
+        // An old file that became a folder in the new package still goes back: the new package's empty folders go first.
+        var turned = Path.Combine(root, "turned");
+        var nested = Path.Combine(root, "nested");
+        Write(turned, "BrimDeck.exe", "old"); Write(turned, "x.dll", "old");
+        List(turned, "BrimDeck.exe", "x.dll", PortableUpdate.ListFile);
+        Directory.CreateDirectory(Path.Combine(turned, "blocked.dll"));
+        Write(nested, "BrimDeck.exe", "new"); Write(nested, @"x.dll\inner.dll", "new"); Write(nested, "blocked.dll", "new");
+        List(nested, "BrimDeck.exe", @"x.dll\inner.dll", "blocked.dll");
+        failed = false;
+        try { PortableUpdate.Apply(nested, turned); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { failed = true; }
+        check("an old file the new package made a folder of goes back", failed && File.ReadAllText(Path.Combine(turned, "x.dll")) == "old"
+            && File.ReadAllText(Path.Combine(turned, "BrimDeck.exe")) == "old" && Directory.GetDirectories(turned, ".brimdeck-update-*").Length == 0);
+
+        // An old file that cannot be put back (held open in the backup) stays there, and the backup survives the next update.
+        FileStream? held = null;
+        PortableUpdate.BeforeRestore = backup => held = new FileStream(Path.Combine(backup, "x.dll"), FileMode.Open, FileAccess.Read, FileShare.Read);
+        Exception? stuckError = null;
+        try { PortableUpdate.Apply(nested, turned); } catch (Exception ex) { stuckError = ex; }
+        finally { PortableUpdate.BeforeRestore = null; held?.Dispose(); }
+        var kept = Directory.GetDirectories(turned, ".brimdeck-update-*");
+        check("an old file that cannot be put back stays in the backup", stuckError is IOException && kept.Length == 1
+            && File.ReadAllText(Path.Combine(kept[0], "x.dll")) == "old" && File.ReadAllLines(Path.Combine(kept[0], PortableUpdate.KeptMarker)).Contains("x.dll")
+            && !File.Exists(Path.Combine(kept[0], PortableUpdate.DoneMarker)) && File.ReadAllText(Path.Combine(turned, "BrimDeck.exe")) == "old");
+        // A leftover backup without the marker (a helper ended part way) stays too; one marked no longer needed goes.
+        var interrupted = Path.Combine(turned, ".brimdeck-update-interrupted");
+        Write(interrupted, "only.dll", "old");
+        var finished = Path.Combine(turned, ".brimdeck-update-finished");
+        Write(finished, "BrimDeck.exe", "older"); Write(finished, PortableUpdate.DoneMarker, "");
+        Directory.Delete(Path.Combine(turned, "blocked.dll"));
+        File.Delete(Path.Combine(nested, @"x.dll\inner.dll")); Directory.Delete(Path.Combine(nested, "x.dll"));
+        List(nested, "BrimDeck.exe", "blocked.dll");
+        PortableUpdate.Apply(nested, turned);
+        check("a later update keeps backups not marked as no longer needed and deletes the marked ones",
+            File.ReadAllText(Path.Combine(turned, "BrimDeck.exe")) == "new" && File.ReadAllText(Path.Combine(kept[0], "x.dll")) == "old"
+            && File.Exists(Path.Combine(interrupted, "only.dll")) && !Directory.Exists(finished)
+            && Directory.GetDirectories(turned, ".brimdeck-update-*").Length == 2);
+
         File.Delete(Path.Combine(source, @"shared\added.dll")); failed = false;
         try { PortableUpdate.Apply(source, blocked); } catch (InvalidDataException) { failed = true; }
         check("an incomplete package is refused before anything moves", failed && File.ReadAllText(Path.Combine(blocked, "BrimDeck.exe")) == "old");

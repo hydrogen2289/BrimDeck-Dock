@@ -36,6 +36,9 @@ public static class Shinetek
     private static readonly (int Product, string? Name, DeviceKind Kind)[] Products =
     [
         (0xA047, "LANGTU T98 RGB", DeviceKind.Keyboard), (0xA071, "LANGTU T75", DeviceKind.Keyboard), (0xA036, "AJAZZ AK820 Max Plus", DeviceKind.Keyboard),
+        // ajazz.shinetek-ic.net lists the cable separately from the common 8FFF receiver.
+        (0xA143, "AJAZZ AK108 V2", DeviceKind.Keyboard), (0xA128, "AJAZZ AK820", DeviceKind.Keyboard),
+        (0xA206, "AJAZZ AK820 MAX", DeviceKind.Keyboard), (0xA207, "AJAZZ AK820 MAX", DeviceKind.Keyboard), (0xA208, "AJAZZ AK820 MAX", DeviceKind.Keyboard),
         (0x9015, "Machenike M7 Pro", DeviceKind.Mouse), (0x9016, "Machenike M7 Pro", DeviceKind.Mouse), (0x9018, "Machenike M721", DeviceKind.Mouse),
         (Receiver, null, DeviceKind.Keyboard),
     ];

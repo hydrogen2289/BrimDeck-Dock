@@ -23,20 +23,12 @@ internal static class ClaudeDesktopReader
                 var encrypted = root.TryGetProperty("oauth:tokenCacheV2", out var v2)
                     ? v2.Text() : root.Get("oauth:tokenCache").Text();
                 if (encrypted.Length == 0) continue;
-                var key = ChromiumSecrets.Key(Path.Combine(profile, "Local State"));
-                byte[]? plain = null;
-                try
+                var credentials = ChromiumSecrets.DecryptWith(Path.Combine(profile, "Local State"), Convert.FromBase64String(encrypted), plain =>
                 {
-                    plain = ChromiumSecrets.Decrypt(key, encrypted);
                     using var cache = JsonDocument.Parse(plain);
-                    var credentials = ClaudeDesktopCache.Parse(cache.RootElement, root.Get("lastKnownAccountUuid").Text(), DateTimeOffset.UtcNow);
-                    if (credentials.Count > 0) return new(true, credentials);
-                }
-                finally
-                {
-                    CryptographicOperations.ZeroMemory(key);
-                    if (plain is not null) CryptographicOperations.ZeroMemory(plain);
-                }
+                    return ClaudeDesktopCache.Parse(cache.RootElement, root.Get("lastKnownAccountUuid").Text(), DateTimeOffset.UtcNow);
+                });
+                if (credentials.Count > 0) return new(true, credentials);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or FormatException or CryptographicException)
             { failed = true; }

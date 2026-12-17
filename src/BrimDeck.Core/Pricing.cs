@@ -22,8 +22,24 @@ public sealed record CostSummary(decimal Amount, int Reported, int Estimated, in
     public bool IsEstimate => Estimated > 0;
 }
 
-public sealed class Pricing : IDisposable
+public sealed partial class Pricing : IDisposable
 {
+    [GeneratedRegex(@"^(mx)?(fp|int|bf)\d+$|^unknown$")] private static partial Regex QuantTagRegex();
+    [GeneratedRegex(@"(?<=\d)\.(?=\d)")] private static partial Regex ClaudeDotRegex();
+    [GeneratedRegex(@"^([a-z0-9-]+/)?seed-\d", RegexOptions.CultureInvariant)] private static partial Regex SeedNameRegex();
+    [GeneratedRegex(@"^(doubao|dola)-(?=seed-)")] private static partial Regex SeedPrefixRegex();
+    [GeneratedRegex(@"^((?:[a-z0-9-]+/)?seed-\d+)-(\d+)(?=-|$)")] private static partial Regex SeedVersionRegex();
+    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9._:/+\-]{0,199}$")] private static partial Regex ValidModelIdRegex();
+    [GeneratedRegex(@"-\d{8}$")] private static partial Regex Dated8Regex();
+    [GeneratedRegex(@"-(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$")] private static partial Regex Dated4Regex();
+    [GeneratedRegex(@"^(google/)?gemini-\d[\d.]*-pro$")] private static partial Regex GeminiProRegex();
+    [GeneratedRegex("^[a-z]+$")] private static partial Regex LowerLettersRegex();
+    [GeneratedRegex(@"^(?<base>[a-z0-9.\-]+?)-auto\(.*\)$")] private static partial Regex MaasAutoRegex();
+    [GeneratedRegex(@"(-ga)?-(\d{4}|\d{6}|\d{8})$")] private static partial Regex MaasReleaseRegex();
+    [GeneratedRegex(@"(?<=[a-z]?\d{1,2})-(?=\d{1,2}(-[a-z]|$))")] private static partial Regex MaasVersionDashRegex();
+    private static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
+
+    private sealed record MatchedPrice(ModelPrice? Model, bool IsManual, TokenPrices? EffectiveBase);
     public const string Source = "https://openrouter.ai/api/v1/models";
     // DeepSeek's own list prices in US dollars, from api-docs.deepseek.com/quick_start/pricing (read 2026-11-17). The page lists
     // dollar prices of their own, not yuan converted at a rate; the off-peak price is half the peak one in every category. The
@@ -58,6 +74,7 @@ public sealed class Pricing : IDisposable
     }
     internal static IReadOnlyList<ModelPrice> BuiltInModels => BuiltIn;
     public static string PeakHours => Loc.T("高峰时段：北京时间工作日 9:00–12:00、14:00–18:00", "Peak: 9:00–12:00 and 14:00–18:00 Beijing time on weekdays");
+    // The catalog is asked for once per RefreshInterval; a last attempt later than now (the clock set back since) does not hold it back.
     public static readonly TimeSpan RefreshInterval = TimeSpan.FromDays(1);
     private readonly HttpClient _http;
     private readonly bool _ownsHttp;
@@ -87,6 +104,8 @@ public sealed class Pricing : IDisposable
     private System.Collections.Concurrent.ConcurrentDictionary<string, ModelPrice?> _found = new(StringComparer.Ordinal);
     // FindMaas answers by name, kept until the table changes as _found is.
     private System.Collections.Concurrent.ConcurrentDictionary<string, ModelPrice?> _maas = new(StringComparer.Ordinal);
+    // Full Match results keyed by (Model, PriceModel, EntryPrefixKind) so hot pricing loops avoid repeated Normalize/regex/fallback work.
+    private System.Collections.Concurrent.ConcurrentDictionary<(string Model, string? PriceModel, byte Kind), MatchedPrice> _matched = new();
     public int ModelCount { get; private set; }
     public DateTimeOffset? UpdatedAt { get; private set; }
     public string? LastError { get; private set; }
@@ -99,7 +118,8 @@ public sealed class Pricing : IDisposable
     public bool IsManual(string model) { lock (_sync) return _manual.ContainsKey(Normalize(model)); }
     // The prices added by hand, for a settings backup (ConfigBackup).
     public IReadOnlyList<ModelPrice> ManualModels { get { lock (_sync) return [.. _manual.Values.OrderBy(m => m.Model, StringComparer.OrdinalIgnoreCase)]; } }
-    public bool IsStale => UpdatedAt is null || _now() - UpdatedAt >= RefreshInterval;
+    // A time later than now (the clock set back since) does not tell how old the prices are: they count as old until read again.
+    public bool IsStale => UpdatedAt is not { } at || _now() is var now && (at > now || now - at >= RefreshInterval);
 
     public Pricing(string directory, HttpClient? http = null, Func<DateTimeOffset>? now = null)
     {
@@ -116,13 +136,14 @@ public sealed class Pricing : IDisposable
                 using var cache = JsonDocument.Parse(File.ReadAllText(_cacheFile));
                 var timestamp = cache.RootElement.Get("updatedAt").Date();
                 stamped = cache.RootElement.Get("stamp").Text() == CacheStamp;
-                if (timestamp is null || timestamp > _now().AddMinutes(5)) throw new InvalidDataException();
+                // A cache saved later than now is kept: the clock was set back since. It is asked for again at once (below).
+                if (timestamp is null) throw new InvalidDataException();
                 var stored = cache.RootElement.Get("models");
                 var models = stored.ValueKind == JsonValueKind.Array
                     ? stored.Deserialize<List<ModelPrice>>()?.Where(ValidModel).ToArray() ?? []
                     : Parse(cache.RootElement.Get("catalog"));
                 if (models.Count == 0) throw new InvalidDataException();
-                SetCatalog(models, timestamp.Value);
+                SetCatalog(models, timestamp.Value, rebuild: false);
                 // A catalog saved less than a refresh interval ago is current: the first refresh of this process sends no request for it.
                 // A file written by another version of the program (or before the stamp existed) is used but not trusted as current.
                 if (stamped && timestamp <= _now()) _lastAttempt = timestamp;
@@ -138,7 +159,6 @@ public sealed class Pricing : IDisposable
                 if (models is null || models.Any(m => !ValidModel(m)) || models.Select(m => Normalize(m.Model)).Distinct().Count() != models.Count)
                     throw new InvalidDataException();
                 _manual = models.ToDictionary(m => Normalize(m.Model), StringComparer.OrdinalIgnoreCase);
-                RebuildLookup();
             }
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException or InvalidDataException)
@@ -161,13 +181,12 @@ public sealed class Pricing : IDisposable
                     // one the file holds no price for (a failed read) is asked for again.
                     if (savedAt is { } asked && asked <= _now())
                         foreach (var model in models.Select(m => m.Model).SelectMany(m => new[] { m, OfficialBase(m) })) _officialAsked[model] = asked;
-                    RebuildLookup();
                 }
             }
         }
         // Without saved prices, those models stay unpriced until the next update.
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException or NotSupportedException) { }
-        // The built-in DeepSeek prices apply before any download, offline and on a first start.
+        // Build lookup table once after catalog, manual, official, and built-in prices are all loaded.
         lock (_sync) RebuildLookup();
     }
 
@@ -181,7 +200,7 @@ public sealed class Pricing : IDisposable
         {
             var before = Volatile.Read(ref _version);
             var now = _now();
-            if (force || _lastAttempt is not { } previous || now - previous >= RefreshInterval) await RefreshCatalogAsync(now, cancellation).ConfigureAwait(false);
+            if (force || _lastAttempt is not { } previous || now - previous >= RefreshInterval || now < previous) await RefreshCatalogAsync(now, cancellation).ConfigureAwait(false);
             await RefreshOfficialAsync(force, cancellation).ConfigureAwait(false);
             return Volatile.Read(ref _version) != before;
         }
@@ -313,7 +332,7 @@ public sealed class Pricing : IDisposable
             if (!slugs.Contains(tag.Contains('/') ? tag[..tag.IndexOf('/')] : tag, StringComparer.OrdinalIgnoreCase)) continue;
             var words = tag.Contains('/') ? tag[(tag.IndexOf('/') + 1)..].Split('/', StringSplitOptions.RemoveEmptyEntries) : [];
             string? id = words.Contains("highspeed") ? model + "-highspeed"
-                : words.All(word => Regex.IsMatch(word, @"^(mx)?(fp|int|bf)\d+$|^unknown$")) ? model : null;
+                : words.All(word => QuantTagRegex().IsMatch(word)) ? model : null;
             if (id is null || prices.ContainsKey(id) || ReadModel(id, endpoint.Get("pricing")) is not { } price) continue;
             prices[id] = price;
         }
@@ -356,25 +375,25 @@ public sealed class Pricing : IDisposable
     {
         var value = model.Trim().ToLowerInvariant();
         return value.StartsWith("claude-", StringComparison.Ordinal) || value.StartsWith("anthropic/claude-", StringComparison.Ordinal)
-            ? Regex.Replace(value, @"(?<=\d)\.(?=\d)", "-") : value;
+            ? ClaudeDotRegex().Replace(value, "-") : value;
     }
     // ByteDance Seed versions are written both ways: the catalog has "bytedance-seed/seed-2-1-turbo" beside "seed-2.0-lite", and
     // TRAE writes "Seed-2.1-Turbo". The price table takes the dotted form for all of them, as MaasName writes versions. Only the
     // table does: the catalog IDs that official prices are asked for (OfficialBase) keep the catalog's own form. The models TRAE
     // calls carry the name of the app that serves them ("Doubao-Seed-2.1-Pro", "Dola-Seed-2.0-Code"), which goes.
-    private static readonly Regex SeedName = new(@"^([a-z0-9-]+/)?seed-\d", RegexOptions.CultureInvariant);
     private static string LookupKey(string model)
     {
-        var key = Regex.Replace(Normalize(model), @"^(doubao|dola)-(?=seed-)", "");
-        return SeedName.IsMatch(key) ? Regex.Replace(key, @"^((?:[a-z0-9-]+/)?seed-\d+)-(\d+)(?=-|$)", "$1.$2") : key;
+        var key = SeedPrefixRegex().Replace(Normalize(model), "");
+        return SeedNameRegex().IsMatch(key) ? SeedVersionRegex().Replace(key, "$1.$2") : key;
     }
-    private void SetCatalog(IReadOnlyList<ModelPrice> models, DateTimeOffset updated)
+    private void SetCatalog(IReadOnlyList<ModelPrice> models, DateTimeOffset updated, bool rebuild = true)
     {
         lock (_sync)
         {
             // Remote updates are incremental; manually edited entries live separately and always win.
             foreach (var model in models) _remote[Normalize(model.Model)] = model;
-            UpdatedAt = updated; RebuildLookup();
+            UpdatedAt = updated;
+            if (rebuild) RebuildLookup();
         }
     }
     private void RebuildLookup()
@@ -404,7 +423,7 @@ public sealed class Pricing : IDisposable
             if (OfficialIds.Contains(Normalize(model.Model)) && _remote.TryGetValue(Normalize(model.Model), out var remote) && ReferenceEquals(remote, model)) unofficial.Add(model);
         _unofficial = unofficial;
         Interlocked.Increment(ref _version);
-        _lookup = lookup; _tiers = tiers; _found = new(StringComparer.Ordinal); _maas = new(StringComparer.Ordinal); ModelCount = models.Length;
+        _lookup = lookup; _tiers = tiers; _found = new(StringComparer.Ordinal); _maas = new(StringComparer.Ordinal); _matched = new(); ModelCount = models.Length;
         Changed?.Invoke();
     }
     private Dictionary<string, ModelPrice> MergedModels()
@@ -438,7 +457,7 @@ public sealed class Pricing : IDisposable
     public bool TrySetManual(string model, TokenPrices prices, bool replaceExisting, out string? error)
     {
         error = null; model = model.Trim();
-        if (!Regex.IsMatch(model, @"^[A-Za-z0-9][A-Za-z0-9._:/+\-]{0,199}$"))
+        if (!ValidModelIdRegex().IsMatch(model))
         { error = Loc.T("请输入有效的模型 ID（仅限字母、数字及 . _ : / + -）。", "Enter a valid model ID (letters, digits and . _ : / + - only)."); return false; }
         if (!ValidPrices(prices)) { error = Loc.T("单价必须为零或正数，且不能超出支持范围。", "Prices must be zero or positive and within the supported range."); return false; }
         lock (_sync)
@@ -456,7 +475,7 @@ public sealed class Pricing : IDisposable
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(_manualFile)!);
                 var temporary = _manualFile + ".tmp";
-                File.WriteAllText(temporary, JsonSerializer.Serialize(next.Values.ToArray(), new JsonSerializerOptions { WriteIndented = true }));
+                File.WriteAllText(temporary, JsonSerializer.Serialize(next.Values.ToArray(), IndentedJson));
                 File.Move(temporary, _manualFile, true);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -476,7 +495,7 @@ public sealed class Pricing : IDisposable
             var next = new Dictionary<string, ModelPrice>(_manual, StringComparer.OrdinalIgnoreCase);
             foreach (var model in models)
             {
-                if (!ValidModel(model) || !Regex.IsMatch(model.Model.Trim(), @"^[A-Za-z0-9][A-Za-z0-9._:/+\-]{0,199}$")) continue;
+                if (!ValidModel(model) || !ValidModelIdRegex().IsMatch(model.Model.Trim())) continue;
                 next[Normalize(model.Model)] = new(model.Model.Trim(), model.Prices, []);
                 merged++;
             }
@@ -485,7 +504,7 @@ public sealed class Pricing : IDisposable
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(_manualFile)!);
                 var temporary = _manualFile + ".tmp";
-                File.WriteAllText(temporary, JsonSerializer.Serialize(next.Values.ToArray(), new JsonSerializerOptions { WriteIndented = true }));
+                File.WriteAllText(temporary, JsonSerializer.Serialize(next.Values.ToArray(), IndentedJson));
                 File.Move(temporary, _manualFile, true);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return -1; }
@@ -501,28 +520,50 @@ public sealed class Pricing : IDisposable
         string key = LookupKey(model);
         // Only a dated snapshot can fall back to its exact base model. Variants remain distinct. Seed names carry a month and
         // day instead ("Seed-2.1-Pro-0915" in TRAE).
-        string undated = Regex.Replace(key, @"-\d{8}$", "");
-        if (undated == key && SeedName.IsMatch(key)) undated = Regex.Replace(key, @"-(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$", "");
+        string undated = Dated8Regex().Replace(key, "");
+        if (undated == key && SeedNameRegex().IsMatch(key)) undated = Dated4Regex().Replace(key, "");
         var price = lookup.TryGetValue(key, out var exact) ? exact : undated != key && lookup.TryGetValue(undated, out var dated) ? dated : null;
         found[model] = price;
         return price;
     }
     // The catalog or manual model whose prices apply to a record.
-    public ModelPrice? Match(TokenEntry entry)
+    public ModelPrice? Match(TokenEntry entry) => MatchCached(entry).Model;
+
+    private MatchedPrice MatchCached(TokenEntry entry)
     {
+        byte kind = entry.Key.StartsWith("ag:", StringComparison.Ordinal) ? (byte)1
+            : entry.Key.StartsWith("kimi:", StringComparison.Ordinal) ? (byte)2 : (byte)0;
+        var cache = _matched;
+        var cacheKey = (entry.Model, entry.PriceModel, kind);
+        if (cache.TryGetValue(cacheKey, out var cached)) return cached;
+
         // A record's own price name (TokenEntry.PriceModel) is tried first, then the name it shows.
         var model = Find(entry.PriceModel ?? entry.Model) ?? (entry.PriceModel is null ? null : Find(entry.Model));
         if (model is null && MaasName(Normalize(entry.Model)) is { } maas) model = FindMaas(maas);
-        else if (model is null && entry.Key.StartsWith("ag:", StringComparison.Ordinal))
+        else if (model is null && kind == 1)
             model = FindAntigravityBase(entry.PriceModel ?? entry.Model) ?? (entry.PriceModel is { } family ? FindGeminiFamily(family) : null);
-        else if (entry.Key.StartsWith("kimi:", StringComparison.Ordinal))
+        else if (kind == 2)
         {
             if (model is null && KimiUsage.PriceModel(entry.Model) is { } priced) model = Find(priced);
             if (model is not null && _unofficial.Contains(model)) model = null;
         }
-        // A catalog model that prices records is asked for its maker's price on the next refresh.
-        if (model is not null && model.Model.Contains('/') && !_manual.ContainsKey(Normalize(model.Model))) _wanted.TryAdd(OfficialBase(model.Model), 0);
-        return model;
+        bool isManual = false;
+        TokenPrices? effectiveBase = null;
+        if (model is not null)
+        {
+            var normalized = Normalize(model.Model);
+            isManual = _manual.TryGetValue(normalized, out var manual) && ReferenceEquals(manual, model);
+            // A catalog model that prices records is asked for its maker's price on the next refresh.
+            if (model.Model.Contains('/') && !_manual.ContainsKey(normalized)) _wanted.TryAdd(OfficialBase(model.Model), 0);
+            effectiveBase = isManual ? ApplyManualDefaults(model.Prices) : model.Prices;
+        }
+        return cache[cacheKey] = new MatchedPrice(model, isManual, effectiveBase);
+    }
+
+    private static TokenPrices ApplyManualDefaults(TokenPrices prices)
+    {
+        var write = prices.CacheWrite ?? prices.Input;
+        return prices with { CacheRead = prices.CacheRead ?? 0, CacheWrite = write, CacheWriteHour = prices.CacheWriteHour ?? write };
     }
     // Blank cache prices in a manual entry: a cache read costs nothing, a cache write costs the input price, and a
     // one-hour cache write costs the cache write price. Remote entries keep a missing cache price as unknown, so
@@ -530,17 +571,25 @@ public sealed class Pricing : IDisposable
     public TokenPrices Effective(ModelPrice model, TokenPrices prices)
     {
         if (!_manual.TryGetValue(Normalize(model.Model), out var manual) || !ReferenceEquals(manual, model)) return prices;
-        var write = prices.CacheWrite ?? prices.Input;
-        return prices with { CacheRead = prices.CacheRead ?? 0, CacheWrite = write, CacheWriteHour = prices.CacheWriteHour ?? write };
+        return ApplyManualDefaults(prices);
     }
     public decimal? Estimate(TokenEntry entry)
     {
         if (entry.ReportedCostUsd is { } reported) return reported;
-        if (Match(entry) is not { } model) return null;
-        long prompt = entry.Input + entry.CacheRead + entry.CacheWrite + entry.CacheWriteHour;
-        var prices = model.OffPeakPrices is { } off && !IsPeak(entry.Time) ? off
-            : model.Tiers.LastOrDefault(t => prompt >= t.MinimumPromptTokens)?.Prices ?? model.Prices;
-        prices = Effective(model, prices);
+        var matched = MatchCached(entry);
+        if (matched.Model is not { } model) return null;
+        TokenPrices prices;
+        if (model.OffPeakPrices is { } off && !IsPeak(entry.Time))
+            prices = matched.IsManual ? ApplyManualDefaults(off) : off;
+        else if (model.Tiers.Count > 0)
+        {
+            long prompt = entry.Input + entry.CacheRead + entry.CacheWrite + entry.CacheWriteHour;
+            TokenPrices? tierPrices = null;
+            for (int i = model.Tiers.Count - 1; i >= 0; i--)
+                if (prompt >= model.Tiers[i].MinimumPromptTokens) { tierPrices = model.Tiers[i].Prices; break; }
+            prices = tierPrices is not null ? (matched.IsManual ? ApplyManualDefaults(tierPrices) : tierPrices) : matched.EffectiveBase!;
+        }
+        else prices = matched.EffectiveBase!;
         if ((entry.CacheRead > 0 && prices.CacheRead is null) || (entry.CacheWrite > 0 && prices.CacheWrite is null) || (entry.CacheWriteHour > 0 && prices.CacheWriteHour is null)) return null;
         return entry.Input * prices.Input + entry.Output * prices.Output + entry.CacheRead * (prices.CacheRead ?? 0) +
             entry.CacheWrite * (prices.CacheWrite ?? 0) + entry.CacheWriteHour * (prices.CacheWriteHour ?? 0);
@@ -642,7 +691,7 @@ public sealed class Pricing : IDisposable
             if (length < segments.Length && (segments[length].Length == 0 || char.IsDigit(segments[length][0]))) continue;
             var candidate = vendor + string.Join('-', segments[..length]);
             var price = length < segments.Length ? Find(candidate) : null;
-            if (price is null && Regex.IsMatch(candidate, @"^(google/)?gemini-\d[\d.]*-pro$")) price = Find(candidate + "-preview");
+            if (price is null && GeminiProRegex().IsMatch(candidate)) price = Find(candidate + "-preview");
             if (price is null) continue;
             return tiers.TryGetValue(shape.Family, out var words) && segments[length..].Any(words.Contains) ? null : price;
         }
@@ -653,7 +702,7 @@ public sealed class Pricing : IDisposable
     // "google/gemini-5-carbon" once that is listed. Variants such as ":batch" or "-preview" do not count.
     private ModelPrice? FindGeminiFamily(string family)
     {
-        if (!Regex.IsMatch(family, "^[a-z]+$")) return null;
+        if (!LowerLettersRegex().IsMatch(family)) return null;
         var found = _found; var lookup = _lookup;
         var key = "\0gemini-family:" + family;
         if (found.TryGetValue(key, out var known)) return known;
@@ -678,11 +727,11 @@ public sealed class Pricing : IDisposable
     // the same family in the catalog ("flash" when "glm-5.3-flash" is listed) leaves the name unpriced, as FindAntigravityBase does.
     internal static string? MaasName(string key)
     {
-        if (Regex.Match(key, @"^(?<base>[a-z0-9.\-]+?)-auto\(.*\)$") is { Success: true } auto) key = auto.Groups["base"].Value;
+        if (MaasAutoRegex().Match(key) is { Success: true } auto) key = auto.Groups["base"].Value;
         else if (key.StartsWith("maas-", StringComparison.Ordinal)) key = key[5..];
         else return null;
-        key = Regex.Replace(key, @"(-ga)?-(\d{4}|\d{6}|\d{8})$", "");
-        key = Regex.Replace(key, @"(?<=[a-z]?\d{1,2})-(?=\d{1,2}(-[a-z]|$))", ".");
+        key = MaasReleaseRegex().Replace(key, "");
+        key = MaasVersionDashRegex().Replace(key, ".");
         return key.Length > 0 ? key : null;
     }
     // Applies to the records of every tool, in Match: Find, which the editor of prices added by hand also uses, stays an exact lookup.

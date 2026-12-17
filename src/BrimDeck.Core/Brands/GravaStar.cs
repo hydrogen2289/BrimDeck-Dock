@@ -106,18 +106,44 @@ public static class GravaStar
     private static readonly ConcurrentDictionary<string, int> Syncs = new(StringComparer.OrdinalIgnoreCase);
     public const int AckWaitMs = 150, SendTries = 3, ExchangeMs = 2500, ReplyMs = 1200;
 
-    // The Bytech battery request through the 8K receiver and its answer.
+    // The Bytech battery request through the 8K receiver and its answer; once a level came, the keyboard's UUID is asked
+    // the same way (Bytech372E.UuidRequest, once per collection while the program runs, at most UuidTries times without an
+    // answer), and the model it names goes on every reading after (BatteryRead.Model; Bytech372E.ReceiverFallback for a
+    // UUID not listed).
     public static BatteryRead? ReceiverBattery(IHidExchange link, byte reportId) => ReceiverBattery(link, reportId, () => Environment.TickCount64);
     public static BatteryRead? ReceiverBattery(IHidExchange link, byte reportId, Func<long> clock)
     {
+        var (read, linked) = Converse(link, reportId, AtkOfficial.BytechRequest(reportId, reportId), AtkOfficial.BytechBattery, clock);
+        var result = read ?? (linked == false ? new BatteryRead(null, Asleep: true) : null);
+        if (result is not { } got) return null;
+        var known = Models.GetValueOrDefault(link.Key);
+        if (known.Name is null && known.Tries < UuidTries && got.Percent is not null)
+        {
+            // A write or read that fails here (the receiver pulled out) leaves the level read standing, as the charging question does.
+            ulong? uuid = null;
+            try { uuid = Converse(link, reportId, Bytech372E.UuidRequest(reportId), Bytech372E.Uuid, clock).Answer; }
+            catch (Exception error) when (error is System.ComponentModel.Win32Exception or TimeoutException or IOException) { }
+            known = (uuid is { } id ? Bytech372E.ModelOf(id) : null, known.Tries + 1);
+            Models[link.Key] = known;
+        }
+        return got with { Model = known.Name is { Length: > 0 } model ? model : known.Name is not null ? Bytech372E.ReceiverFallback : null };
+    }
+    private static readonly ConcurrentDictionary<string, (string? Name, int Tries)> Models = new(StringComparer.OrdinalIgnoreCase);
+    public const int UuidTries = 2;
+
+    // One message through the 8K receiver and its answer (parse: the whole answer, report id first), and the link the
+    // receiver last reported (null when it said nothing).
+    private static (T? Answer, bool? Linked) Converse<T>(IHidExchange link, byte reportId, byte[] request, Func<byte[], T?> parse, Func<long> clock)
+        where T : struct
+    {
         long deadline = clock() + ExchangeMs;
         int sync = Syncs.GetOrAdd(link.Key, 0);
-        var frames = Frames(reportId, AtkOfficial.BytechRequest(reportId, reportId), ref sync);
+        var frames = Frames(reportId, request, ref sync);
         Syncs[link.Key] = sync;
         var pieces = new List<byte[]>();
         int expectedCount = 0;
         (int Sync, int Number)? last = null;
-        BatteryRead? answer = null;
+        T? answer = null;
         bool? linked = null;
 
         // Takes one report: acknowledges a frame, keeps its piece, and sets answer once a whole message parses. True for an
@@ -136,8 +162,9 @@ public static class GravaStar
             if (pieces.Count == expectedCount)
             {
                 var message = pieces.SelectMany(piece => piece).ToArray();
-                if (message.Length > 0 && message[0] == 0x87) message = [reportId, .. message];
-                answer ??= AtkOfficial.BytechBattery(message);
+                // An answer without the report id in front (its command first) is given one.
+                if (message.Length > 0 && message[0] == request[1]) message = [reportId, .. message];
+                answer ??= parse(message);
                 pieces.Clear();
             }
             return false;
@@ -149,20 +176,20 @@ public static class GravaStar
             bool acked = false;
             for (int attempt = 0; attempt < SendTries && !acked; attempt++)
             {
-                if (clock() >= deadline || linked == false) return linked == false ? new(null, Asleep: true) : null;
+                if (clock() >= deadline || linked == false) return (null, linked);
                 link.Write(frame);
                 long ackBy = Math.Min(deadline, clock() + AckWaitMs);
                 while (!acked && clock() < ackBy)
                     if (link.Read((int)(ackBy - clock())) is { } r) acked = Take(r, awaited);
             }
-            if (!acked) return linked == false ? new(null, Asleep: true) : null;
+            if (!acked) return (null, linked);
         }
         // The answer within ReplyMs of the last acknowledgement: a keyboard off or out of reach does not answer (the receiver
         // still acknowledges), and the receiver does not say so unless its link changes.
         long replyBy = Math.Min(deadline, clock() + ReplyMs);
         while (answer is null && linked != false && clock() < replyBy)
             if (link.Read((int)(replyBy - clock())) is { } r) Take(r, null);
-        return answer ?? (linked == false ? new(null, Asleep: true) : null);
+        return (answer, linked);
     }
 
     // ----- The KC mice -----
@@ -179,7 +206,7 @@ public static class GravaStar
         new("GravaStar 8K receiver", K98ProDongle, s => s.OutputIds.Where(id => id != 0).Order().Take(1)
             .Select(id => new BrandWay("gravastar.bytech-8k", WayTransport.Converse, [id], _ => null) { Converse = link => ReceiverBattery(link, id) })
             .ToList())
-        { Kind = _ => DeviceKind.Keyboard, Prefix = "gravastar", DisplayName = _ => "GravaStar Mercury K98 Pro" },
+        { Kind = _ => DeviceKind.Keyboard, Prefix = "gravastar", DisplayName = _ => Bytech372E.ReceiverFallback },
         new("GravaStar V75 Ultra", V75UltraShape, _ =>
         [
             new BrandWay("gravastar.gcome", WayTransport.Output, NuPhy.Request(NuPhy.Profile0BatteryOffset), r => NuPhy.Battery(r, NuPhy.Profile0BatteryOffset))

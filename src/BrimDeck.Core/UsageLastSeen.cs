@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -34,6 +35,7 @@ public sealed class UsageLastSeen(string path, Func<DateTimeOffset>? clock = nul
         bool UsageAvailable, bool UsageComplete, DateTime? UsageStart, List<StoredDay>? Days)
     {
         // When the quotas were read, where that is not when the rest was (a quota that failed this round keeps its earlier reading); null: ReadAt.
+        public bool AntigravityCli { get; init; }
         public DateTimeOffset? QuotaAt { get; init; }
     }
     private sealed record StoredFile(int Version, List<StoredProvider?>? Providers);
@@ -43,7 +45,7 @@ public sealed class UsageLastSeen(string path, Func<DateTimeOffset>? clock = nul
     private readonly object _sync = new();
     // What the file holds now (or would, after the last write that failed): the base the next write is merged into.
     private List<StoredProvider> _current = [];
-    private string _written = "";
+    private byte[]? _writtenHash;
     private DateTimeOffset _writtenAt;
 
     // Whether a source's snapshot is kept: the built-in and statistics sources, not the custom ones.
@@ -58,9 +60,9 @@ public sealed class UsageLastSeen(string path, Func<DateTimeOffset>? clock = nul
         var now = _clock();
         lock (_sync)
         {
-            var kept = Read(now).Select(stored => Live(stored, now)).OfType<StoredProvider>().Where(stored => Relevant(settings, stored)).ToList();
+            var kept = Read(now).Select(stored => Live(FilterCli(stored, settings), now)).OfType<StoredProvider>().Where(stored => Relevant(settings, stored)).ToList();
             // The first round of a run always writes, so the read time of what was read again moves on even when the values are the same.
-            _current = kept; _written = Serialize(kept, true); _writtenAt = default;
+            _current = kept; _writtenHash = HashSame(kept); _writtenAt = default;
             return kept.Select(stored => Restore(stored, now)).ToList();
         }
     }
@@ -84,7 +86,7 @@ public sealed class UsageLastSeen(string path, Func<DateTimeOffset>? clock = nul
     {
         lock (_sync)
         {
-            _current = []; _written = ""; _writtenAt = default;
+            _current = []; _writtenHash = null; _writtenAt = default;
             try { File.Delete(path); File.Delete(path + ".tmp"); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
@@ -101,7 +103,7 @@ public sealed class UsageLastSeen(string path, Func<DateTimeOffset>? clock = nul
         var now = _clock();
         lock (_sync)
         {
-            string same, text;
+            byte[] sameHash;
             List<StoredProvider> all;
             try
             {
@@ -112,10 +114,8 @@ public sealed class UsageLastSeen(string path, Func<DateTimeOffset>? clock = nul
                 var have = fresh.Select(KeyOf).ToHashSet();
                 all = new List<StoredProvider>(fresh);
                 all.AddRange(_current.Where(old => !have.Contains(KeyOf(old)) && Relevant(settings, old)).Select(old => Live(old, now)).OfType<StoredProvider>());
-                same = Serialize(all, true);
-                text = Serialize(all, false);
-                // Over the size limit the token totals go first, and the sources then show no totals rather than zero ones.
-                if (text.Length > MaxFileBytes) text = Serialize([.. all.Select(stored => stored with { Days = [], UsageAvailable = false })], false);
+                all = [.. all.Select(stored => FilterCli(stored, settings))];
+                sameHash = HashSame(all);
             }
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException) { return false; }
             _current = all;
@@ -123,29 +123,41 @@ public sealed class UsageLastSeen(string path, Func<DateTimeOffset>? clock = nul
             if (all.Count == 0)
             {
                 try { File.Delete(path); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-                _written = ""; return false;
+                _writtenHash = null; return false;
             }
-            if (same == _written && now >= _writtenAt && now - _writtenAt < RewriteAfter) return false;
-            if (text.Length > MaxFileBytes) return false;
+            if (_writtenHash is not null && sameHash.AsSpan().SequenceEqual(_writtenHash) && now >= _writtenAt && now - _writtenAt < RewriteAfter) return false;
+            byte[] payload;
+            try
+            {
+                payload = SerializeUtf8(all, false);
+                // Over the size limit the token totals go first, and the sources then show no totals rather than zero ones.
+                if (payload.Length > MaxFileBytes) payload = SerializeUtf8([.. all.Select(stored => stored with { Days = [], UsageAvailable = false })], false);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException) { return false; }
+            if (payload.Length > MaxFileBytes) return false;
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
                 var temporary = path + ".tmp";
-                File.WriteAllText(temporary, text);
+                File.WriteAllBytes(temporary, payload);
                 File.Move(temporary, path, true);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
-            _written = same; _writtenAt = now;
+            _writtenHash = sameHash; _writtenAt = now;
             return true;
         }
     }
+
+    private static StoredProvider FilterCli(StoredProvider stored, DeckSettings settings)
+        => stored.AntigravityCli && !settings.EnabledApps.Any(app => app.QuotaSource == ProviderId.Antigravity && app.AntigravityCli)
+            ? stored with { Metrics = [], Plan = "", AntigravityCli = false } : stored;
 
     private static StoredProvider Merge(StoredProvider fresh, StoredProvider old, DateTimeOffset now)
     {
         var merged = fresh;
         var quotaAt = old.QuotaAt ?? old.ReadAt;
         if ((fresh.Metrics ?? []).Count == 0 && (old.Metrics ?? []).Count > 0 && InRange(quotaAt, now))
-            merged = merged with { Metrics = old.Metrics, Plan = string.IsNullOrEmpty(fresh.Plan) ? old.Plan : fresh.Plan, QuotaAt = quotaAt };
+            merged = merged with { Metrics = old.Metrics, AntigravityCli = old.AntigravityCli, Plan = string.IsNullOrEmpty(fresh.Plan) ? old.Plan : fresh.Plan, QuotaAt = quotaAt };
         if (!fresh.UsageAvailable && old.UsageAvailable && InRange(old.ReadAt, now))
             merged = merged with { UsageAvailable = true, UsageComplete = old.UsageComplete, UsageStart = old.UsageStart, Days = old.Days, ReadAt = old.ReadAt };
         return merged;
@@ -169,9 +181,12 @@ public sealed class UsageLastSeen(string path, Func<DateTimeOffset>? clock = nul
     // A source is worth reading while either part is recent enough; Live then leaves out the part that is not.
     private static bool Fresh(StoredProvider stored, DateTimeOffset now) => InRange(stored.ReadAt, now) || InRange(stored.QuotaAt ?? stored.ReadAt, now);
 
-    // The text of a set of readings; sameValues leaves out the time they were read, to tell a changed reading from a later one.
-    private static string Serialize(List<StoredProvider> providers, bool sameValues)
-        => JsonSerializer.Serialize(new StoredFile(Version, sameValues ? [.. providers.Select(stored => stored with { ReadAt = default, QuotaAt = null })] : [.. providers]), Options);
+    // UTF-8 payload of a set of readings; sameValues leaves out the time they were read, hashed to 32 bytes to detect changes without retaining the full JSON.
+    private static byte[] SerializeUtf8(List<StoredProvider> providers, bool sameValues)
+        => JsonSerializer.SerializeToUtf8Bytes(new StoredFile(Version, sameValues ? [.. providers.Select(stored => stored with { ReadAt = default, QuotaAt = null })] : [.. providers]), Options);
+
+    private static byte[] HashSame(List<StoredProvider> providers)
+        => SHA256.HashData(SerializeUtf8(providers, true));
 
     private List<StoredProvider> Read(DateTimeOffset now)
     {
@@ -221,7 +236,7 @@ public sealed class UsageLastSeen(string path, Func<DateTimeOffset>? clock = nul
         // The plan comes with the quotas; the time is when they were read (a quota kept from earlier keeps its own time).
         var quotaAt = snapshot.IsStale && snapshot.QuotaTime is { } quotaTime ? quotaTime : now;
         return new StoredProvider(snapshot.Id, Local(snapshot.Configurations) ? [ProviderCatalog.LocalQuota] : [], usage ? now : quotaAt, Text(snapshot.Plan), metrics,
-            usage, snapshot.UsageComplete, usageStart, days) { QuotaAt = quotaAt };
+            usage, snapshot.UsageComplete, usageStart, days) { QuotaAt = quotaAt, AntigravityCli = snapshot.Id == ProviderId.Antigravity && snapshot.Source == "Antigravity CLI" };
     }
 
     private static ProviderSnapshot Restore(StoredProvider stored, DateTimeOffset now)
@@ -243,7 +258,7 @@ public sealed class UsageLastSeen(string path, Func<DateTimeOffset>? clock = nul
         return new ProviderSnapshot(stored.Id)
         {
             Configurations = [.. stored.Configurations ?? []],
-            Metrics = metrics, Quotas = [], Plan = Text(stored.Plan), Entries = entries,
+            Source = stored.AntigravityCli ? "Antigravity CLI" : "", Metrics = metrics, Quotas = [], Plan = Text(stored.Plan), Entries = entries,
             UsageAvailable = stored.UsageAvailable, UsageComplete = stored.UsageComplete, UsageStart = stored.UsageStart,
             LastSeenAt = shown, IsStale = true, LiveQuota = false, QuotaTime = stored.QuotaAt ?? read,
             StatusLabel = label, Status = Loc.T($"显示 {Clock(shown, now)} 读取的数据，新数据到达后会替换。", $"Showing the data read at {Clock(shown, now)}. New data replaces it when it arrives."),

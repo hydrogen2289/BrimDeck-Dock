@@ -34,8 +34,10 @@ public sealed class NeteaseSongDetailService : IDisposable
     // A song whose detail is missing or whose request failed is asked again only after this long, so a refresh
     // tick or a position report cannot turn a persistently empty id into a request on every frame.
     internal static readonly TimeSpan RetryDelay = TimeSpan.FromMinutes(2);
+    private const int CacheCapacity = 200;
     private readonly HttpClient _http;
     private readonly Dictionary<string, NeteaseSongDetails> _cache = new(StringComparer.Ordinal);
+    private readonly Queue<string> _cacheOrder = new();
     private readonly Dictionary<string, Task<NeteaseSongDetails?>> _pending = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTimeOffset> _retryAfter = new(StringComparer.Ordinal);
     private readonly object _gate = new();
@@ -91,8 +93,22 @@ public sealed class NeteaseSongDetailService : IDisposable
             {
                 _pending.Remove(id);
                 // Both an error and an empty reply are cooling down; a hit is cached and clears any earlier miss.
-                if (found is not null) { _cache[id] = found; _retryAfter.Remove(id); }
-                else _retryAfter[id] = DateTimeOffset.UtcNow.Add(RetryDelay);
+                if (found is not null)
+                {
+                    if (!_cache.ContainsKey(id)) _cacheOrder.Enqueue(id);
+                    _cache[id] = found; _retryAfter.Remove(id);
+                    while (_cacheOrder.Count > CacheCapacity) _cache.Remove(_cacheOrder.Dequeue());
+                }
+                else
+                {
+                    if (_retryAfter.Count >= CacheCapacity)
+                    {
+                        var cutoff = DateTimeOffset.UtcNow;
+                        foreach (var key in _retryAfter.Where(p => p.Value <= cutoff).Select(p => p.Key).ToArray()) _retryAfter.Remove(key);
+                        if (_retryAfter.Count >= CacheCapacity) _retryAfter.Clear();
+                    }
+                    _retryAfter[id] = DateTimeOffset.UtcNow.Add(RetryDelay);
+                }
             }
         }
         return found;
@@ -100,7 +116,7 @@ public sealed class NeteaseSongDetailService : IDisposable
 
     public void Dispose()
     {
-        lock (_gate) { if (_disposed) return; _disposed = true; _cache.Clear(); }
+        lock (_gate) { if (_disposed) return; _disposed = true; _cache.Clear(); _cacheOrder.Clear(); _retryAfter.Clear(); }
         _http.Dispose();
     }
 }

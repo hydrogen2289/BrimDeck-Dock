@@ -90,6 +90,14 @@ internal sealed record NeteaseProcess(int Id, long Started, string Path, int? De
                     if (entry.GetValue("InstallLocation") is string { Length: > 0 } location && Checked(System.IO.Path.Combine(location, "cloudmusic.exe")) is { } located) return located;
                 }
             }
+            // The App Paths entry is the last resort: some installs register only that. With the manual path setting gone,
+            // missing it leaves no way to open an otherwise working player from the empty page.
+            foreach (var (hive, view) in new[] { (RegistryHive.CurrentUser, RegistryView.Default), (RegistryHive.LocalMachine, RegistryView.Registry32), (RegistryHive.LocalMachine, RegistryView.Registry64) })
+            {
+                using var root = RegistryKey.OpenBaseKey(hive, view);
+                using var appPath = root.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\App Paths\cloudmusic.exe");
+                if (Checked(appPath?.GetValue(null) as string) is { } registered) return registered;
+            }
             using var handler = Registry.ClassesRoot.OpenSubKey(@"orpheus\shell\open\command");
             return Checked(handler?.GetValue(null) as string);
         }

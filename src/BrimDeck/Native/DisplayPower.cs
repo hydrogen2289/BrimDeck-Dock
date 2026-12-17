@@ -7,10 +7,11 @@ using Microsoft.Win32;
 
 namespace BrimDeck.Native;
 
-// Whether this session's display is off (DisplayWatch). Windows sends the state as WM_POWERBROADCAST to a window that asked for
-// it, here a hidden window of its own, and sends the current state at once when asked. GUID_SESSION_DISPLAY_STATUS is the
-// display of this session, so a remote desktop session is not taken for off while the machine's own monitor sleeps. Changed is
-// raised on the UI thread.
+// Whether this session's display is off, and whether the session is locked (DisplayWatch). Windows sends the display's state as
+// WM_POWERBROADCAST to a window that asked for it, here a hidden window of its own, and sends the current state at once when
+// asked. GUID_SESSION_DISPLAY_STATUS is the display of this session, so a remote desktop session is not taken for off while the
+// machine's own monitor sleeps. The lock comes as a session switch, and is asked of Windows at install, so a start in a locked
+// session is known. Changed is raised on the UI thread when either changes.
 internal static class DisplayPower
 {
     private static readonly DisplayWatch Watch = new();
@@ -19,7 +20,12 @@ internal static class DisplayPower
     private static IntPtr _notification;
     private static DispatcherTimer? _recheck;
 
+    // The display's power itself: off while the monitor sleeps, whatever the lock.
     public static bool Off => Watch.Off;
+    // Nothing on the screen can be seen: the display off or the session locked. What runs only to be looked at, and the periodic
+    // memory clean-ups, stop while it holds.
+    public static bool Unseen => Watch.Unseen;
+    public static bool Locked => Watch.Locked;
     public static event Action? Changed;
 
     public static void Install(Dispatcher dispatcher)
@@ -27,6 +33,8 @@ internal static class DisplayPower
         if (_dispatcher is not null) return;
         _dispatcher = dispatcher;
         SystemEvents.SessionSwitch += SessionSwitch;
+        // Started at the lock screen: raised once those who listen have subscribed (they do right after Install).
+        if (NoticeQuiet.SessionLocked() == true && Watch.Lock(true)) dispatcher.BeginInvoke(Raise);
         try
         {
             _window = new HwndSource(new HwndSourceParameters("BrimDeck display") { WindowStyle = unchecked((int)0x80000000), ExtendedWindowStyle = 0x80 | 0x08000000, Width = 0, Height = 0 });
@@ -46,8 +54,15 @@ internal static class DisplayPower
         _dispatcher = null; Changed = null;
     }
 
-    // The pointer reached an island: whatever was last reported, the display is on.
-    public static void InputSeen() { if (Watch.Seen()) Raise(); }
+    // The pointer reached an island: whatever was last reported, the display is on. A lock still on record is asked about then
+    // too, so a missed unlock does not leave the row at rest until the next Recheck; a pointer over the island alone does not
+    // prove the session is unlocked.
+    public static void InputSeen()
+    {
+        bool changed = Watch.Seen();
+        if (Watch.Locked && NoticeQuiet.SessionLocked() == false) changed |= Watch.Lock(false);
+        if (changed) Raise();
+    }
 
     private static void Register()
     {
@@ -61,11 +76,24 @@ internal static class DisplayPower
         UnregisterPowerSettingNotification(_notification); _notification = IntPtr.Zero;
     }
 
-    // Back at the session (an unlock, a sign-in, a console or remote connection), the user can see it.
+    // A lock: the lock screen covers everything. Back at the session (an unlock, a sign-in, a console or remote connection), the
+    // display is on; a connection may bring back a session still at its lock screen, which Windows is asked about.
     private static void SessionSwitch(object? sender, SessionSwitchEventArgs e)
     {
-        if (e.Reason is SessionSwitchReason.SessionUnlock or SessionSwitchReason.SessionLogon or SessionSwitchReason.ConsoleConnect or SessionSwitchReason.RemoteConnect)
-            _dispatcher?.BeginInvoke(InputSeen);
+        var reason = e.Reason;
+        _dispatcher?.BeginInvoke(() =>
+        {
+            bool changed;
+            switch (reason)
+            {
+                case SessionSwitchReason.SessionLock: changed = Watch.Lock(true); break;
+                case SessionSwitchReason.SessionUnlock or SessionSwitchReason.SessionLogon: changed = Watch.Lock(false) | Watch.Seen(); break;
+                case SessionSwitchReason.ConsoleConnect or SessionSwitchReason.RemoteConnect:
+                    changed = Watch.Seen() | Watch.Lock(NoticeQuiet.SessionLocked() ?? Watch.Locked); break;
+                default: return;
+            }
+            if (changed) Raise();
+        });
     }
 
     private static IntPtr PowerMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -80,14 +108,18 @@ internal static class DisplayPower
 
     private static void Raise()
     {
-        // While it says off, the state is asked again now and then: registering again has Windows send the current state, in
-        // case the report that the display came back was missed.
-        if (Watch.Off)
+        // While it says off or locked, the state is asked again now and then, in case the report that the display came back or
+        // the unlock was missed: registering again has Windows send the display's current state, and the lock is asked directly.
+        if (Watch.Unseen)
         {
             if (_recheck is null)
             {
                 _recheck = new DispatcherTimer(DispatcherPriority.Background) { Interval = DisplayWatch.Recheck };
-                _recheck.Tick += (_, _) => { Unregister(); Register(); };
+                _recheck.Tick += (_, _) =>
+                {
+                    if (Watch.Off) { Unregister(); Register(); }
+                    if (Watch.Locked && NoticeQuiet.SessionLocked() == false && Watch.Lock(false)) Raise();
+                };
             }
             _recheck.Start();
         }

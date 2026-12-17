@@ -8,8 +8,12 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\BrimDeck.Core\BrimDeck.Core.csproj" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
     <PackageReference Include="System.Management" Version="10.0.0" />
     <Compile Include="..\..\src\BrimDeck\Native\IMediaPlayerConnection.cs" Link="IMediaPlayerConnection.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\CloudyControls.cs" Link="CloudyControls.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\CloudyWindowControls.cs" Link="CloudyWindowControls.cs" />
+    <Compile Include="..\..\src\BrimDeck\Native\CloudyMediaConnection.cs" Link="CloudyMediaConnection.cs" />
     <Compile Include="..\..\src\BrimDeck\Native\NeteaseSource.cs" Link="NeteaseSource.cs" />
     <Compile Include="..\..\src\BrimDeck\Native\NeteaseInstall.cs" Link="NeteaseInstall.cs" />
     <Compile Include="..\..\src\BrimDeck\Native\LibcefFile.cs" Link="LibcefFile.cs" />

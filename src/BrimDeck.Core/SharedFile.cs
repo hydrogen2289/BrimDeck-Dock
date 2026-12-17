@@ -15,4 +15,11 @@ public static class SharedFile
         return JsonDocument.Parse(stream);
     }
     public static JsonDocument? ReadJson(string path) => File.Exists(path) ? Parse(path) : null;
+    public static byte[] ReadAllBytes(string path)
+    {
+        using var stream = Open(path);
+        using var copy = new MemoryStream();
+        stream.CopyTo(copy);
+        return copy.ToArray();
+    }
 }

@@ -13,7 +13,7 @@ internal static class GrokBotDesktopReader
 {
     public static GrokBotSignIn Read(DataLocations locations)
     {
-        var folder = GrokBotUsage.Folder(locations.Roaming);
+        var folder = locations.GrokBotDirectory ?? GrokBotUsage.Folder(locations.Roaming);
         var secrets = Path.Combine(folder, "sand-secrets.json");
         if (!File.Exists(secrets)) return new(Directory.Exists(folder), "");
         try
@@ -28,18 +28,7 @@ internal static class GrokBotDesktopReader
                 encrypted = root.Get("accounts").Get(root.Get("active").Text()).Get("cursor-access-token").Text();
             }
             if (encrypted.Length == 0) return new(true, "");
-            var key = ChromiumSecrets.Key(Path.Combine(folder, "Local State"));
-            byte[]? plain = null;
-            try
-            {
-                plain = ChromiumSecrets.Decrypt(key, encrypted);
-                return new(true, Encoding.UTF8.GetString(plain).Trim());
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(key);
-                if (plain is not null) CryptographicOperations.ZeroMemory(plain);
-            }
+            return new(true, ChromiumSecrets.DecryptUtf8(Path.Combine(folder, "Local State"), encrypted).Trim());
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or FormatException or CryptographicException or ArgumentException)
         { return new(true, "", true); }

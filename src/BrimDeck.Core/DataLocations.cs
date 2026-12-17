@@ -16,8 +16,7 @@ public sealed record DataLocations(string ClaudeHome, string CodexHome, string C
     // Command Code keeps its sign-in (auth.json) and session records (projects) in %USERPROFILE%\.commandcode, shared by its CLI and
     // desktop app; neither offers a variable that moves it.
     public string CommandCodeHome { get; init; } = "";
-    // WorkBuddy (China edition) keeps its session records under projects in %USERPROFILE%\.workbuddy; the desktop app sets this
-    // folder itself and offers no variable that moves it.
+    // WorkBuddy stores projects under its config directory, normally %USERPROFILE%\.workbuddy.
     public string WorkBuddyHome { get; init; } = "";
     // WorkBuddy AI (international edition) keeps them in %USERPROFILE%\.workbuddy-ai the same way.
     public string WorkBuddyAiHome { get; init; } = "";
@@ -38,9 +37,14 @@ public sealed record DataLocations(string ClaudeHome, string CodexHome, string C
     // (OPENCODE_DB, otherwise opencode.db there); its CLI and desktop app share both.
     public string OpenCodeData { get; init; } = "";
     public string OpenCodeDatabase { get; init; } = "";
-    // MiMo Code, a fork of OpenCode, keeps its database in $XDG_DATA_HOME\mimocode, otherwise %USERPROFILE%\.local\share\mimocode
-    // (mimocode.db); Xiaomi MiMo Desktop runs MiMo Code as its engine and writes the same database.
+    // An explicit MIMOCODE_DB moves the database alone. The linked account stays under the data directory.
+    public string? MiMoData { get; init; }
     public string MiMoDatabase { get; init; } = "";
+    public string? EditorAppData { get; init; }
+    public string? GrokBotDirectory { get; init; }
+    public string? ZCodeSessionDatabase { get; init; }
+    // Hermes Agent's root (HermesUsage.Root): %LOCALAPPDATA%\hermes unless HERMES_HOME moves it; every profile's state.db is under it.
+    public string HermesRoot { get; init; } = "";
 
     public static DataLocations Detect() => (Resolve(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
@@ -52,13 +56,33 @@ public sealed record DataLocations(string ClaudeHome, string CodexHome, string C
         Environment.GetEnvironmentVariable("CODEAGENT3_CONFIG_DIR"))
     with { KimiEnvironment = new(Environment.GetEnvironmentVariable("KIMI_CODE_BASE_URL"),
         Environment.GetEnvironmentVariable("KIMI_CODE_OAUTH_HOST") ?? Environment.GetEnvironmentVariable("KIMI_OAUTH_HOST"),
-        Environment.GetEnvironmentVariable("KIMI_CODE_REGION_MARKER")) })
-    .WithOpenCode(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Environment.GetEnvironmentVariable("XDG_DATA_HOME"), Environment.GetEnvironmentVariable("OPENCODE_DB"));
+        Environment.GetEnvironmentVariable("KIMI_CODE_REGION_MARKER")),
+        HermesRoot = HermesUsage.Root(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Environment.GetEnvironmentVariable("HERMES_HOME")) })
+    .WithOverrides(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Environment.GetEnvironmentVariable);
 
-    public DataLocations WithOpenCode(string home, string? xdgData, string? database)
+    internal DataLocations WithOverrides(string home, Func<string, string?> variable)
+    {
+        var xdg = variable("XDG_DATA_HOME");
+        var buddy = WorkBuddyUsage.ConfigOverride(variable, out var edition);
+        return WithOpenCode(home, xdg, variable("OPENCODE_DB"), variable("MIMOCODE_HOME"), variable("MIMOCODE_DB")) with
+        {
+            WorkBuddyHome = buddy is not null && edition == ".workbuddy" ? buddy : WorkBuddyHome,
+            WorkBuddyAiHome = buddy is not null && edition == ".workbuddy-ai" ? buddy : WorkBuddyAiHome,
+            EditorAppData = AbsolutePath(variable("VSCODE_APPDATA")),
+            GrokBotDirectory = AbsolutePath(variable("SAND_USER_DATA_DIR")),
+            ZCodeSessionDatabase = variable("ZCODE_SESSION_DB_PATH") ?? variable("ZCODE_SESSION_DB")
+        };
+    }
+
+    public DataLocations WithOpenCode(string home, string? xdgData, string? database, string? mimoHome = null, string? mimoDatabase = null)
     {
         var data = OpenCodeUsage.DataFolder(home, xdgData);
-        return this with { OpenCodeData = data, OpenCodeDatabase = OpenCodeUsage.Database(data, database), MiMoDatabase = MiMoUsage.Database(home, xdgData) };
+        var mimo = MiMoUsage.DataFolder(home, xdgData, mimoHome);
+        return this with
+        {
+            OpenCodeData = data, OpenCodeDatabase = OpenCodeUsage.Database(data, database),
+            MiMoData = mimo, MiMoDatabase = MiMoUsage.DatabasePath(mimo, mimoDatabase)
+        };
     }
 
     public static DataLocations Resolve(string home, string roaming, string local, string? claudeOverride, string? codexOverride, string? zcodeOverride = null, string? dshOverride = null, string? kimiOverride = null, string? piOverride = null, string? piSessionOverride = null, string? codeAgentOverride = null) => new(
@@ -66,10 +90,16 @@ public sealed record DataLocations(string ClaudeHome, string CodexHome, string C
         ConfigDirectory(codexOverride, Path.Combine(home, ".codex")),
         Path.Combine(roaming, "Cursor", "User", "globalStorage", "state.vscdb"), roaming, local)
     { ZCodeHome = ConfigDirectory(zcodeOverride, Path.Combine(home, ".zcode")), DshHome = ConfigDirectory(dshOverride, Path.Combine(home, ".dsh")), KimiHome = ConfigDirectory(kimiOverride, Path.Combine(home, ".kimi-code")), AntigravityConversations = AntigravityUsage.Folders(home),
-      PiSessions = PiSessionDirectory(home, piOverride, piSessionOverride), CodeAgentHome = ConfigDirectory(codeAgentOverride, Path.Combine(home, ".cac")), CommandCodeHome = Path.Combine(home, ".commandcode"), WorkBuddyHome = Path.Combine(home, ".workbuddy"), WorkBuddyAiHome = Path.Combine(home, ".workbuddy-ai"), QoderHome = Path.Combine(home, ".qoder"), QoderCnHome = Path.Combine(home, ".qoder-cn"), QwenWorkCnHome = Path.Combine(home, ".qwenworkcn"), QwenWorkHome = Path.Combine(home, ".qwenwork"), OpenCodeData = OpenCodeUsage.DataFolder(home, null), OpenCodeDatabase = OpenCodeUsage.Database(OpenCodeUsage.DataFolder(home, null), null), MiMoDatabase = MiMoUsage.Database(home, null) };
+      PiSessions = PiSessionDirectory(home, piOverride, piSessionOverride), CodeAgentHome = ConfigDirectory(codeAgentOverride, Path.Combine(home, ".cac")), CommandCodeHome = Path.Combine(home, ".commandcode"), WorkBuddyHome = Path.Combine(home, ".workbuddy"), WorkBuddyAiHome = Path.Combine(home, ".workbuddy-ai"), QoderHome = Path.Combine(home, ".qoder"), QoderCnHome = Path.Combine(home, ".qoder-cn"), QwenWorkCnHome = Path.Combine(home, ".qwenworkcn"), QwenWorkHome = Path.Combine(home, ".qwenwork"), OpenCodeData = OpenCodeUsage.DataFolder(home, null), OpenCodeDatabase = OpenCodeUsage.Database(OpenCodeUsage.DataFolder(home, null), null), MiMoDatabase = MiMoUsage.Database(home, null), HermesRoot = HermesUsage.Root(local, null) };
 
-    private static string ConfigDirectory(string? value, string fallback) =>
-        !string.IsNullOrWhiteSpace(value) && Path.IsPathFullyQualified(value) ? Path.GetFullPath(value) : fallback;
+    internal static string? AbsolutePath(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value) || !Path.IsPathFullyQualified(value)) return null;
+        try { return Path.GetFullPath(value); }
+        catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException) { return null; }
+    }
+
+    private static string ConfigDirectory(string? value, string fallback) => AbsolutePath(value) ?? fallback;
 
     // Pi accepts relative paths and expands ~ itself, unlike the other applications' directory overrides.
     // Resolve only the selected override: a session override takes precedence even if the agent override is invalid.

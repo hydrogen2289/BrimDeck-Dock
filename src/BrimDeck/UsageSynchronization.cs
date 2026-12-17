@@ -14,6 +14,18 @@ public partial class MainWindow
     private DateTime _syncCycleStart = DateTime.UtcNow;
     private PromptTimer? _syncRingTimer;
     private bool _syncCountdown;
+    private int _syncRingStep = -1;
+
+    internal void StopSyncRing()
+    {
+        _syncRingTimer?.Stop();
+        _syncRingStep = -1;
+        if (_syncSpin.Length > 0)
+        {
+            _syncSpin = "";
+            SyncRotation.BeginAnimation(RotateTransform.AngleProperty, null);
+        }
+    }
     internal bool AutomaticSyncEnabled => _app.QuotaWantedAnywhere && Settings.UsageAutoSync;
     // The panel that reads the data; the panels of other monitors show its sync state.
     private MainWindow Lead => _lead ?? this;
@@ -32,8 +44,8 @@ public partial class MainWindow
         _syncCycleStart = DateTime.UtcNow;
     }
 
-    internal Task RefreshAutomaticallyAsync(bool queueIfBusy = false)
-        => AutomaticSyncEnabled ? RefreshAsync(queueIfBusy) : Task.CompletedTask;
+    internal Task RefreshAutomaticallyAsync(bool queueIfBusy = false, bool backgroundCompletion = false)
+        => AutomaticSyncEnabled ? RefreshAsync(queueIfBusy, backgroundCompletion) : Task.CompletedTask;
 
     // A read asked for by hand (the sync-now shortcut, a column's sync button): the arrows spin until it ends, also with the
     // automatic sync off, so the request shows. A read already under way counts as the one asked for.
@@ -104,27 +116,16 @@ public partial class MainWindow
 
     private void UpdateSyncRing()
     {
-        if (!_syncCountdown) { SyncProgress.Data = null; return; }
-        double fraction = Refreshing ? 1 : Math.Clamp((DateTime.UtcNow - Lead._syncCycleStart).TotalSeconds / Lead._refresh.Interval.TotalSeconds, 0, 1);
-        SyncProgress.Data = RingArc(fraction);
-    }
-
-    // The arc starts at 12 o'clock and grows clockwise, like the compact quota rings.
-    private static Geometry? RingArc(double fraction)
-    {
-        const double center = 12, radius = 10;
-        if (fraction <= 0) return null;
-        Geometry geometry;
-        if (fraction >= .999) geometry = new EllipseGeometry(new Point(center, center), radius, radius);
-        else
+        if (!_syncCountdown || !_expanded || !IsUsagePage || !Settings.UsagePage || IsSuppressed)
         {
-            double angle = fraction * Math.PI * 2;
-            var figure = new PathFigure { StartPoint = new Point(center, center - radius), IsClosed = false };
-            figure.Segments.Add(new ArcSegment(new Point(center + radius * Math.Sin(angle), center - radius * Math.Cos(angle)),
-                new Size(radius, radius), 0, fraction > .5, SweepDirection.Clockwise, true));
-            geometry = new PathGeometry([figure]);
+            if (!_syncCountdown) { SyncProgress.Data = null; _syncRingStep = -1; }
+            _syncRingTimer?.Stop();
+            return;
         }
-        geometry.Freeze();
-        return geometry;
+        double fraction = Refreshing ? 1 : Math.Clamp((DateTime.UtcNow - Lead._syncCycleStart).TotalSeconds / Lead._refresh.Interval.TotalSeconds, 0, 1);
+        int step = fraction <= 0 ? 0 : fraction >= .999 ? 360 : (int)Math.Round(fraction * 360);
+        if (step == _syncRingStep) return;
+        _syncRingStep = step;
+        SyncProgress.Data = step <= 0 ? null : UI.ShareArc(step / 360d, new Point(12, 12), 10);
     }
 }

@@ -21,7 +21,7 @@ internal sealed partial class ClipboardSyncService
     public string LanStatus { get; private set; } = "";
     public SyncLevel LanLevel { get; private set; }
     // Put in the outgoing queue to tell the other computer that this one ends the pairing.
-    private static readonly ClipCopy LanGoodbye = new("", "", "", null, 0, 0, "");
+    private static readonly ClipCopy LanGoodbye = new("", "", null, 0, 0, "");
     private TaskCompletionSource? _lanGoodbyeSent;
 
     // Ends the pairing. The other computer, when it is connected, is told, and ends it on its side too; one that is away
@@ -63,7 +63,7 @@ internal sealed partial class ClipboardSyncService
         if (_lanStop is not null) return;
         var stop = CancellationTokenSource.CreateLinkedTokenSource(_app.Lifetime.Token);
         _lanStop = stop;
-        _ = RunLanAsync(peer, stop);
+        _ = Task.Run(() => RunLanAsync(peer, stop));
     }
 
     private void StopLan()
@@ -80,12 +80,16 @@ internal sealed partial class ClipboardSyncService
     {
         void Status(string message, SyncLevel level)
         {
-            if (_disposed || !ReferenceEquals(_lanStop, stop)) return;
-            if (LanStatus != message) Log("lan status [" + level + "] " + message);
-            LanStatus = message; LanLevel = level;
-            Changed?.Invoke();
+            _ = _app.Dispatcher.BeginInvoke(() =>
+            {
+                if (_disposed || !ReferenceEquals(_lanStop, stop)) return;
+                if (LanStatus != message) Log("lan status [" + level + "] " + message);
+                LanStatus = message; LanLevel = level;
+                Changed?.Invoke();
+            });
         }
 
+        int backoff = 3;
         try
         {
             while (!stop.IsCancellationRequested)
@@ -96,9 +100,10 @@ internal sealed partial class ClipboardSyncService
                     await LanClipboardLink.RunWithImagesAsync(peer, async (stream, images, token) =>
                     {
                         token.ThrowIfCancellationRequested();
+                        backoff = 3;
                         Status(images ? Loc.T("已连接", "Connected")
                             : Loc.T("已连接 · 另一台电脑的版本只同步文字", "Connected · The other PC's version syncs text only"), SyncLevel.Active);
-                        try { await ExchangeLanAsync(stream, images, token); }
+                        try { await ExchangeLanAsync(stream, images, token).ConfigureAwait(false); }
                         finally { Status(Loc.T("正在等待另一台电脑…", "Waiting for the other PC…"), SyncLevel.Idle); }
                     }, stop.Token, (address, port) =>
                     {
@@ -108,7 +113,7 @@ internal sealed partial class ClipboardSyncService
                         Accounts.Lan = peer;
                         try { Save(); }
                         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException) { }
-                    });
+                    }).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is IOException or InvalidDataException or SocketException or AuthenticationException
                     or OperationCanceledException or CryptographicException or FormatException
@@ -117,18 +122,35 @@ internal sealed partial class ClipboardSyncService
                     if (stop.IsCancellationRequested) break;
                     Status(Loc.T("正在等待另一台电脑…", "Waiting for the other PC…"), SyncLevel.Idle);
                 }
-                await Task.Delay(TimeSpan.FromSeconds(3), stop.Token);
+                var networkWake = Volatile.Read(ref _networkWake).Task;
+                using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+                var delayTask = Task.Delay(TimeSpan.FromSeconds(backoff), delayCts.Token);
+                var finished = await Task.WhenAny(delayTask, networkWake).ConfigureAwait(false);
+                delayCts.Cancel();
+                stop.Token.ThrowIfCancellationRequested();
+                if (ReferenceEquals(finished, networkWake))
+                {
+                    backoff = 3;
+                    await Task.Delay(TimeSpan.FromSeconds(2), stop.Token).ConfigureAwait(false);
+                }
+                else
+                {
+                    backoff = Math.Min(30, backoff * 2);
+                }
             }
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         finally
         {
-            if (ReferenceEquals(_lanStop, stop))
+            _ = _app.Dispatcher.BeginInvoke(() =>
             {
-                _lanStop = null;
-                ReleaseIdleWatcher();
-            }
-            stop.Dispose();
+                if (ReferenceEquals(_lanStop, stop))
+                {
+                    _lanStop = null;
+                    ReleaseIdleWatcher();
+                }
+                stop.Dispose();
+            });
         }
     }
 
@@ -145,14 +167,14 @@ internal sealed partial class ClipboardSyncService
         _lanImages = images;
         Task read = ReadAsync();
         Task write = WriteAsync();
-        await Task.WhenAny(read, write);
+        await Task.WhenAny(read, write).ConfigureAwait(false);
         session.Cancel();
         if (ReferenceEquals(_lanOutgoing, outgoing))
         {
             _lanOutgoing = null;
             _lanImages = false;
         }
-        await Task.WhenAll(read, write);
+        await Task.WhenAll(read, write).ConfigureAwait(false);
 
         async Task ReadAsync()
         {
@@ -161,7 +183,7 @@ internal sealed partial class ClipboardSyncService
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
                 timeout.CancelAfter(TimeSpan.FromSeconds(20));
-                var content = await LanClipboardLink.ReadContentAsync(stream, images, timeout.Token);
+                var content = await LanClipboardLink.ReadContentAsync(stream, images, timeout.Token).ConfigureAwait(false);
                 session.Token.ThrowIfCancellationRequested();
                 if (content is null) continue;
                 if (content is LanClipboardContent.Unpaired)
@@ -184,8 +206,12 @@ internal sealed partial class ClipboardSyncService
                     if (LanClipboardLink.ContainsInvitation(text) || hash == last) continue;
                     if (!outgoing.Reader.TryPeek(out _))
                     {
-                        try { AcceptText(text, source); }
-                        catch (ExternalException) { /* The clipboard is currently locked by another application. */ }
+                        await _app.Dispatcher.InvokeAsync(() =>
+                        {
+                            if (_disposed || outgoing.Reader.TryPeek(out _)) return;
+                            try { AcceptText(text, source); }
+                            catch (ExternalException) { /* The clipboard is currently locked by another application. */ }
+                        }).Task.ConfigureAwait(false);
                     }
                     last = hash;
                 }
@@ -194,11 +220,15 @@ internal sealed partial class ClipboardSyncService
                     string hash = HashImage(png.Bytes);
                     if (hash == last || outgoing.Reader.TryPeek(out _)) continue;
                     uint sequence = ClipboardWatch.GetClipboardSequenceNumber();
-                    System.Windows.Media.Imaging.BitmapSource bitmap;
-                    try { bitmap = await Task.Run(() => ShelfService.DecodeRemoteImage(png), timeout.Token); }
+                    BitmapSource bitmap;
+                    try { bitmap = ShelfService.DecodeRemoteImage(png); }
                     catch (Exception ex) when (ex is IOException or InvalidDataException or FileFormatException or ArgumentException or NotSupportedException or InvalidOperationException) { continue; }
                     timeout.Token.ThrowIfCancellationRequested();
-                    if (sequence == ClipboardWatch.GetClipboardSequenceNumber() && !outgoing.Reader.TryPeek(out _)) AcceptImage(png, bitmap, source);
+                    await _app.Dispatcher.InvokeAsync(() =>
+                    {
+                        if (!_disposed && sequence == ClipboardWatch.GetClipboardSequenceNumber() && !outgoing.Reader.TryPeek(out _))
+                            AcceptImage(png, bitmap, source);
+                    }).Task.ConfigureAwait(false);
                     last = hash;
                 }
             }
@@ -212,21 +242,21 @@ internal sealed partial class ClipboardSyncService
                 using var idle = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
                 idle.CancelAfter(TimeSpan.FromSeconds(5));
                 ClipCopy? copy = null;
-                try { copy = await outgoing.Reader.ReadAsync(idle.Token); }
+                try { copy = await outgoing.Reader.ReadAsync(idle.Token).ConfigureAwait(false); }
                 catch (OperationCanceledException) when (!session.IsCancellationRequested) { }
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
                 timeout.CancelAfter(TimeSpan.FromSeconds(8));
                 if (copy is null)
                 {
-                    await LanClipboardLink.KeepAliveAsync(stream, timeout.Token);
+                    await LanClipboardLink.KeepAliveAsync(stream, timeout.Token).ConfigureAwait(false);
                     continue;
                 }
                 if (ReferenceEquals(copy, LanGoodbye))
                 {
                     if (images)
                     {
-                        await LanClipboardLink.WriteUnpairedAsync(stream, timeout.Token);
-                        await stream.FlushAsync(timeout.Token);
+                        await LanClipboardLink.WriteUnpairedAsync(stream, timeout.Token).ConfigureAwait(false);
+                        await stream.FlushAsync(timeout.Token).ConfigureAwait(false);
                     }
                     _lanGoodbyeSent?.TrySetResult();
                     continue;
@@ -237,15 +267,15 @@ internal sealed partial class ClipboardSyncService
                     string hash = HashImage(bytes);
                     if (hash == last) continue;
                     LanPng png;
-                    try { png = await Task.Run(() => LanPng.Validate(bytes, timeout.Token), timeout.Token); }
+                    try { png = LanPng.Validate(bytes, timeout.Token); }
                     catch (Exception ex) when (ex is IOException or InvalidDataException) { continue; }
-                    await LanClipboardLink.WriteImageAsync(stream, png, timeout.Token);
+                    await LanClipboardLink.WriteImageAsync(stream, png, timeout.Token).ConfigureAwait(false);
                     last = hash;
                     continue;
                 }
                 string textHash = Hash(copy.Text);
                 if (textHash == last) continue;
-                try { await LanClipboardLink.WriteTextAsync(stream, copy.Text, timeout.Token); }
+                try { await LanClipboardLink.WriteTextAsync(stream, copy.Text, timeout.Token).ConfigureAwait(false); }
                 catch (EncoderFallbackException) { continue; }
                 last = textHash;
             }

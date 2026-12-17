@@ -31,8 +31,34 @@ public static class WslLocations
         return names;
     }
 
+    public static string? DefaultDistribution()
+    {
+        try
+        {
+            if (!OperatingSystem.IsWindows()) return null;
+            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Lxss");
+            if (key?.GetValue("DefaultDistribution") is not string id || id.Length == 0) return null;
+            using var item = key.OpenSubKey(id);
+            return item?.GetValue("DistributionName") is string name && name.Length > 0 ? name : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { return null; }
+    }
+
     public static IReadOnlyList<WslHome> Discover() =>
         Distributions().SelectMany(name => Homes(name, @"\\wsl.localhost\" + name)).ToList();
+
+    // Root and every user home directory under /home inside a distribution root.
+    public static IReadOnlyList<string> HomeDirectories(string distributionRoot)
+    {
+        var homes = new List<string> { Path.Combine(distributionRoot, "root") };
+        try
+        {
+            var users = Path.Combine(distributionRoot, "home");
+            if (Directory.Exists(users)) homes.AddRange(Directory.EnumerateDirectories(users));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        return homes;
+    }
 
     // The home folders of one distribution (root and every user under /home) that hold Claude or Codex records.
     public static IReadOnlyList<WslHome> Homes(string distribution, string distributionRoot)
@@ -40,10 +66,7 @@ public static class WslLocations
         var result = new List<WslHome>();
         try
         {
-            var homes = new List<string> { Path.Combine(distributionRoot, "root") };
-            var users = Path.Combine(distributionRoot, "home");
-            if (Directory.Exists(users)) homes.AddRange(Directory.EnumerateDirectories(users));
-            foreach (var home in homes)
+            foreach (var home in HomeDirectories(distributionRoot))
             {
                 var claude = Path.Combine(home, ".claude"); var codex = Path.Combine(home, ".codex");
                 bool hasClaude = Directory.Exists(Path.Combine(claude, "projects")), hasCodex = Directory.Exists(codex);

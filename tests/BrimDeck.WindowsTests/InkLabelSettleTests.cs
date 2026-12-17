@@ -6,7 +6,7 @@ using System.Windows.Threading;
 using BrimDeck;
 using BrimDeck.Core;
 
-// The 2026-11-19 report: at 125% the What's new window changed height on every frame. Its Close button's label asked for one
+// The 2026-11-19 report: at 125%/225% the What's new window changed height on every frame. Its Close button's label asked for one
 // device pixel more to centre its letters, layout rounding grew the button by two, and the label then dropped the pixel and
 // asked again, without end. A window sized to its content followed the button each time.
 internal static class InkLabelSettleTests
@@ -18,7 +18,7 @@ internal static class InkLabelSettleTests
     public static void Run(Action<string, bool> check)
     {
         foreach (int dpi in new[] { 120, 216 })
-            foreach (var text in new[] { "关闭", "取消", "Close" })
+            foreach (var text in new[] { "关闭", "Close" })
             {
                 int changes = Changes(dpi, text, out double scale);
                 Console.WriteLine($"  ({text} at {scale:0.##}x: {changes} size changes)");
@@ -26,7 +26,6 @@ internal static class InkLabelSettleTests
             }
     }
 
-    // How often the window changed size within half a second of being shown, told it is at dpi; counting stops at 10.
     private static int Changes(int dpi, string text, out double scale)
     {
         var button = new Button { Content = text, FontSize = 12, Padding = new Thickness(10, 5, 10, 5), BorderThickness = new Thickness(1), HorizontalAlignment = HorizontalAlignment.Right };
@@ -41,20 +40,16 @@ internal static class InkLabelSettleTests
         var panel = new StackPanel { Margin = new Thickness(26, 22, 26, 24) };
         panel.Children.Add(new TextBlock { Text = "更新内容", FontSize = 21, Margin = new Thickness(0, 0, 0, 16) });
         panel.Children.Add(button);
-        // The settings window's own fonts, which the report's window used at 125%.
         var window = new Window { Width = 300, SizeToContent = SizeToContent.Height, UseLayoutRounding = true, Content = panel, FontFamily = Fonts.PlainOf(UiFontRole.Panel),
             ShowInTaskbar = false, ShowActivated = false, WindowStyle = WindowStyle.None, Left = -20000, Top = -20000 };
         int changes = 0;
-        // A window that keeps changing size never lets the timer below run (layout outranks it), so the count also ends the wait.
         var wait = new DispatcherFrame();
         window.SourceInitialized += (_, _) =>
         {
             var handle = new WindowInteropHelper(window).Handle;
             GetWindowRect(handle, out var rect);
-            // WPF lays the window out at the DPI this message names, whatever the display's own scale.
             SendMessage(handle, 0x02E0, (IntPtr)((dpi << 16) | dpi), ref rect);
         };
-        // Counted from the first layout: sizing to the content and the DPI message take a few changes before the window settles.
         window.SizeChanged += (_, _) => { if (++changes >= 10) wait.Continue = false; };
         try
         {

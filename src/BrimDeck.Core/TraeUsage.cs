@@ -1,7 +1,9 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 
 namespace BrimDeck.Core;
 
@@ -9,7 +11,8 @@ namespace BrimDeck.Core;
 // with independent accounts and data folders under %APPDATA% (Trae / TRAE SOLO, and Trae CN / TRAE SOLO CN). Everything read
 // lives in the current user's AppData folder, independent of where the app is installed.
 //
-// Sign-in. Each app persists its auth payload in User\globalStorage\storage.json under "iCubeAuthInfo://icube.cloudide",
+// Sign-in. Each app persists its auth payload in User\globalStorage\storage.json under "iCubeAuthInfo://icube.cloudide" (or another
+// provider's "iCubeAuthInfo://<provider>" key),
 // encoded with byteCrypto.js ("tc\x05\x10\x00\x00" + 32-byte salt + AES-128-CBC(SHA-512(plain) || plain), base64; older
 // versions stored plain JSON). The payload holds { token, expiredAt, host, userId, account: { scope, ... } }. BrimDeck reads
 // the token only and never refreshes or modifies it. SaaS (team/enterprise, account.scope == "saas") accounts do not use the
@@ -26,8 +29,8 @@ namespace BrimDeck.Core;
 //
 // Tokens. Both editions write every conversation turn to %APPDATA%\<folder>\ModularData\ai-agent\database.db (and its -wal),
 // encrypted with SQLCipher 4 raw-key format (4096-byte pages, 80-byte reserved tail, AES-256-CBC, HMAC-SHA512, 2-iteration
-// PBKDF2-HMAC-SHA512). BrimDeck replays committed WAL frames and decrypts pages in memory only, querying chat_turn via
-// sqlite3_deserialize without writing any decrypted database to disk.
+// PBKDF2-HMAC-SHA512). BrimDeck replays committed WAL frames and decrypts in memory only the pages SQLite reads while querying
+// chat_turn (Database), without writing any decrypted database to disk.
 public static class TraeUsage
 {
     public sealed record Edition(ProviderId Id, IReadOnlyList<string> Folders, string Host, string DefaultApi, string UsagePath, bool China);
@@ -35,7 +38,10 @@ public static class TraeUsage
     public static readonly Edition China = new(ProviderId.TraeCn, ["Trae CN", "TRAE SOLO CN"], "trae.cn", "https://api.trae.cn", "/trae/api/v2/pay/ide_user_ent_usage", true);
     public static Edition For(ProviderId id) => id == ProviderId.TraeCn ? China : International;
 
+    // The sign-in is "iCubeAuthInfo://<provider>". The provider is usually icube.cloudide, but builds that use another one exist (#538).
+    // "iCubeAuthInfo://usertag" and "iCubeAuthInfo://icube-dc:<device>" share the prefix and are not sign-ins.
     public const string AuthKey = "iCubeAuthInfo://icube.cloudide";
+    private const string AuthPrefix = "iCubeAuthInfo://", UserTagKey = "iCubeAuthInfo://usertag", DeviceKeyPrefix = "iCubeAuthInfo://icube-dc:";
     private const int PageSize = 4096, Reserved = 80;
     private static readonly byte[] SqliteHeader = "SQLite format 3\0"u8.ToArray();
 
@@ -51,6 +57,23 @@ public static class TraeUsage
 
     public static IReadOnlyList<string> DataFolders(string roaming, Edition edition) =>
         edition.Folders.Select(folder => Path.Combine(roaming, folder)).ToList();
+
+    internal static IReadOnlyList<string> DataFolders(DataLocations locations, IDesktopSources desktop, Edition edition)
+    {
+        var root = locations.EditorAppData ?? locations.Roaming;
+        var folders = new List<string>();
+        bool redirected = false;
+        foreach (var name in edition.Folders)
+        {
+            var folder = desktop.UserDataDirectory(name);
+            if (folder is null) continue;
+            folders.Add(folder);
+            redirected |= !string.Equals(folder, Path.Combine(root, name), StringComparison.OrdinalIgnoreCase);
+        }
+        // Keep the usual combined IDE + SOLO history unless an instance actually redirected
+        // its profile. Then exclude stale defaults from both sign-in selection and history.
+        return redirected ? folders.Distinct(StringComparer.OrdinalIgnoreCase).ToArray() : DataFolders(root, edition);
+    }
 
     public static string StorageFile(string folder) => Path.Combine(folder, "User", "globalStorage", "storage.json");
 
@@ -130,23 +153,51 @@ public static class TraeUsage
     }
 
     // Reads the most recently updated valid sign-in across the edition's data folders (Trae and TRAE SOLO, or Trae CN and TRAE SOLO CN).
-    public static SignIn? ReadSignIn(string roaming, Edition edition)
+    public static SignIn? ReadSignIn(string roaming, Edition edition) => ReadSignIn(DataFolders(roaming, edition), edition, out _);
+
+    // Ordered by how much they tell: a file that was read outranks one that could not be opened, so a profile folder that is a
+    // broken link does not hide that the folder in use has no sign-in (#538).
+    internal enum SignInIssue { MissingFile, Unreadable, MissingAccount, Invalid }
+
+    internal static SignIn? ReadSignIn(IReadOnlyList<string> folders, Edition edition, out SignInIssue issue)
     {
-        var files = DataFolders(roaming, edition).Select(StorageFile).Where(File.Exists)
-            .OrderByDescending(path => { try { return File.GetLastWriteTimeUtc(path); } catch (IOException) { return DateTime.MinValue; } });
+        var worst = SignInIssue.MissingFile;
+        void Note(SignInIssue found) { if (found > worst) worst = found; }
+        var files = folders.Select(StorageFile)
+            .OrderByDescending(path => { try { return File.GetLastWriteTimeUtc(path); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return DateTime.MinValue; } });
         foreach (var file in files)
         {
             try
             {
-                using var doc = SharedFile.ReadJson(file);
-                if (doc is null || doc.RootElement.ValueKind != JsonValueKind.Object) continue;
-                var raw = doc.RootElement.Get(AuthKey).Text();
-                if (raw.Length == 0) continue;
-                if (ParseSignIn(DecryptAuth(raw), edition) is { } signIn) return signIn;
+                using var doc = SharedFile.Parse(file);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object) { Note(SignInIssue.Invalid); continue; }
+                var values = AuthValues(doc.RootElement);
+                if (values.Count == 0) { Note(SignInIssue.MissingAccount); continue; }
+                foreach (var raw in values)
+                    if (ParseSignIn(DecryptAuth(raw), edition) is { } signIn) { issue = worst; return signIn; }
+                Note(SignInIssue.Invalid);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
+            catch (Exception ex) when (ex is DirectoryNotFoundException or FileNotFoundException) { }
+            catch (JsonException) { Note(SignInIssue.Invalid); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Note(SignInIssue.Unreadable); }
         }
+        issue = worst;
         return null;
+    }
+
+    // The stored sign-in values, icube.cloudide first, then any other provider's in file order.
+    internal static IReadOnlyList<string> AuthValues(JsonElement root)
+    {
+        var values = new List<string>();
+        if (root.Get(AuthKey).Text() is { Length: > 0 } preferred) values.Add(preferred);
+        foreach (var property in root.EnumerateObject())
+        {
+            var key = property.Name;
+            if (!key.StartsWith(AuthPrefix, StringComparison.Ordinal) || key.Length == AuthPrefix.Length || key == AuthKey
+                || key == UserTagKey || key.StartsWith(DeviceKeyPrefix, StringComparison.Ordinal)) continue;
+            if (property.Value.Text() is { Length: > 0 } value) values.Add(value);
+        }
+        return values;
     }
 
     public static SignIn? ParseSignIn(string? json, Edition edition)
@@ -407,10 +458,12 @@ public static class TraeUsage
         value.ValueKind == JsonValueKind.String && decimal.TryParse(value.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out number) ? Math.Round(number, 4) : null;
 
     // Local ModularData databases for the edition (ai-agent preferred, ai-chat fallback per data folder).
-    public static IReadOnlyList<string> Databases(string roaming, Edition edition)
+    public static IReadOnlyList<string> Databases(string roaming, Edition edition) => Databases(DataFolders(roaming, edition));
+
+    private static IReadOnlyList<string> Databases(IReadOnlyList<string> folders)
     {
         var list = new List<string>();
-        foreach (var folder in DataFolders(roaming, edition))
+        foreach (var folder in folders)
         {
             foreach (var module in new[] { "ai-agent", "ai-chat" })
             {
@@ -421,123 +474,292 @@ public static class TraeUsage
         return list;
     }
 
-    // Decrypts a SQLCipher 4 raw-key Trae database (merging committed WAL frames) entirely in memory.
-    // Returns null if the file cannot be read, changes concurrently across retries, or fails HMAC authentication.
-    public static byte[]? DecryptDatabase(string dbPath, byte[]? keyOverride = null)
+    // Fills page with the bytes of a file from offset on; what lies past the file's end is left zero.
+    internal delegate void PageReader(long offset, Span<byte> page);
+
+    // A SQLCipher 4 raw-key Trae database opened for reading, with its committed WAL frames merged in. Nothing is decrypted or
+    // kept up front: Read decrypts only the pages asked for, one at a time, from the database file or the WAL frame that holds
+    // the page's newest version, and BrimDeck hands it to SQLite as the file to query. The WAL is gone through once when the
+    // database is opened, a frame at a time, and only where each page's newest frame lies is kept. A heavily used database runs
+    // to hundreds of megabytes and its WAL can grow large as well; holding either whole took that much memory on every refresh.
+    public sealed class Database : IDisposable
     {
-        var key = keyOverride ?? DbKey;
-        if (key.Length != 32 || !File.Exists(dbPath)) return null;
-        var walPath = dbPath + "-wal";
+        private readonly string? _path;
+        private readonly SafeFileHandle? _file, _walFile;
+        private readonly PageReader _readDb;
+        private readonly PageReader? _readWal;
+        private readonly long _dbLength, _walLength;
+        private readonly (long Length, DateTime WriteUtc)? _dbStamp;
+        // The WAL's 32-byte header when it holds one; SQLite writes a new one, with new salts, each time the WAL starts over.
+        private readonly byte[]? _walHeader;
+        private readonly Dictionary<int, long> _walPages = [];
+        private readonly byte[] _hmacKey;
+        private readonly HMACSHA512 _hmac;
+        private readonly Aes _aes;
+        private readonly byte[] _cipher = new byte[PageSize], _page = new byte[PageSize], _macInput = new byte[PageSize - Reserved + 16 + 4], _macActual = new byte[64];
+        // The page held decrypted in _page; 0 for none.
+        private int _held;
 
-        for (int attempt = 0; attempt < 3; attempt++)
+        // Length of the decrypted database in bytes.
+        public long Length { get; }
+        // Identifies the contents read: the database file's size and write time and the WAL's header and valid frames. The
+        // database file changes only when SQLite copies WAL frames into it, which leaves the WAL as it was until it starts over,
+        // so equal versions hold the same data.
+        public byte[] Version { get; }
+
+        private Database(string? path, SafeFileHandle? file, PageReader readDb, long dbLength, (long, DateTime)? dbStamp,
+            SafeFileHandle? walFile, PageReader? readWal, long walLength, byte[] key)
         {
-            var beforeDb = FileStamp(dbPath);
-            var beforeWal = FileStamp(walPath);
-            if (beforeDb is null) return null;
-            byte[]? dbBytes = ReadShared(dbPath);
-            byte[]? walBytes = beforeWal is not null ? ReadShared(walPath) : null;
-            if (dbBytes is null || dbBytes.Length < PageSize || dbBytes.Length % PageSize != 0) return null;
+            (_path, _file, _readDb, _dbLength, _dbStamp, _walFile, _readWal, _walLength) = (path, file, readDb, dbLength, dbStamp, walFile, readWal, walLength);
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            Span<byte> stamp = stackalloc byte[16];
+            BitConverter.TryWriteBytes(stamp, dbLength);
+            BitConverter.TryWriteBytes(stamp[8..], dbStamp?.Item2.Ticks ?? 0);
+            hash.AppendData(stamp);
 
-            var afterDb = FileStamp(dbPath);
-            var afterWal = FileStamp(walPath);
-            if (afterDb != beforeDb || afterWal != beforeWal) continue;
+            long totalPages = dbLength / PageSize;
+            if (readWal is not null && walLength >= 32)
+            {
+                _walHeader = new byte[32];
+                readWal(0, _walHeader);
+                if (!TryIndexWal(readWal, walLength, _walHeader, _walPages, hash, out var walPageCount)) throw new InvalidDataException();
+                if (walPageCount is { } committed) totalPages = committed;
+            }
+            if (totalPages <= 0 || totalPages > int.MaxValue / PageSize) throw new InvalidDataException();
+            Length = totalPages * PageSize;
+            Version = hash.GetHashAndReset();
 
-            if (DecryptBytes(dbBytes, walBytes, key) is { } plain) return plain;
-            // A concurrent checkpoint can cause an HMAC mismatch; retry once or twice before giving up.
+            ReadCipherPage(1);
+            var salt = new byte[16];
+            for (int i = 0; i < 16; i++) salt[i] = (byte)(_cipher[i] ^ 0x3a);
+            _hmacKey = Rfc2898DeriveBytes.Pbkdf2(key, salt, 2, HashAlgorithmName.SHA512, 32);
+            _hmac = new HMACSHA512(_hmacKey);
+            _aes = Aes.Create();
+            _aes.Key = key;
         }
-        return null;
+
+        // Reads a file through an open handle; a file cut short meanwhile leaves the rest of the page zero, which fails its
+        // HMAC or WAL checksum.
+        private static PageReader Reader(SafeFileHandle handle) => (offset, page) =>
+        {
+            int read = 0, count;
+            while (read < page.Length && (count = RandomAccess.Read(handle, page[read..], offset + read)) > 0) read += count;
+            if (read < page.Length) page[read..].Clear();
+        };
+
+        // Fast pre-open metadata + 32-byte WAL header check so idle refreshes skip WAL hashing, PBKDF2, and Page 1 decryption.
+        public readonly struct FastStamp
+        {
+            public long DbLength { get; init; }
+            public long DbWriteTicks { get; init; }
+            public bool HasWal { get; init; }
+            public long WalLength { get; init; }
+            public long WalWriteTicks { get; init; }
+            public byte[]? WalHeader { get; init; }
+
+            public bool Matches(in FastStamp other) =>
+                DbLength == other.DbLength && DbWriteTicks == other.DbWriteTicks &&
+                HasWal == other.HasWal && WalLength == other.WalLength && WalWriteTicks == other.WalWriteTicks &&
+                (WalHeader is null ? other.WalHeader is null : other.WalHeader is not null && WalHeader.AsSpan().SequenceEqual(other.WalHeader));
+        }
+
+        public static FastStamp? ReadFastStamp(string path)
+        {
+            var db = FileStamp(path);
+            if (db is null) return null;
+            var walPath = path + "-wal";
+            var wal = FileStamp(walPath);
+            if (wal is null)
+                return new FastStamp { DbLength = db.Value.Length, DbWriteTicks = db.Value.WriteUtc.Ticks };
+            byte[]? header = null;
+            long walLen = wal.Value.Length;
+            if (walLen >= 32)
+            {
+                try
+                {
+                    using var handle = File.OpenHandle(walPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    walLen = RandomAccess.GetLength(handle);
+                    if (walLen >= 32)
+                    {
+                        header = new byte[32];
+                        if (RandomAccess.Read(handle, header, 0) != 32) return null;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+            }
+            return new FastStamp
+            {
+                DbLength = db.Value.Length, DbWriteTicks = db.Value.WriteUtc.Ticks,
+                HasWal = true, WalLength = walLen, WalWriteTicks = wal.Value.WriteUtc.Ticks, WalHeader = header
+            };
+        }
+
+        // Opens the database at path; null when it cannot be read, keeps changing while being opened, or is not a Trae database.
+        public static Database? Open(string path, byte[]? keyOverride = null)
+        {
+            var key = keyOverride ?? DbKey;
+            if (key.Length != 32 || !File.Exists(path)) return null;
+            var walPath = path + "-wal";
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                var dbStamp = FileStamp(path);
+                if (dbStamp is null) return null;
+                SafeFileHandle? file = null, wal = null;
+                try
+                {
+                    file = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    var length = RandomAccess.GetLength(file);
+                    if (length < PageSize || length % PageSize != 0) { file.Dispose(); return null; }
+                    // Only the length the WAL had when opened is gone through: frames appended later do not touch the ones before
+                    // them, and Unchanged tells whether the files moved on meanwhile.
+                    try { wal = File.OpenHandle(walPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete); }
+                    catch (FileNotFoundException) { }
+                    var database = new Database(path, file, Reader(file), length, dbStamp,
+                        wal, wal is null ? null : Reader(wal), wal is null ? 0 : RandomAccess.GetLength(wal), key);
+                    if (database.LoadPage(1)) return database;
+                    database.Dispose();
+                    // A concurrent checkpoint can cause an HMAC mismatch; retry once or twice before giving up.
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+                {
+                    file?.Dispose();
+                    wal?.Dispose();
+                    if (ex is not InvalidDataException) return null;
+                }
+            }
+            return null;
+        }
+
+        // Opens an image held in memory; used by tests.
+        internal static Database? Open(byte[] dbBytes, byte[]? walBytes, byte[]? keyOverride = null)
+        {
+            if (dbBytes.Length < PageSize || dbBytes.Length % PageSize != 0) return null;
+            static PageReader Bytes(byte[] bytes) => (offset, page) =>
+            {
+                page.Clear();
+                if (offset < bytes.Length) bytes.AsSpan((int)offset, (int)Math.Min(page.Length, bytes.Length - offset)).CopyTo(page);
+            };
+            try
+            {
+                var database = new Database(null, null, Bytes(dbBytes), dbBytes.Length, null,
+                    null, walBytes is null ? null : Bytes(walBytes), walBytes?.Length ?? 0, keyOverride ?? DbKey);
+                if (database.LoadPage(1)) return database;
+                database.Dispose();
+            }
+            catch (InvalidDataException) { }
+            return null;
+        }
+
+        // Copies the decrypted bytes from offset on into destination; past the end it is filled with zeros. False when a page
+        // fails its HMAC check (the files changed meanwhile, or are damaged).
+        public bool Read(Span<byte> destination, long offset)
+        {
+            while (destination.Length > 0)
+            {
+                if (offset >= Length) { destination.Clear(); return true; }
+                int within = (int)(offset % PageSize);
+                if (!LoadPage((int)(offset / PageSize) + 1)) return false;
+                int count = Math.Min(destination.Length, PageSize - within);
+                _page.AsSpan(within, count).CopyTo(destination);
+                destination = destination[count..];
+                offset += count;
+            }
+            return true;
+        }
+
+        // Whether the files still hold what was opened. New WAL frames, or a WAL that started over, mean SQLite may have copied
+        // pages newer than the ones opened into the database file, or written over the frames opened, while it was being read.
+        public bool Unchanged()
+        {
+            if (_path is null) return true;
+            if (FileStamp(_path) != _dbStamp) return false;
+            var walPath = _path + "-wal";
+            try
+            {
+                // A WAL read from that has gone was copied into the database file and deleted meanwhile.
+                if (!File.Exists(walPath)) return _walHeader is null;
+                using var wal = File.OpenHandle(walPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                var length = RandomAccess.GetLength(wal);
+                if (_walHeader is null) return length <= 32;
+                if (length != _walLength) return false;
+                Span<byte> header = stackalloc byte[32];
+                return RandomAccess.Read(wal, header, 0) == 32 && header.SequenceEqual(_walHeader);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+        }
+
+        private void ReadCipherPage(int pno)
+        {
+            if (_readWal is not null && _walPages.TryGetValue(pno, out var walOffset))
+                _readWal(walOffset, _cipher);
+            else if ((long)pno * PageSize <= _dbLength)
+                _readDb((long)(pno - 1) * PageSize, _cipher);
+            else
+                Array.Clear(_cipher);
+        }
+
+        private bool LoadPage(int pno)
+        {
+            if (_held == pno) return true;
+            _held = 0;
+            ReadCipherPage(pno);
+            int start = pno == 1 ? 16 : 0;
+            const int ivOffset = PageSize - Reserved;
+            int macLen = ivOffset + 16 - start;
+            Buffer.BlockCopy(_cipher, start, _macInput, 0, macLen);
+            _macInput[macLen] = (byte)(pno & 0xff);
+            _macInput[macLen + 1] = (byte)((pno >> 8) & 0xff);
+            _macInput[macLen + 2] = (byte)((pno >> 16) & 0xff);
+            _macInput[macLen + 3] = (byte)((pno >> 24) & 0xff);
+            if (!_hmac.TryComputeHash(_macInput.AsSpan(0, macLen + 4), _macActual, out _)
+                || !CryptographicOperations.FixedTimeEquals(_macActual, _cipher.AsSpan(ivOffset + 16, 64)))
+                return false;
+            try
+            {
+                // The first 16 bytes (page 1's salt) and the reserved tail stay zero; the header is written over page 1's.
+                Array.Clear(_page);
+                int written = _aes.DecryptCbc(_cipher.AsSpan(start, ivOffset - start), _cipher.AsSpan(ivOffset, 16), _page.AsSpan(start, ivOffset - start), PaddingMode.None);
+                if (written != ivOffset - start) return false;
+            }
+            catch (CryptographicException) { return false; }
+            if (pno == 1)
+            {
+                SqliteHeader.CopyTo(_page, 0);
+                int headerPageSize = (_page[16] << 8) | _page[17];
+                if (headerPageSize != PageSize || _page[20] != Reserved) return false;
+                LeaveWal(_page);
+            }
+            _held = pno;
+            return true;
+        }
+
+        public void Dispose()
+        {
+            _file?.Dispose();
+            _walFile?.Dispose();
+            _hmac.Dispose();
+            _aes.Dispose();
+            CryptographicOperations.ZeroMemory(_hmacKey);
+            CryptographicOperations.ZeroMemory(_cipher);
+            CryptographicOperations.ZeroMemory(_page);
+            CryptographicOperations.ZeroMemory(_macInput);
+            CryptographicOperations.ZeroMemory(_macActual);
+            _held = 0;
+        }
     }
 
+    // Decrypts an image held in memory whole; used by tests.
     internal static byte[]? DecryptBytes(byte[] dbBytes, byte[]? walBytes, byte[]? keyOverride = null)
     {
-        var key = keyOverride ?? DbKey;
-        if (key.Length != 32 || dbBytes.Length < PageSize || dbBytes.Length % PageSize != 0) return null;
-        // Already plain SQLite (e.g., an unencrypted test fixture).
-        if (dbBytes.AsSpan(0, 16).SequenceEqual(SqliteHeader)) { byte[] plain = [.. dbBytes]; LeaveWal(plain); return plain; }
-
-        int totalPages = dbBytes.Length / PageSize;
-        var walPages = new Dictionary<int, int>();
-        if (walBytes is { Length: >= 32 })
-        {
-            if (!TryIndexWal(walBytes, walPages, out var walPageCount)) return null;
-            if (walPageCount is { } committed) totalPages = committed;
-        }
-        if (totalPages <= 0) return null;
-
-        byte[] GetCipherPage(int pno)
-        {
-            var buf = new byte[PageSize];
-            if (walBytes is not null && walPages.TryGetValue(pno, out var walOffset))
-                Buffer.BlockCopy(walBytes, walOffset, buf, 0, PageSize);
-            else if ((long)(pno - 1) * PageSize + PageSize <= dbBytes.Length)
-                Buffer.BlockCopy(dbBytes, (pno - 1) * PageSize, buf, 0, PageSize);
-            return buf;
-        }
-
-        var page1 = GetCipherPage(1);
-        var salt = new byte[16];
-        for (int i = 0; i < 16; i++) salt[i] = (byte)(page1[i] ^ 0x3a);
-        var hmacKey = Rfc2898DeriveBytes.Pbkdf2(key, salt, 2, HashAlgorithmName.SHA512, 32);
-        CryptographicOperations.ZeroMemory(salt);
-
-        var output = new byte[totalPages * PageSize];
-        var macInput = new byte[PageSize - Reserved + 16 + 4];
-        var macActual = new byte[64];
-        var pageBuf = new byte[PageSize];
-        try
-        {
-            using var hmac = new HMACSHA512(hmacKey);
-            using var aes = Aes.Create();
-            aes.Key = key;
-            aes.Mode = CipherMode.CBC;
-            aes.Padding = PaddingMode.None;
-
-            for (int pno = 1; pno <= totalPages; pno++)
-            {
-                var cipher = pno == 1 ? page1 : GetCipherPage(pno);
-                int start = pno == 1 ? 16 : 0;
-                int ivOffset = PageSize - Reserved;
-                int macLen = ivOffset + 16 - start;
-
-                Buffer.BlockCopy(cipher, start, macInput, 0, macLen);
-                macInput[macLen] = (byte)(pno & 0xff);
-                macInput[macLen + 1] = (byte)((pno >> 8) & 0xff);
-                macInput[macLen + 2] = (byte)((pno >> 16) & 0xff);
-                macInput[macLen + 3] = (byte)((pno >> 24) & 0xff);
-
-                if (!hmac.TryComputeHash(macInput.AsSpan(0, macLen + 4), macActual, out _)
-                    || !CryptographicOperations.FixedTimeEquals(macActual, cipher.AsSpan(ivOffset + 16, 64)))
-                    return null;
-
-                aes.IV = cipher[ivOffset..(ivOffset + 16)];
-                using var dec = aes.CreateDecryptor();
-                Array.Clear(pageBuf);
-                int written = dec.TransformBlock(cipher, start, ivOffset - start, pageBuf, start);
-                if (written != ivOffset - start) return null;
-                if (pno == 1)
-                {
-                    SqliteHeader.CopyTo(pageBuf, 0);
-                    int headerPageSize = (pageBuf[16] << 8) | pageBuf[17];
-                    if (headerPageSize != PageSize || pageBuf[20] != Reserved) return null;
-                    LeaveWal(pageBuf);
-                }
-                Buffer.BlockCopy(pageBuf, 0, output, (pno - 1) * PageSize, PageSize);
-            }
-            return output;
-        }
-        catch (CryptographicException) { return null; }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(hmacKey);
-            CryptographicOperations.ZeroMemory(macInput);
-            CryptographicOperations.ZeroMemory(macActual);
-            CryptographicOperations.ZeroMemory(pageBuf);
-        }
+        using var database = Database.Open(dbBytes, walBytes, keyOverride);
+        if (database is null) return null;
+        var output = new byte[database.Length];
+        return database.Read(output, 0) ? output : null;
     }
 
     // Trae keeps its databases in WAL mode (header bytes 18 and 19 set to 2). The WAL frames are already merged into the image,
     // and SQLite refuses to open an in-memory image still marked WAL, so the copy is marked as a rollback-journal database.
-    private static void LeaveWal(byte[] page1)
+    private static void LeaveWal(Span<byte> page1)
     {
         if (page1[18] == 2) page1[18] = 1;
         if (page1[19] == 2) page1[19] = 1;
@@ -584,52 +806,74 @@ public static class TraeUsage
         return output;
     }
 
-    private static bool TryIndexWal(byte[] wal, Dictionary<int, int> pages, out int? pageCount)
+    // Goes through the WAL a frame at a time, as SQLite does when it recovers one: frames count up to the first that does not
+    // carry the header's salts or whose running checksum does not hold, and only frames up to the last commit among them are
+    // used. Where each page's newest committed frame lies is kept in pages, and every valid frame goes into hash.
+    private static bool TryIndexWal(PageReader wal, long length, byte[] header, Dictionary<int, long> pages, IncrementalHash hash, out int? pageCount)
     {
         pageCount = null;
-        uint magic = ReadU32(wal, 0, true);
+        uint magic = ReadU32(header, 0, true);
         if (magic is not (0x377f0682 or 0x377f0683)) return false;
-        if (ReadU32(wal, 4, true) != 3007000 || ReadU32(wal, 8, true) != PageSize) return false;
+        if (ReadU32(header, 4, true) != 3007000 || ReadU32(header, 8, true) != PageSize) return false;
         bool be = magic == 0x377f0683;
         uint s0 = 0, s1 = 0;
-        WalSum(wal, 0, 24, be, ref s0, ref s1);
-        if (s0 != ReadU32(wal, 24, true) || s1 != ReadU32(wal, 28, true)) return false;
+        WalSum(header.AsSpan(0, 24), be, ref s0, ref s1);
+        if (s0 != ReadU32(header, 24, true) || s1 != ReadU32(header, 28, true)) return false;
+        hash.AppendData(header);
 
-        var pending = new Dictionary<int, int>();
-        int frameSize = 24 + PageSize;
-        for (int off = 32; off + frameSize <= wal.Length; off += frameSize)
+        var pending = new Dictionary<int, long>();
+        int maxPage = 0;
+        const int frameSize = 24 + PageSize;
+        var frame = new byte[frameSize];
+        try
         {
-            if (!wal.AsSpan(off + 8, 8).SequenceEqual(wal.AsSpan(16, 8))) break;
-            WalSum(wal, off, 8, be, ref s0, ref s1);
-            WalSum(wal, off + 24, PageSize, be, ref s0, ref s1);
-            if (s0 != ReadU32(wal, off + 16, true) || s1 != ReadU32(wal, off + 20, true)) break;
-
-            uint pno = ReadU32(wal, off, true);
-            uint commit = ReadU32(wal, off + 4, true);
-            if (pno == 0 || pno == uint.MaxValue || commit == uint.MaxValue) return false;
-            pending[(int)pno] = off + 24;
-            if (commit > 0)
+            for (long off = 32; off + frameSize <= length; off += frameSize)
             {
-                int committed = (int)commit;
-                foreach (var (page, pos) in pending) pages[page] = pos;
-                pending.Clear();
-                pageCount = committed;
-                foreach (var stale in pages.Keys.Where(k => k > committed).ToList()) pages.Remove(stale);
+                wal(off, frame);
+                if (!frame.AsSpan(8, 8).SequenceEqual(header.AsSpan(16, 8))) break;
+                WalSum(frame.AsSpan(0, 8), be, ref s0, ref s1);
+                WalSum(frame.AsSpan(24, PageSize), be, ref s0, ref s1);
+                if (s0 != ReadU32(frame, 16, true) || s1 != ReadU32(frame, 20, true)) break;
+                hash.AppendData(frame);
+
+                uint pno = ReadU32(frame, 0, true);
+                uint commit = ReadU32(frame, 4, true);
+                if (pno == 0 || pno == uint.MaxValue || commit == uint.MaxValue) return false;
+                pending[(int)pno] = off + 24;
+                if (commit > 0)
+                {
+                    int committed = (int)commit;
+                    foreach (var (page, pos) in pending)
+                    {
+                        pages[page] = pos;
+                        if (page > maxPage) maxPage = page;
+                    }
+                    pending.Clear();
+                    pageCount = committed;
+                    if (committed < maxPage)
+                    {
+                        List<int>? stale = null;
+                        foreach (var k in pages.Keys) if (k > committed) (stale ??= []).Add(k);
+                        if (stale is not null) foreach (var k in stale) pages.Remove(k);
+                        maxPage = committed;
+                    }
+                }
             }
         }
+        finally { CryptographicOperations.ZeroMemory(frame); }
         return true;
     }
 
-    private static uint ReadU32(byte[] b, int off, bool be) => be
+    private static uint ReadU32(ReadOnlySpan<byte> b, int off, bool be) => be
         ? ((uint)b[off] << 24) | ((uint)b[off + 1] << 16) | ((uint)b[off + 2] << 8) | b[off + 3]
         : b[off] | ((uint)b[off + 1] << 8) | ((uint)b[off + 2] << 16) | ((uint)b[off + 3] << 24);
 
-    private static void WalSum(byte[] data, int off, int len, bool be, ref uint s0, ref uint s1)
+    private static void WalSum(ReadOnlySpan<byte> data, bool be, ref uint s0, ref uint s1)
     {
-        for (int i = 0; i < len; i += 8)
+        for (int i = 0; i < data.Length; i += 8)
         {
-            s0 = unchecked(s0 + ReadU32(data, off + i, be) + s1);
-            s1 = unchecked(s1 + ReadU32(data, off + i + 4, be) + s0);
+            s0 = unchecked(s0 + ReadU32(data, i, be) + s1);
+            s1 = unchecked(s1 + ReadU32(data, i + 4, be) + s0);
         }
     }
 
@@ -639,18 +883,6 @@ public static class TraeUsage
         {
             var info = new FileInfo(path);
             return info.Exists ? (info.Length, info.LastWriteTimeUtc) : null;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
-    }
-
-    private static byte[]? ReadShared(string path)
-    {
-        try
-        {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var memory = new MemoryStream((int)Math.Min(stream.Length, 256 * 1024 * 1024));
-            stream.CopyTo(memory);
-            return memory.ToArray();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
     }
@@ -679,34 +911,52 @@ public static class TraeUsage
         "json_extract(context, '$.token_usage.total_tokens') " +
         "FROM chat_turn WHERE json_valid(context) AND json_type(context, '$.token_usage') = 'object'";
 
+    private sealed record ParsedCacheEntry(ProviderId Id, (TokenEntry Entry, string Session)[] Items);
+    private static readonly ConditionalWeakTable<IReadOnlyList<string?[]>, ParsedCacheEntry> ParsedCache = new();
+    public static void ClearParsedCache() => ParsedCache.Clear();
+
     public static void ReadTokens(ProviderSnapshot snapshot, IDesktopSources desktop, string roaming, Edition edition, DateTimeOffset start, DateTimeOffset now)
+        => ReadTokens(snapshot, desktop, DataFolders(roaming, edition), edition, start, now);
+
+    internal static void ReadTokens(ProviderSnapshot snapshot, IDesktopSources desktop, IReadOnlyList<string> folders, Edition edition, DateTimeOffset start, DateTimeOffset now)
     {
         var name = ProviderCatalog.Name(edition.Id);
-        var databases = Databases(roaming, edition);
+        var databases = Databases(folders);
         snapshot.UsageAvailable = databases.Count > 0;
         if (!snapshot.UsageAvailable)
         {
             snapshot.UsageNote = Loc.T(Loc.Joined($"未找到本机 {name} 记录。"), $"No local {name} records were found.");
             return;
         }
-        var rows = new List<string?[]>();
-        bool complete = true;
-        foreach (var database in databases)
-        {
-            var found = desktop.QueryTraeDatabase(database, TokenQuery);
-            if (found is null) complete = false; else rows.AddRange(found);
-        }
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var entries = new List<TokenEntry>();
         var sessions = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var (entry, session) in ParseTokens(rows, edition))
+        bool complete = true;
+        int queried = 0;
+        foreach (var database in databases)
         {
-            if (entry.Time < start || entry.Time > now || entry.Total <= 0) continue;
-            if (!seen.Add(entry.Key)) continue;
-            entries.Add(entry);
-            if (session.Length > 0) sessions.Add(session);
+            var found = desktop.QueryTraeDatabase(database, TokenQuery);
+            if (found is null) { complete = false; continue; }
+            queried++;
+            if (found.Count == 0) continue;
+            if (!ParsedCache.TryGetValue(found, out var cached) || cached.Id != edition.Id)
+            {
+                var list = new List<(TokenEntry Entry, string Session)>();
+                foreach (var item in ParseTokens(found, edition))
+                    if (item.Entry.Total > 0) list.Add(item);
+                list.Sort((a, b) => a.Entry.Time.CompareTo(b.Entry.Time));
+                cached = new(edition.Id, [.. list]);
+                ParsedCache.AddOrUpdate(found, cached);
+            }
+            foreach (var (entry, session) in cached.Items)
+            {
+                if (entry.Time < start || entry.Time > now) continue;
+                if (!seen.Add(entry.Key)) continue;
+                entries.Add(entry);
+                if (session.Length > 0) sessions.Add(session);
+            }
         }
-        entries.Sort((a, b) => a.Time.CompareTo(b.Time));
+        if (queried > 1) entries.Sort((a, b) => a.Time.CompareTo(b.Time));
         snapshot.Entries = entries;
         snapshot.UsageComplete = complete;
         snapshot.UsageNote = Loc.T(Loc.Joined($"本机 {name} {start.LocalDateTime:yyyy-MM-dd} 起 · {sessions.Count} 个会话 · {entries.Count} 次模型请求"),

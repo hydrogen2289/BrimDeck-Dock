@@ -29,6 +29,8 @@ public partial class MainWindow
     // A drag recognised as a volume drag adjusts the volume as it goes on, by how far the pointer moves along its axis from where it
     // was recognised; it then keeps to the volume until released, whatever its trail does. Player marks the player's own volume.
     private (bool Horizontal, int Sign, double From, float Start, IVolumeLevel Device, bool Player)? _volumeDrag;
+    // The level the device last took during that drag, so a write it no longer takes is not shown as if it had.
+    private float _volumeDragLevel;
     // The player had no audio session when this drag looked for one; it does not look again until the next drag.
     private bool _playerVolumeMissing;
     // Puts away the label a touchpad swipe on the player's volume shows.
@@ -46,7 +48,7 @@ public partial class MainWindow
         MusicContent.LostMouseCapture += (_, _) => { if (_dragging) EndTrail(); };
     }
 
-    private bool GesturesAllowed => _expanded && !_preview && IsMusicPage && _detailPopup is null && MediaSourceButton.ContextMenu?.IsOpen != true;
+    private bool GesturesAllowed => _expanded && !_preview && IsMusicPage && _detailPopup is null && !ToolbarMenuOpen;
 
     private void BeginMusicDrag(MouseButtonEventArgs e)
     {
@@ -57,7 +59,11 @@ public partial class MainWindow
     private bool OnControl(DependencyObject? node)
     {
         for (; node is not null && !ReferenceEquals(node, MusicContent); node = node is Visual ? VisualTreeHelper.GetParent(node) : LogicalTreeHelper.GetParent(node))
+        {
             if (node is ButtonBase or RangeBase or Thumb or TextBoxBase or Hyperlink) return true;
+            // Player / lyrics column split: resizing must not start a music gesture drag.
+            if (ReferenceEquals(node, _musicSplitGrip)) return true;
+        }
         return false;
     }
 
@@ -83,20 +89,40 @@ public partial class MainWindow
             bool player = MusicGestures.IsPlayerVolume(action);
             if (sign != 0 && (!player || !_playerVolumeMissing) && CanRunGesture(action))
             {
-                IVolumeLevel? device = player ? _media?.CurrentOwner is { } owner ? PlayerVolume.Open(owner) : null : SystemVolume.Open();
+                IVolumeLevel? device = player ? PlayerVolumeNow() : SystemVolume.Open();
                 if (device is not null)
                 {
                     bool horizontal = direction is GestureDirection.Left or GestureDirection.Right;
                     _volumeDrag = (horizontal, sign, horizontal ? point.X : point.Y, device.Level, device, player);
+                    _volumeDragLevel = device.Level;
+                    // The player's own volume comes out audible: the drag lifts its mute, as a turn of the speaker does.
+                    if (player) device.TrySetMuted(false);
                 }
                 else if (player) _playerVolumeMissing = true;
             }
         }
         if (_volumeDrag is { } volume)
         {
-            double level = MusicGestures.VolumeLevel(volume.Start, volume.Sign, (volume.Horizontal ? point.X : point.Y) - volume.From);
-            volume.Device.Level = (float)level;
-            ShowDragLabel(VolumeLabel(volume.Player, level), true);
+            double asked = MusicGestures.VolumeLevel(volume.Start, volume.Sign, (volume.Horizontal ? point.X : point.Y) - volume.From);
+            // The label names the level the device took, not the one the finger asked for. A session that no longer answers (its
+            // device has gone) is looked up anew once, and the drag keeps that one, so its later moves are written without
+            // another lookup; a write neither session took leaves the label at the level the device still holds.
+            float? taken = volume.Device.TrySetLevel((float)asked);
+            if (taken is null && volume.Player && _media?.CurrentOwner is { } owner)
+            {
+                // The session the drag holds has gone with its device: the level goes through one looked up anew, and the drag
+                // keeps that one, so its later moves are written without another lookup.
+                volume.Device.Dispose();
+                if (PlayerVolume.Open(owner) is { } fresh)
+                {
+                    fresh.TrySetMuted(false); taken = fresh.TrySetLevel((float)asked);
+                    _volumeDrag = (volume.Horizontal, volume.Sign, volume.From, volume.Start, fresh, true);
+                }
+                else _volumeDrag = null;
+            }
+            if (taken is { } held) { _volumeDragLevel = held; ShowDragLabel(VolumeLabel(volume.Player, held), true); }
+            // Neither session took the write: the label keeps the level the device still holds rather than the one asked for.
+            else ShowDragLabel(VolumeLabel(volume.Player, _volumeDragLevel), false);
         }
         else ShowDragAction(point);
         e.Handled = true;
@@ -152,7 +178,7 @@ public partial class MainWindow
     // only one plays.
     private string? NeighbourSource(int step)
     {
-        var tracks = _mediaTracks.ToList();
+        var tracks = SourcesInMenuOrder.ToList();
         int at = _mediaTrack is { } track ? tracks.FindIndex(t => t.Id == track.Id) : -1;
         return at >= 0 && tracks.Count > 1 ? tracks[((at + step) % tracks.Count + tracks.Count) % tracks.Count].Id : null;
     }
@@ -162,11 +188,14 @@ public partial class MainWindow
         if (MusicGestures.IsSystemVolume(action)) { VolumeKeys.Press(action == MusicGestureAction.VolumeUp, MusicGestures.VolumeSteps); return; }
         if (MusicGestures.IsPlayerVolume(action))
         {
-            using var volume = _media?.CurrentOwner is { } owner ? PlayerVolume.Open(owner) : null;
+            using var volume = PlayerVolumeNow();
             if (volume is null) { FlashGestureLabel(PlayerVolumeMissing, false); return; }
-            double level = MusicGestures.PlayerVolumeStepped(volume.Level, action);
-            volume.Level = (float)level;
-            FlashGestureLabel(VolumeLabel(true, level), true);
+            double start = volume.Level;
+            // The player's own volume comes out audible, as a turn of the speaker does; the label names the level the player took,
+            // and one it did not take leaves the label at the level it still holds.
+            volume.TrySetMuted(false);
+            double level = MusicGestures.PlayerVolumeStepped(start, action);
+            FlashGestureLabel(VolumeLabel(true, volume.TrySetLevel((float)level) ?? start), true);
             return;
         }
         if (_mediaTrack is not { } track) return;
@@ -202,8 +231,8 @@ public partial class MainWindow
     }
     private Border NewGestureLabel() => new()
     {
-        Child = new TextBlock { FontFamily = UI.PanelFont, FontSize = 12, TextWrapping = TextWrapping.NoWrap },
-        Background = UI.Brush(Look.Hex("popup")), BorderBrush = UI.Brush(Look.Hex("popupBorder")),
+        Child = new BrowserLabel { FontFamily = UI.PanelFont, FontSize = 12, TextWrapping = TextWrapping.NoWrap },
+        Background = UI.Brush(Look.Glass("popup")), BorderBrush = UI.Brush(Look.Hex("popupBorder")),
         BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(8, 3, 8, 4)
     };
     // A touchpad swipe draws no trail: the player's new volume shows in the label alone, centred in the panel, for a moment.

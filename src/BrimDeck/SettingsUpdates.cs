@@ -77,7 +77,7 @@ public sealed partial class SettingsWindow
         var frame = new Border { BorderThickness = new Thickness(1), Child = panel };
         frame.SetResourceReference(Border.BorderBrushProperty, "SettingsBorder");
         frame.SetResourceReference(Border.BackgroundProperty, "SettingsSurface"); dialog.Content = frame;
-        _updateDialog = dialog; _app.Updates.MarkPromptShown(); dialog.ShowDialog();
+        _updateDialog = dialog; _app.Updates.MarkPromptShown(); dialog.ShowModal();
     }
 
     private sealed record UpdateView(FrameworkElement Root, Action Refresh);

@@ -21,16 +21,15 @@ public static class PressFeedback
     public static int ScaleLength(bool pressed) => pressed ? Down : Up;
 }
 
-// Whether animations may run at all: BrimDeck's own setting, Windows' "animation effects", and never in high contrast. The one
-// rule for every animation in the app (motion-review F5, F6).
+// Whether animations may run at all: BrimDeck's own setting, and never in high contrast. Windows' "animation effects" does not
+// count: BrimDeck animates whether it is on or off. The one rule for every animation in the app (motion-review F5, F6).
 public static class MotionConditions
 {
-    public static bool Allowed(bool appSetting, bool systemAnimations, bool highContrast) => appSetting && systemAnimations && !highContrast;
+    public static bool Allowed(bool appSetting, bool highContrast) => appSetting && !highContrast;
 
     // Whether text too long for its place (a song's title, the current lyric) scrolls to show the rest. Scrolling is how that text
-    // is read, not a flourish, so high contrast, which is about colors, does not stop it; the app's setting and Windows' "animation
-    // effects" still do.
-    public static bool Scrolls(bool appSetting, bool systemAnimations) => appSetting && systemAnimations;
+    // is read, not a flourish, so high contrast, which is about colors, does not stop it; the app's setting still does.
+    public static bool Scrolls(bool appSetting) => appSetting;
 }
 
 // A transport button's glyph (play and pause, the playback mode, the heart) grows into place from nearly its size, and only

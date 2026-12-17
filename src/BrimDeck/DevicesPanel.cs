@@ -40,8 +40,27 @@ public partial class MainWindow
     private (IReadOnlyList<DeviceBattery>? All, List<DeviceChoice>? Choices) _shownFrom;
     private bool DevicesSettled => _app.Devices?.Settled == true;
 
-    // Each device's colors and levels as the settings give them.
-    private DeviceInks Inks => new(MonitorThemeColors.For(Settings, Look), Settings.DeviceChoices, Settings.DeviceWarningPercent, Settings.DeviceLowPercent, Look);
+    // Each device's colors and levels as the settings give them, cached until colors, choices, thresholds or look change.
+    private DeviceInks? _inks;
+    private (MonitorColors? Colors, List<DeviceChoice>? Choices, int Warning, int Low, PanelLook? Look, int LookGen, bool HighContrast) _inksFrom;
+    private DeviceInks Inks
+    {
+        get
+        {
+            var colors = MonitorThemeColors.For(Settings, Look);
+            var choices = Settings.DeviceChoices;
+            int warning = Settings.DeviceWarningPercent, low = Settings.DeviceLowPercent, gen = Look.Generation;
+            bool hc = SystemParameters.HighContrast;
+            if (_inks is null || !ReferenceEquals(colors, _inksFrom.Colors) || !ReferenceEquals(choices, _inksFrom.Choices)
+                || warning != _inksFrom.Warning || low != _inksFrom.Low || !ReferenceEquals(Look, _inksFrom.Look)
+                || gen != _inksFrom.LookGen || hc != _inksFrom.HighContrast)
+            {
+                _inks = new(colors, choices, warning, low, Look);
+                _inksFrom = (colors, choices, warning, low, Look, gen, hc);
+            }
+            return _inks;
+        }
+    }
 
     // Asked with the monitor's demand (UpdateMonitorDemand): whenever the panel opens, closes, changes page or is hidden, and
     // whenever the collapsed row is built.
@@ -50,9 +69,9 @@ public partial class MainWindow
         bool seen = IsVisible && !IsSuppressed && !DisplayPower.Off;
         bool page = _expanded && CurrentPage == DeckPage.Devices && seen;
         // The collapsed part is read for while it is chosen, before it shows: it joins the row only once a device reports.
-        bool strip = !_expanded && Settings.ShowsDevices(EffectiveStyle) && seen && _alert is null;
+        bool strip = !_expanded && Settings.ShowsDevices(EffectiveStyle) && seen;
         // The line that opens into the capsule or the notch keeps that style's devices read, as it would (MonitorPanel.UpdateMonitorDemand).
-        bool ahead = !_expanded && LineIsland is { } island && Settings.ShowsDevices(island) && EffectiveStyle == CompactStyle.Line && seen && _alert is null;
+        bool ahead = !_expanded && LineIsland is { } island && Settings.ShowsDevices(island) && EffectiveStyle == CompactStyle.Line && seen;
         _app.PresentDevices(this, page, strip || ahead);
         // Opened again, the page shows the readings as they are now, not as it left them. Devices that came or went while it was
         // closed (DevicesChanged skips the page then) can need another layout step: one device's layout puts every device in the
@@ -84,7 +103,7 @@ public partial class MainWindow
     {
         if (!_expanded)
         {
-            if (!Settings.ShowsDevices(EffectiveStyle) || _alert is not null) return;
+            if (!Settings.ShowsDevices(EffectiveStyle)) return;
             UpdateCompactDevices();
             return;
         }
@@ -124,15 +143,27 @@ public partial class MainWindow
         return DevicesLayout.For(ContentCanvas.Width - 2 * _header.ContentSide, height - _header.Row - MonitorBottom(height), ShownDevices.Count, _devicesView is not null ? _devicesLayout : null);
     }
     private string DevicesKey() => string.Join("|", CurrentDevicesLayout(), Settings.MonitorPalette, Settings.MonitorPalette == MonitorPalette.Custom ? Settings.MonitorCustomColors.Key : "",
-        Inks.Key, Loc.Language, Look.Generation, SystemParameters.HighContrast);
+        Inks.Key, Loc.Language, Look.Generation, SystemParameters.HighContrast, Settings.DeviceBatteryEstimates);
+
+    // A size change within a layout step stretches these controls. Device changes update the values independently.
+    private void FitDevicesDuringResize()
+    {
+        double height = ContentCanvas.Height;
+        if (_devicesView is not null && DevicesContent.IsVisible && DevicesContent.Children.Contains(_devicesView)
+            && _header == PanelHeader.ForPanel(height).WithControlsOf(SharedHeader()) && _devicesLayout == CurrentDevicesLayout())
+        {
+            DevicesContent.Margin = new Thickness(_header.ContentSide, 0, _header.ContentSide, MonitorBottom(height));
+            return;
+        }
+        RenderDevices();
+    }
 
     // handover: a page on screen crossfades into the new build; false replaces it at once.
     private void RenderDevices(bool handover = true)
     {
         bool shown = handover && DevicesContent.Visibility == Visibility.Visible && _devicesView is not null && DevicesContent.Children.Contains(_devicesView);
         RefreshStatus();
-        UsageContent.Visibility = Visibility.Collapsed; MusicContent.Visibility = Visibility.Collapsed; MonitorContent.Visibility = Visibility.Collapsed; ShelfContent.Visibility = Visibility.Collapsed;
-        DevicesContent.Visibility = Visibility.Visible;
+        ShowPageContent(DeckPage.Devices);
         ModelToolbar.Visibility = Visibility.Collapsed; ApplicationPages.Visibility = Visibility.Collapsed; ClockLabel.Visibility = Visibility.Visible;
         double width = ContentCanvas.Width, height = ContentCanvas.Height;
         if (!double.IsFinite(width) || !double.IsFinite(height)) return;
@@ -144,7 +175,7 @@ public partial class MainWindow
         var layout = CurrentDevicesLayout();
         _devicesKey = key; _devicesLayout = layout;
         var old = shown ? _devicesView : null;
-        _devicesView = new DevicesView(layout, Inks);
+        _devicesView = new DevicesView(layout, Inks, Settings.DeviceBatteryEstimates ? _app.DevicePace : null);
         _devicesView.Update(ShownDevices, DevicesSettled, motion: false);
         if (old is not null) MonitorCrossfade.Swap(DevicesContent, _devicesView, old, MonitorMotion);
         else { DevicesContent.Children.Clear(); DevicesContent.Children.Add(_devicesView); }

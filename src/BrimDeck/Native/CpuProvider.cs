@@ -31,6 +31,12 @@ internal sealed class CpuProvider
     private ProcessorShares _shares = new();
     private (long Idle, long Kernel, long User)[] _previousTimes = [];
     private Reading<CpuSample> _last = Reading<CpuSample>.Unavailable(Why.Waiting);
+    // Scratch collections reused across ticks (single-threaded owner).
+    private readonly Dictionary<int, double> _timeUsage = [];
+    private readonly Dictionary<(int Group, int Number), double> _performance = [], _nominal = [], _rawBusy = [];
+    private readonly List<(int Group, int Number)> _processors = [], _mapKeys = [];
+    private readonly List<(int Index, double Value)> _hvParsed = [];
+    private readonly Dictionary<int, int> _counters = [];
 
     // kernelTimes: where the kernel's times come from (the tests give their own).
     public CpuProvider(ICounterSource? pdh, Func<(long Idle, long Kernel, long User)[]?>? kernelTimes = null,
@@ -62,38 +68,47 @@ internal sealed class CpuProvider
     {
         // The kernel's times are only the fallback; while the busy-time counter gives readings they are not read at all.
         var times = _busyReads ? null : _kernelTimes();
-        var timeUsage = new Dictionary<int, double>();
+        _timeUsage.Clear();
         if (times is not null)
         {
             if (_previousTimes.Length == times.Length)
-                for (int i = 0; i < times.Length; i++) if (MonitorMetrics.Usage(_previousTimes[i], times[i]) is { } usage) timeUsage[i] = usage;
+                for (int i = 0; i < times.Length; i++) if (MonitorMetrics.Usage(_previousTimes[i], times[i]) is { } usage) _timeUsage[i] = usage;
             _previousTimes = times;
         }
         IReadOnlyList<(string, double)> performanceValues = pdhCollected && _frequency ? _pdh!.Read(PerformancePath) : [];
         IReadOnlyList<(string, double)> nominalValues = pdhCollected && _frequency ? _pdh!.Read(BasePath) : [];
-        var (performance, nominal) = (Processors(performanceValues), Processors(nominalValues));
+        Processors(performanceValues, _performance);
+        Processors(nominalValues, _nominal);
 
-        Dictionary<(int Group, int Number), double> rawBusy = [];
+        _rawBusy.Clear();
         if (pdhCollected && _hypervisor)
         {
-            IReadOnlyList<(int Group, int Number)> mapKeys = nominal.Count > 0 ? [.. nominal.Keys.OrderBy(k => k)] : _topologyKeys;
-            rawBusy = HypervisorProcessors(_pdh!.Read(HypervisorBusyPath), mapKeys);
+            IReadOnlyList<(int Group, int Number)> mapKeys;
+            if (_nominal.Count > 0)
+            {
+                _mapKeys.Clear();
+                foreach (var key in _nominal.Keys) _mapKeys.Add(key);
+                _mapKeys.Sort();
+                mapKeys = _mapKeys;
+            }
+            else mapKeys = _topologyKeys;
+            HypervisorProcessors(_pdh!.Read(HypervisorBusyPath), mapKeys, _hvParsed, _rawBusy);
         }
-        bool fromHypervisor = rawBusy.Count > 0;
+        bool fromHypervisor = _rawBusy.Count > 0;
         if (fromHypervisor) _usingHypervisor = true;
         else if (pdhCollected && _busy)
         {
             // If Hyper-V counters were giving readings and missed a single collection, hold _last once rather than dropping to root-only time;
             // if they never gave readings (a guest VM) or stay empty on the next collection, read Processor Information.
             if (_usingHypervisor) _usingHypervisor = false;
-            else rawBusy = Processors(_pdh!.Read(BusyPath));
+            else Processors(_pdh!.Read(BusyPath), _rawBusy);
         }
-        if (rawBusy.Count > 0 && fromHypervisor != _sharesFromHypervisor)
+        if (_rawBusy.Count > 0 && fromHypervisor != _sharesFromHypervisor)
         {
             _shares = new ProcessorShares();
             _sharesFromHypervisor = fromHypervisor;
         }
-        var busy = _shares.Fill(rawBusy);
+        var busy = _shares.Fill(_rawBusy);
         _busyReads = busy.Count > 0;
         // While the counters give the readings the kernel's times are not read, so the baseline would grow old: it is dropped, and the
         // times that stand in once the counters stop start a window of their own (the last reading is kept until it has one).
@@ -101,15 +116,23 @@ internal sealed class CpuProvider
 
         // The processors in their logical order. The kernel's times cover the first processor group only, so the counters
         // decide the list when they are there.
-        var processors = busy.Count > 0 ? busy.Keys.OrderBy(key => key).ToList()
-            : Enumerable.Range(0, times?.Length ?? 0).Select(index => (Group: 0, Number: index)).ToList();
-        // A counter that gives nothing this once keeps the last reading, so the temperature that rides on it does not drop to a dash.
-        if (processors.Count == 0 || busy.Count == 0 && timeUsage.Count == 0) return _last;
-        var counters = new Dictionary<int, int>();
-        var cores = new List<CoreSample>(processors.Count);
-        for (int logical = 0; logical < processors.Count; logical++)
+        _processors.Clear();
+        if (busy.Count > 0)
         {
-            var key = processors[logical];
+            foreach (var key in busy.Keys) _processors.Add(key);
+            _processors.Sort();
+        }
+        else if (times is not null)
+        {
+            for (int index = 0; index < times.Length; index++) _processors.Add((0, index));
+        }
+        // A counter that gives nothing this once keeps the last reading, so the temperature that rides on it does not drop to a dash.
+        if (_processors.Count == 0 || busy.Count == 0 && _timeUsage.Count == 0) return _last;
+        _counters.Clear();
+        var cores = new List<CoreSample>(_processors.Count);
+        for (int logical = 0; logical < _processors.Count; logical++)
+        {
+            var key = _processors[logical];
             int group, number;
             CoreTier tier;
             int? thread;
@@ -121,14 +144,14 @@ internal sealed class CpuProvider
             {
                 group = 0;
                 tier = CoreTier.Unknown;
-                number = counters[0] = counters.GetValueOrDefault(0) + 1;
+                number = _counters[0] = _counters.GetValueOrDefault(0) + 1;
                 thread = null;
             }
             double usage = busy.TryGetValue(key, out var percent) ? Math.Clamp(percent / 100, 0, 1)
-                : timeUsage.TryGetValue(key.Number, out var kernelBusy) && key.Group == 0 ? kernelBusy : 0;
+                : _timeUsage.TryGetValue(key.Number, out var kernelBusy) && key.Group == 0 ? kernelBusy : 0;
             Reading<double> frequency = Reading<double>.Unavailable(Missing);
             double? top = null;
-            if (performance.TryGetValue(key, out var share) && nominal.TryGetValue(key, out var baseMhz) && baseMhz > 0)
+            if (_performance.TryGetValue(key, out var share) && _nominal.TryGetValue(key, out var baseMhz) && baseMhz > 0)
             {
                 double mhz = baseMhz * share / 100;
                 frequency = mhz;
@@ -168,41 +191,46 @@ internal sealed class CpuProvider
     }
 
     // "0,3" is processor 3 of group 0; "_Total" and "0,_Total" are sums.
-    private static Dictionary<(int Group, int Number), double> Processors(IReadOnlyList<(string Instance, double Value)> values)
+    private static void Processors(IReadOnlyList<(string Instance, double Value)> values, Dictionary<(int Group, int Number), double> result)
     {
-        var result = new Dictionary<(int, int), double>();
-        foreach (var (instance, value) in values)
+        result.Clear();
+        for (int i = 0; i < values.Count; i++)
         {
+            var (instance, value) = values[i];
             int comma = instance.IndexOf(',');
             if (comma > 0 && int.TryParse(instance.AsSpan(0, comma), out int group) && int.TryParse(instance.AsSpan(comma + 1), out int number))
                 result[(group, number)] = value;
         }
-        return result;
     }
 
     // "Hv LP 0" is flat logical processor 0 under Hyper-V; "_Total" is the sum.
-    private static Dictionary<(int Group, int Number), double> HypervisorProcessors(
-        IReadOnlyList<(string Instance, double Value)> values, IReadOnlyList<(int Group, int Number)> orderedKeys)
+    private static void HypervisorProcessors(
+        IReadOnlyList<(string Instance, double Value)> values, IReadOnlyList<(int Group, int Number)> orderedKeys,
+        List<(int Index, double Value)> parsed, Dictionary<(int Group, int Number), double> result)
     {
-        var parsed = new List<(int Index, double Value)>(values.Count);
-        foreach (var (instance, value) in values)
+        parsed.Clear();
+        result.Clear();
+        for (int i = 0; i < values.Count; i++)
         {
+            var (instance, value) = values[i];
             if (instance.StartsWith(HvPrefix, StringComparison.Ordinal) && int.TryParse(instance.AsSpan(HvPrefix.Length), out int index) && index >= 0)
                 parsed.Add((index, value));
         }
-        var result = new Dictionary<(int, int), double>(parsed.Count);
-        if (parsed.Count == 0) return result;
+        if (parsed.Count == 0) return;
         bool useKeys = orderedKeys.Count > 0 && (orderedKeys.Count == parsed.Count || orderedKeys[^1].Group > 0);
-        foreach (var (index, value) in parsed)
+        for (int i = 0; i < parsed.Count; i++)
         {
+            var (index, value) = parsed[i];
             var key = useKeys && index < orderedKeys.Count ? orderedKeys[index] : (index / 64, index % 64);
             result[key] = value;
         }
-        return result;
     }
 
     private static double? Total(IReadOnlyList<(string Instance, double Value)> values)
-        => values.Where(value => value.Instance == "_Total").Select(value => (double?)value.Value).FirstOrDefault();
+    {
+        for (int i = 0; i < values.Count; i++) if (values[i].Instance == "_Total") return values[i].Value;
+        return null;
+    }
 
     // Idle, kernel and user time of each processor of the current group.
     private static (long Idle, long Kernel, long User)[]? KernelTimes()

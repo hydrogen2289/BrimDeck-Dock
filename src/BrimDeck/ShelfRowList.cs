@@ -10,11 +10,14 @@ namespace BrimDeck;
 // across: the entries stand side by side in one row that scrolls sideways (FileView.Row); the page moves it (AcrossList).
 internal sealed class ShelfRowList : ItemsControl
 {
-    private readonly Func<object, FrameworkElement> _build;
+    private readonly Func<object, int, FrameworkElement> _build;
     private readonly Action<object, FrameworkElement>? _release;
     public ScrollViewer Viewer { get; }
 
     public ShelfRowList(Func<object, FrameworkElement> build, Action<object, FrameworkElement>? release = null, bool across = false)
+        : this((item, _) => build(item), release, across) { }
+
+    public ShelfRowList(Func<object, int, FrameworkElement> build, Action<object, FrameworkElement>? release = null, bool across = false)
     {
         _build = build; _release = release;
         var panel = new FrameworkElementFactory(typeof(VirtualizingStackPanel));
@@ -44,7 +47,11 @@ internal sealed class ShelfRowList : ItemsControl
     protected override DependencyObject GetContainerForItemOverride() => new ContentPresenter();
     protected override void PrepareContainerForItemOverride(DependencyObject element, object item)
     {
-        if (element is ContentPresenter presenter) presenter.Content = _build(item);
+        if (element is ContentPresenter presenter)
+        {
+            int index = ItemContainerGenerator.IndexFromContainer(element);
+            presenter.Content = _build(item, index);
+        }
     }
     protected override void ClearContainerForItemOverride(DependencyObject element, object item)
     {

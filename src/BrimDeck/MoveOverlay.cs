@@ -25,6 +25,7 @@ internal readonly record struct MovePlacement(ScreenEdge Edge, double Offset, do
 // after the drop and faded out over the island shown at its new place.
 internal sealed class MoveOverlay : Window
 {
+    protected override System.Windows.Automation.Peers.AutomationPeer OnCreateAutomationPeer() => new TitledWindowPeer(this);
     // The look of the panel this element is drawn in (PanelLook.Of); the main look outside a panel.
     private PanelLook Look => PanelLook.Of(this);
     private readonly MoveGhost _ghost;
@@ -199,7 +200,7 @@ internal sealed class MoveGhost : FrameworkElement
         {
             if (!_dropping)
             {
-                var (x, y, guideX, guideY) = CollapsedMove.Capsule(_pointer.X + _grabX, _pointer.Y + _grabY, _start.Surface.Width, _start.Surface.Height, _start.ScreenHeight, _start.Work);
+                var (x, y, guideX, guideY) = CollapsedMove.Capsule(_pointer.X + _grabX, _pointer.Y + _grabY, _start.Surface.Width, _start.Surface.Height, _start.ScreenWidth, _start.ScreenHeight, _start.Work);
                 _tx = x; _ty = y;
                 Guide(ref _guideA, ref _guideAAt, guideX, now);
                 Guide(ref _guideB, ref _guideBAt, guideY, now);

@@ -52,6 +52,25 @@ public readonly record struct ThemeColor(byte A, byte R, byte G, byte B)
     }
 
     public double Luminance => .2126 * Linear[R] + .7152 * Linear[G] + .0722 * Linear[B];
+    // The color in OKLab (lightness 0 to 1), whose distances follow how different two colors look. The alpha is ignored.
+    public (double L, double A, double B) Oklab
+    {
+        get
+        {
+            double r = Linear[R], g = Linear[G], b = Linear[this.B];
+            double l = Math.Cbrt(.4122214708 * r + .5363325363 * g + .0514459929 * b);
+            double m = Math.Cbrt(.2119034982 * r + .6806995451 * g + .1073969566 * b);
+            double s = Math.Cbrt(.0883024619 * r + .2817188376 * g + .6299787005 * b);
+            return (.2104542553 * l + .7936177850 * m - .0040720468 * s, 1.9779984951 * l - 2.4285922050 * m + .4505937099 * s,
+                .0259040371 * l + .7827717662 * m - .8086757660 * s);
+        }
+    }
+    // How different two opaque colors look: their distance in OKLab.
+    public static double Difference(ThemeColor x, ThemeColor y)
+    {
+        var (l1, a1, b1) = x.Oklab; var (l2, a2, b2) = y.Oklab;
+        return Math.Sqrt((l1 - l2) * (l1 - l2) + (a1 - a2) * (a1 - a2) + (b1 - b2) * (b1 - b2));
+    }
     public static double Contrast(ThemeColor foreground, ThemeColor background)
     {
         var bottom = background.Over(Black);

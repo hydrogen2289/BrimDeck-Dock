@@ -16,7 +16,8 @@ internal interface ICounterSource
 internal sealed class PdhQuery : IDisposable, ICounterSource
 {
     private IntPtr _query;
-    private readonly Dictionary<string, IntPtr> _counters = [];
+    private readonly Dictionary<string, (IntPtr Handle, uint Count)> _counters = [];
+    private long _instanceCount;
     private IntPtr _buffer;
     private uint _capacity;
 
@@ -35,7 +36,7 @@ internal sealed class PdhQuery : IDisposable, ICounterSource
         if (_query == IntPtr.Zero) return false;
         if (_counters.ContainsKey(path)) return true;
         if (PdhAddEnglishCounterW(_query, path, IntPtr.Zero, out var counter) != 0) return false;
-        _counters[path] = counter;
+        _counters[path] = (counter, 0);
         return true;
     }
 
@@ -43,7 +44,9 @@ internal sealed class PdhQuery : IDisposable, ICounterSource
     public void Remove(string path)
     {
         if (!_counters.Remove(path, out var counter)) return;
-        PdhRemoveCounter(counter);
+        PdhRemoveCounter(counter.Handle);
+        _instanceCount -= counter.Count;
+        if (_counters.Count == 0) _names.Clear();
     }
 
     // Takes a reading of every counter. False when the query failed as a whole.
@@ -57,7 +60,7 @@ internal sealed class PdhQuery : IDisposable, ICounterSource
         for (int attempt = 0; attempt < 3; attempt++)
         {
             uint size = _capacity;
-            uint status = PdhGetFormattedCounterArrayW(counter, FormatDouble | FormatNoCap100, ref size, out uint count, _buffer);
+            uint status = PdhGetFormattedCounterArrayW(counter.Handle, FormatDouble | FormatNoCap100, ref size, out uint count, _buffer);
             if (status == MoreData)
             {
                 // Instances can appear between the two calls; leave room for a few more.
@@ -65,7 +68,14 @@ internal sealed class PdhQuery : IDisposable, ICounterSource
                 continue;
             }
             if (status != 0) return [];
-            if (_names.Count > 2 * count + 256) _names.Clear();
+            // Names are shared by the whole query. The one or two adapter memory instances must not evict
+            // the hundreds of engine names that the same query will read again on the next tick.
+            if (count != counter.Count)
+            {
+                _instanceCount += (long)count - counter.Count;
+                _counters[path] = (counter.Handle, count);
+            }
+            if (_names.Count > 2 * _instanceCount + 256) _names.Clear();
             var values = new List<(string, double)>((int)count);
             for (int i = 0; i < count; i++)
             {

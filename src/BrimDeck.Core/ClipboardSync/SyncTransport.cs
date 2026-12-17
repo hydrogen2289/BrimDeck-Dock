@@ -47,11 +47,11 @@ public static class SyncTransport
     {
         response.EnsureSuccessStatusCode();
         if (response.Content.Headers.ContentLength > limit) throw new InvalidDataException("Response is too large.");
-        await using var input = await response.Content.ReadAsStreamAsync(ct);
+        await using var input = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         using var output = new MemoryStream();
         var buffer = new byte[8192];
         int count;
-        while ((count = await input.ReadAsync(buffer, ct)) > 0)
+        while ((count = await input.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
         {
             if (output.Length + count > limit) throw new InvalidDataException("Response is too large.");
             output.Write(buffer, 0, count);

@@ -11,38 +11,31 @@ internal static class KugouTests
         Profile(check, "NetEase", NeteasePatch.Profile, 21631);
         RestartDue(check);
         await LyricsLookup(check);
-        check("KuGou's session is shown under its name and found by its process",
-            MediaAppTarget.DisplayName("kugou", _ => null) == "酷狗音乐" && new MediaTrack { Source = "酷狗音乐" }.IsKugou && new MediaTrack { SongId = "kugou:" + new string('a', 32) }.IsKugou
-            && MediaAppTarget.Plays(new MediaAppOwner(null, MediaAppTarget.ProcessName("kugou"), "kugou"), new MediaAppProcess(1, "KuGou", null, "kugou")));
+        await OfflineLookup(check);
     }
 
     private static void RestartDue(Action<string, bool> check)
     {
         var changed = new DateTime(2026, 11, 9, 8, 0, 0, DateTimeKind.Utc);
-        check("An unchanged file restarts KuGou, running or not",
+        check("KuGou restarts when libcef is unpatched/partial or when started before the patch write time",
             KugouPatch.RestartDue(LibcefPatchState.Original, false, changed.AddHours(1), changed)
-            && KugouPatch.RestartDue(LibcefPatchState.Partial, false, null, changed));
-        check("A KuGou started before the file was changed restarts",
-            KugouPatch.RestartDue(LibcefPatchState.Patched, false, changed.AddMinutes(-5), changed));
-        check("A KuGou started after the change is not restarted while it quits or before it connects",
+            && KugouPatch.RestartDue(LibcefPatchState.Partial, false, null, changed)
+            && KugouPatch.RestartDue(LibcefPatchState.Patched, false, changed.AddMinutes(-5), changed));
+        check("KuGou never restarts after quitting/starting post-patch, while connected, stopped, or unsupported (#217)",
             !KugouPatch.RestartDue(LibcefPatchState.Patched, false, changed.AddHours(1), changed)
-            && !KugouPatch.RestartDue(LibcefPatchState.Patched, false, changed.AddDays(3), changed));
-        check("A connected KuGou, a stopped one, an unknown write time and an unsupported file never restart",
-            !KugouPatch.RestartDue(LibcefPatchState.Patched, true, changed.AddMinutes(-5), changed)
+            && !KugouPatch.RestartDue(LibcefPatchState.Patched, false, changed.AddDays(3), changed)
+            && !KugouPatch.RestartDue(LibcefPatchState.Patched, true, changed.AddMinutes(-5), changed)
             && !KugouPatch.RestartDue(LibcefPatchState.Patched, false, null, changed)
             && !KugouPatch.RestartDue(LibcefPatchState.Patched, false, changed.AddMinutes(-5), null)
             && !KugouPatch.RestartDue(LibcefPatchState.Unsupported, false, changed.AddMinutes(-5), changed)
             && !KugouPatch.RestartDue(null, false, changed.AddMinutes(-5), changed));
     }
 
-    // Three sites with prefix and suffix context, placed far apart in an otherwise empty file, so each window is found by its
-    // bytes wherever it sits. The core is the only part written.
     private static LibcefPatch H(params (string Prefix, string Original, string Patched, string Suffix)[] sites) => new(12233,
         [.. sites.Select(s => new LibcefPatch.Site(Convert.FromHexString(s.Prefix), Convert.FromHexString(s.Original), Convert.FromHexString(s.Patched), Convert.FromHexString(s.Suffix)))]);
     private static readonly LibcefPatch Sample = H(
         ("1122", "AABBCCDD", "90909090", "3344"), ("5566", "EE01", "9091", "7788"), ("", "FEDCBA98", "11223344", "99"));
 
-    // Places each site's original or patched window at a spaced-out offset; the bytes between stay zero.
     private static SparseStream Library(LibcefPatch patch, bool patched, bool[]? perSite = null)
     {
         var file = new SparseStream(0x10000L * (patch.Sites.Count + 2));
@@ -54,30 +47,29 @@ internal static class KugouTests
     private static void Engine(Action<string, bool> check)
     {
         var library = Library(Sample, false);
-        check("An unpatched file is recognized", Sample.Classify(library) == LibcefPatchState.Original);
+        bool orig = Sample.Classify(library) == LibcefPatchState.Original;
         Sample.Write(library, true);
-        check("Patching writes one core per site and nothing else", Sample.Classify(library) == LibcefPatchState.Patched && library.Writes == Sample.Sites.Count
-            && library.Equivalent(Library(Sample, true)));
+        bool patched = Sample.Classify(library) == LibcefPatchState.Patched && library.Writes == Sample.Sites.Count && library.Equivalent(Library(Sample, true));
         Sample.Write(library, true);
-        check("Patching a patched file writes nothing", library.Writes == Sample.Sites.Count);
+        bool idempotent = library.Writes == Sample.Sites.Count;
         Sample.Write(library, false);
-        check("Restoring writes the original bytes back", Sample.Classify(library) == LibcefPatchState.Original && library.Equivalent(Library(Sample, false)));
+        check("LibcefPatch round-trips Original -> Patched (idempotent) -> Original writing only site cores",
+            orig && patched && idempotent && Sample.Classify(library) == LibcefPatchState.Original && library.Equivalent(Library(Sample, false)));
 
         var partial = Library(Sample, false, [true, false, false]);
-        check("A file patched in part is recognized", Sample.Classify(partial) == LibcefPatchState.Partial);
+        bool isPartial = Sample.Classify(partial) == LibcefPatchState.Partial;
         partial.Writes = 0; Sample.Write(partial, true);
-        check("Patching a part-patched file writes only the sites still original", Sample.Classify(partial) == LibcefPatchState.Patched
-            && partial.Writes == Sample.Sites.Count - 1 && partial.Equivalent(Library(Sample, true)));
+        check("LibcefPatch recognizes Partial builds and writes only remaining original sites",
+            isPartial && Sample.Classify(partial) == LibcefPatchState.Patched && partial.Writes == Sample.Sites.Count - 1 && partial.Equivalent(Library(Sample, true)));
 
-        // A site whose window is neither form present (one byte of its core changed) is not a known build.
         var mixed = Library(Sample, false); mixed.Position = 0x10000L + Sample.Sites[0].Prefix.Length; mixed.Write([0x55]); mixed.Writes = 0;
         bool refused = false;
         try { Sample.Write(mixed, true); } catch (InvalidDataException) { refused = true; }
-        check("A file a different build left unmatched is left alone", Sample.Classify(mixed) == LibcefPatchState.Unsupported && refused && mixed.Writes == 0);
-        check("An empty file is not a known build", Sample.Classify(new SparseStream(0x40000)) == LibcefPatchState.Unsupported);
+        check("LibcefPatch classifies empty or unknown builds as Unsupported and refuses writes",
+            Sample.Classify(mixed) == LibcefPatchState.Unsupported && refused && mixed.Writes == 0
+            && Sample.Classify(new SparseStream(0x40000)) == LibcefPatchState.Unsupported);
 
-        // The file is searched a chunk at a time: a window across the first chunk's end, or wholly in the bytes the next chunk
-        // starts with, is found once and written in place; a second copy elsewhere still makes the file unknown.
+        // Chunked scan boundary check (avoids loading entire libcef.dll into memory).
         var window = Sample.Sites[0].Window(false);
         bool acrossChunks = true;
         for (int offset = LibcefPatch.ChunkSize - window.Length - 2; offset <= LibcefPatch.ChunkSize + 1; offset++)
@@ -92,22 +84,19 @@ internal static class KugouTests
             file.Position = LibcefPatch.ChunkSize + 0x20000L; file.Write(Sample.Sites[0].Window(true));
             acrossChunks &= Sample.Classify(file) == LibcefPatchState.Unsupported;
         }
-        check("A window across a chunk boundary is found once and written in place", acrossChunks);
+        check("LibcefPatch handles windows crossing chunk boundaries and rejects duplicate matches", acrossChunks);
     }
 
-    // Each real profile round-trips on a synthetic file built from its own site windows, and names the port it writes.
     private static void Profile(Action<string, bool> check, string name, LibcefPatch patch, int port)
     {
         var library = Library(patch, false);
-        check($"{name}: an unpatched file is Original and patches to Patched", patch.Port == port
-            && patch.Classify(library) == LibcefPatchState.Original);
+        bool orig = patch.Port == port && patch.Classify(library) == LibcefPatchState.Original;
         patch.Write(library, true);
-        check($"{name}: patching sets every site and restoring puts it back", patch.Classify(library) == LibcefPatchState.Patched
-            && library.Writes == patch.Sites.Count && Patched(patch, library));
+        bool patched = patch.Classify(library) == LibcefPatchState.Patched && library.Writes == patch.Sites.Count && library.Equivalent(Library(patch, true));
         patch.Write(library, false);
-        check($"{name}: restored file matches the original", patch.Classify(library) == LibcefPatchState.Original && library.Equivalent(Library(patch, false)));
+        check($"{name} LibcefPatch profile binds port {port} and round-trips all sites cleanly",
+            orig && patched && patch.Classify(library) == LibcefPatchState.Original && library.Equivalent(Library(patch, false)));
     }
-    private static bool Patched(LibcefPatch patch, SparseStream library) => library.Equivalent(Library(patch, true));
 
     private static async Task LyricsLookup(Action<string, bool> check)
     {
@@ -130,22 +119,47 @@ internal static class KugouTests
             return new(HttpStatusCode.OK) { Content = new StringContent(body) };
         }
         var song = new MediaTrack { Title = "把回忆拼好给你", Artist = "张妙格", End = TimeSpan.FromSeconds(181), Source = "酷狗音乐", SongId = "kugou:" + Hash };
+        bool byHash, bySearch;
         using (var http = new HttpClient(new Handler(Reply))) using (var service = new LyricsService(http))
         {
             var lyrics = await service.FindAsync(song, true, default);
-            check("A song KuGou plays is looked up by its hash on KuGou first", lyrics.Source == "酷狗音乐" && lyrics.At(2).Current == "我们之间的回忆"
-                && requested[0].Host == "krcs.kugou.com" && requested[0].Query.Contains("hash=" + Hash) && requested[0].Query.Contains("duration=181000")
-                && requested.All(u => u.Host.EndsWith(".kugou.com", StringComparison.Ordinal) && u.Scheme == "https"));
+            var asked = KugouRequests();
+            byHash = lyrics.Source == "酷狗音乐" && lyrics.At(2).Current == "我们之间的回忆"
+                && asked[0].Host == "krcs.kugou.com" && asked[0].Query.Contains("hash=" + Hash) && asked[0].Query.Contains("duration=181000")
+                && asked.All(u => u.Scheme == "https") && asked.All(u => u.Host != "mobiles.kugou.com");
         }
+        // The other providers are asked at the same time (LyricsService.FindAll); only KuGou's requests are looked at.
+        List<Uri> KugouRequests() { lock (requested) return [.. requested.Where(u => u.Host.EndsWith(".kugou.com", StringComparison.Ordinal))]; }
         requested.Clear();
         using (var http = new HttpClient(new Handler(Reply))) using (var service = new LyricsService(http))
         {
             var lyrics = await service.FindAsync(song with { Source = "Spotify", SongId = "" }, true, default);
-            check("Another player's song asks KuGou first, through its song search, and takes only the recording with the same title and artist",
-                lyrics.Source == "酷狗音乐" && requested[0].Host == "mobiles.kugou.com" && requested[0].Query.Contains("keyword=" + Uri.EscapeDataString("把回忆拼好给你 张妙格"))
-                && requested.Where(u => u.Host == "krcs.kugou.com").All(u => u.Query.Contains("hash=" + Hash))
-                && lyrics.At(2).Current == "我们之间的回忆" && requested.All(u => u.Host.EndsWith(".kugou.com", StringComparison.Ordinal)));
+            var asked = KugouRequests();
+            bySearch = lyrics.Source == "酷狗音乐" && asked[0].Host == "mobiles.kugou.com"
+                && asked[0].Query.Contains("keyword=" + Uri.EscapeDataString("把回忆拼好给你 张妙格"))
+                && asked.Where(u => u.Host == "krcs.kugou.com").All(u => u.Query.Contains("hash=" + Hash))
+                && lyrics.At(2).Current == "我们之间的回忆";
         }
+        check("KuGou lyrics resolve by hash for KuGou tracks, by search for other players, and IsKugou detects source/id",
+            byHash && bySearch && new MediaTrack { Source = "酷狗音乐" }.IsKugou && new MediaTrack { SongId = "kugou:" + new string('a', 32) }.IsKugou
+            && MediaAppTarget.Plays(new MediaAppOwner(null, MediaAppTarget.ProcessName("kugou"), "kugou"), new MediaAppProcess(1, "KuGou", null, "kugou")));
+    }
+
+    private static async Task OfflineLookup(Action<string, bool> check)
+    {
+        var song = new MediaTrack { Title = "Offline song", Artist = "Nobody", Source = "Spotify", End = TimeSpan.FromMinutes(3) };
+        async Task<Lyrics> Find(Func<Uri, HttpResponseMessage> reply)
+        {
+            using var http = new HttpClient(new Handler(reply));
+            using var service = new LyricsService(http);
+            return await service.FindAsync(song, true, default);
+        }
+        var unreachable = await Find(_ => throw new HttpRequestException("No such host is known.", null, null));
+        var missing = await Find(_ => new HttpResponseMessage(HttpStatusCode.NotFound));
+        var partly = await Find(uri => uri.Host == "lrclib.net" ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]") }
+            : throw new HttpRequestException("No such host is known.", null, null));
+        check("Lyrics marks Offline only when every provider is unreachable, not on 404 or partial reachability",
+            unreachable is { Offline: true, Lines.Count: 0 } && missing is { Offline: false, Lines.Count: 0 } && partly is { Offline: false, Lines.Count: 0 });
     }
 
     private sealed class Handler(Func<Uri, HttpResponseMessage> reply) : HttpMessageHandler
@@ -153,7 +167,6 @@ internal static class KugouTests
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => Task.FromResult(reply(request.RequestUri!));
     }
 
-    // A file of the given length holding only what was written to it, so a 140 MB library costs a few bytes.
     private sealed class SparseStream(long length) : Stream
     {
         private readonly Dictionary<long, byte> _bytes = [];

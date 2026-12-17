@@ -133,7 +133,7 @@ internal static class MusicLyricsPreview
     {
         Canvas.SetLeft(element, x); Canvas.SetTop(element, y); canvas.Children.Add(element);
     }
-    private static void Label(Canvas canvas, Tones tones, string value, double x, double y, double width, bool primary, TextAlignment align, double scale = 1) => Put(canvas, new TextBlock
+    private static void Label(Canvas canvas, Tones tones, string value, double x, double y, double width, bool primary, TextAlignment align, double scale = 1) => Put(canvas, new BrowserLabel
     {
         Text = value, Width = width, FontFamily = UI.PanelFont, FontSize = (primary ? 13 : 11) * scale, TextAlignment = align,
         FontWeight = primary ? FontWeights.SemiBold : FontWeights.Normal, Foreground = UI.Brush(primary ? tones.Primary : tones.Secondary),

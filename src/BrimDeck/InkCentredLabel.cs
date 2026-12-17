@@ -23,7 +23,7 @@ internal sealed class InkCentredLabel : FrameworkElement
     // For a ContentPresenter's ContentTemplateSelector: text content is shown through this label, anything else as usual.
     public static DataTemplateSelector Selector { get; } = new TextSelector();
 
-    private readonly TextBlock _text = new();
+    private readonly TextBlock _text = new BrowserLabel();
     private double _shift, _pad;
     // The button's height in pixels before the label asked for one more, until the next layout shows whether it grew.
     private int? _padFrom;

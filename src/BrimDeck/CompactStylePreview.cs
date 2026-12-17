@@ -68,7 +68,7 @@ internal static class CompactStylePreview
             {
                 // With the clock on, the time sits at the right end and the rings take the rest, as on the real island.
                 var row = new DockPanel { Margin = new Thickness(notch ? 11 : 7, 0, notch ? 11 : 7, 0), VerticalAlignment = VerticalAlignment.Center };
-                var time = new TextBlock { Text = "14:32", FontFamily = UI.PanelFont, FontSize = 5.5, FontWeight = FontWeights.SemiBold, Foreground = UI.Brush(Hex("clock")), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(2, 0, 0, 0) };
+                var time = new BrowserLabel { Text = "14:32", FontFamily = UI.PanelFont, FontSize = 5.5, FontWeight = FontWeights.SemiBold, Foreground = UI.Brush(Hex("clock")), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(2, 0, 0, 0) };
                 DockPanel.SetDock(time, Dock.Right); row.Children.Add(time); row.Children.Add(detail);
                 island.Child = row;
             }
@@ -102,7 +102,7 @@ internal static class CompactStylePreview
             if (rings.Children.Count > 0) arc.Margin = new Thickness(gap, 0, 0, 0);
             rings.Children.Add(arc);
         }
-        var time = new TextBlock { Text = "14:32", FontFamily = UI.PanelFont, FontSize = 12.5, FontWeight = FontWeights.SemiBold, Foreground = UI.Brush(Hex("clock")),
+        var time = new BrowserLabel { Text = "14:32", FontFamily = UI.PanelFont, FontSize = 12.5, FontWeight = FontWeights.SemiBold, Foreground = UI.Brush(Hex("clock")),
             VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(gap, 0, 0, 0) };
         var row = new DockPanel { Margin = new Thickness(inset, 0, inset, 0), VerticalAlignment = VerticalAlignment.Center };
         DockPanel.SetDock(time, Dock.Right); row.Children.Add(time); row.Children.Add(rings);

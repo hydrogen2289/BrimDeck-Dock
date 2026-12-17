@@ -12,7 +12,8 @@ namespace BrimDeck.Native;
 // keyboards and headsets (the ROG Omni receiver's paired devices too), SteelSeries mice, Rapoo's first generation, SteelSeries,
 // HyperX and MCHOSE headsets, Corsair's receivers (CorsairReader), the receivers that send their battery unasked (Attack Shark,
 // DELUX, Inphic ZHEN, Rapoo, AULA G9, the Steam Controller puck, JBL Quantum 910, PULSE 3D, Cloud Flight 2: only listened to,
-// PushEvents), PlayStation controllers, and any device that carries the standard HID battery usages. The protocols themselves
+// PushEvents), PlayStation controllers, Apple's Magic Trackpad, Magic Mouse and Magic Keyboard (on Bluetooth and their cable),
+// and any device that carries the standard HID battery usages. The protocols themselves
 // are in Core (DeviceProtocols.cs); this sends them. Every request only reads: nothing is set on any device (a Logitech
 // receiver's wireless notices aside, HidppEvents).
 // One worker thread at below normal priority does the I/O, so a slow device never holds the panel, while the page or the
@@ -24,7 +25,8 @@ namespace BrimDeck.Native;
 // another, and the Corsair receivers, whose answer takes seconds, are read once a minute (CorsairReader); both hand their
 // readings back to the worker, which lists them at once. A device or a cable plugged in or pulled out has every device read
 // again within a moment, and twice more a few seconds later (a watcher over the HID collections); so do the computer waking
-// and the user coming back (ReadNow). On Bluetooth, only the collections a reader here speaks to are opened (Spoken).
+// and the user coming back (ReadNow). While the user is away (DevicePolling.Away) the brands and the Logitech devices are not
+// asked on the timer. On Bluetooth, only the collections a reader here speaks to are opened (Spoken).
 internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, IReadOnlyList<DeviceBattery>> report) : IDeviceSource
 {
     private static readonly DeviceSource[] Sources = [DeviceSource.Logitech, DeviceSource.Razer, DeviceSource.SteelSeries, DeviceSource.HyperX, DeviceSource.Sony, DeviceSource.Hid];
@@ -36,8 +38,9 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
     private volatile bool _disposed;
     private DeviceWatcher? _arrivals;
     private int _generation;
-    // The worker's own: each collection's attributes by path, and what each Logitech device slot was found to be.
+    // The worker's own: each collection's attributes by path, Bluetooth paths already known to be non-spoken, and what each Logitech device slot was found to be.
     private readonly Dictionary<string, HidInfo> _infos = [];
+    private readonly HashSet<string> _ignoredBluetooth = new(StringComparer.OrdinalIgnoreCase);
     private readonly LogitechReader _logitech = new();
     private readonly Dictionary<string, (DeviceBattery Device, int Missed)> _lastRead = [];
     // Set once a pass over the collections has finished since the start.
@@ -74,14 +77,22 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
         foreach (var source in Sources) report(source, []);
     }
 
-    // The page opened: the worker reads what is due. ReadNow: every device at once (the computer woke, the user came back).
+    // The page opened: the worker reads what is due. ReadNow: every device at once (the computer woke), or every device but the
+    // keyboards and mice not used since they were last asked (the user came back; DeviceUse).
     public void Refresh() { if (_demand == DeviceDemand.Watch) Wake(); }
-    public void ReadNow() { if (_demand == DeviceDemand.Watch) { _forced = true; _corsair?.ReadNow(); Wake(); } }
+    public void ReadNow(bool woke)
+    {
+        if (_demand != DeviceDemand.Watch) return;
+        if (woke) _forced = true; else _returned = true;
+        _corsair?.ReadNow(atOnce: woke);
+        Wake();
+    }
 
     public void Dispose()
     {
         _disposed = true; _demand = DeviceDemand.None;
-        StopArrivals(); StopListeners();
+        StopArrivals();
+        _events?.Dispose(); _pushes?.Dispose(); _corsair?.Dispose();
         Wake();
     }
     private void StopListeners() { _events?.Stop(); _pushes?.Stop(); _corsair?.Stop(); }
@@ -89,11 +100,11 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
     // The worker's event lives as long as the process: set from the UI thread and the watcher's threads, it is never disposed
     // under them.
     private void Wake() => _wake.Set();
-    private const long Never = -1;
+    private const long Never = DeviceAsk.Never;
     // When each kind of reading was last taken (Environment.TickCount64), the worker's own: the Logitech devices, those only
     // asked (every other brand and the standard usages) and those only listened to (the PlayStation controllers).
     private long _logitechAt = Never, _askAt = Never, _listenAt = Never;
-    private volatile bool _arrived, _removed, _forced;
+    private volatile bool _arrived, _removed, _forced, _returned;
     // The worker's own: whether it has made a full pass since it started (_listed waits for the UI thread to take the result).
     private bool _scanned;
     private volatile bool _restart;
@@ -131,7 +142,7 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
             DeviceBattery? device = null;
             if (Hidpp.Connection(report) is { } connection)
             {
-                if (connection.Linked) { linkUp = true; continue; }
+                if (connection.Linked) { linkUp = true; _linked.Add((group, connection.Device)); continue; }
                 device = _logitech.LinkLost(group, connection.Device);
             }
             else if (Hidpp.Event(report) is { } e && _indices.TryGetValue((group, e.Device), out var battery) && battery.Feature == e.Feature)
@@ -191,7 +202,7 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
     internal static DeviceBattery Pushed(HidInfo info, Pushes.Kind kind, BatteryRead state, string? name)
     {
         string key = Key("push", info) + (kind == Pushes.Kind.SteamPuck ? ":" + info.Interface : "");
-        return new DeviceBattery(key, name ?? Pushes.Name(kind, null), Pushes.KindOf(kind), Pushes.Source(kind), state.Percent)
+        return new DeviceBattery(key, name ?? Pushes.Name(kind, null, info.Product), Pushes.KindOf(kind), Pushes.Source(kind), state.Percent)
             { Charging = state.Charging, Accuracy = state.Accuracy, Asleep = state.Asleep, Hardware = Devices.Hardware(info.Vendor, info.Product) };
     }
 
@@ -234,7 +245,7 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
         while (!_disposed)
         {
             try { if (!Pass()) return; }
-            catch { _wake.WaitOne(DevicePolling.Ask); }
+            catch { _wake.WaitOne(DevicePolling.Ask.Interval); }
         }
     }
 
@@ -253,25 +264,33 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
             bool changed = _arrived || _removed; _arrived = _removed = false;
             if (changed || !_scanned) Thread.Sleep(300);
             if (changed) _followUps = FollowUps;
-            if (changed || _forced) _corsair?.ReadNow();
+            if (changed || _forced) _corsair?.ReadNow(atOnce: true);
             bool followUp = !changed && _followUps > 0 && Due(_askAt, FollowUpDelay);
             if (followUp) _followUps--;
             bool forced = _forced; _forced = false;
+            bool returned = _returned; _returned = false;
             bool linkUp = false;
             bool moved = ApplyEvents(ref linkUp) | ApplySide();
-            bool all = changed || followUp || forced || !_scanned;
+            // A read at once (a device came or went, the computer woke, the first pass) reads every device; one for the user
+            // coming back, or on the timer, leaves the devices not used since they were last asked (DeviceUse).
+            bool atOnce = changed || followUp || forced || !_scanned;
+            bool all = atOnce || returned;
             // The user turned a device's reading off or on: the asked devices are gone over at once, so the listeners let go of
             // a device turned off and its entry loses its level now, not at the next interval.
             var off = DeviceReadSwitches.Off;
-            bool switched = !ReferenceEquals(off, _offSeen); _offSeen = off;
-            bool logitech = all || linkUp || Due(_logitechAt, DevicePolling.Logitech);
-            bool ask = all || switched || Due(_askAt, DevicePolling.Ask);
+            bool switched = !ReferenceEquals(off, _offSeen);
+            // A device whose reading was just turned on is read at once, whatever its use.
+            var turnedOn = switched && _offSeen is not null ? _offSeen.Where(hardware => !off.Contains(hardware)).ToHashSet(StringComparer.OrdinalIgnoreCase) : [];
+            _offSeen = off;
+            bool logitech = all || linkUp || DevicePolling.Logitech.Due(_logitechAt);
+            bool ask = all || switched || DevicePolling.Ask.Due(_askAt);
             // Listened to only while a PlayStation controller is there; a new one is found by the next full pass.
             bool listen = all || _current.TryGetValue(DeviceSource.Sony, out var sony) && sony.Count > 0 && Due(_listenAt, DevicePolling.Listen);
             if (logitech || ask || listen)
             {
-                try { Scan(logitech, ask, listen); moved = true; }
+                try { Scan(logitech, ask, listen, atOnce, turnedOn); moved = true; }
                 catch { }
+                if (logitech) _linked.Clear();
                 // A pass counts as done even when it failed, so a failing one is tried again at its next interval, not at once.
                 long now = Environment.TickCount64;
                 if (logitech) _logitechAt = now;
@@ -289,8 +308,8 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
         else
         {
             // _seen and _readAs stay: a device there when the page closed has not arrived anew when it opens again.
-            _infos.Clear(); _logitech.Clear(); _lastRead.Clear(); _slow.Clear(); _current.Clear(); _pending.Clear(); _indices = []; _hardware = new(StringComparer.OrdinalIgnoreCase);
-            _side.Clear(); _sideQueue.Clear(); _silentAt.Clear(); _readGroup.Clear();
+            _infos.Clear(); _ignoredBluetooth.Clear(); _logitech.Clear(); _lastRead.Clear(); _slow.Clear(); _current.Clear(); _pending.Clear(); _indices = []; _hardware = new(StringComparer.OrdinalIgnoreCase);
+            _side.Clear(); _sideQueue.Clear(); _silentAt.Clear(); _readGroup.Clear(); _deviceOf.Clear(); _linked.Clear();
             _listed = false; _scanned = false; _followUps = 0; _logitechAt = _askAt = _listenAt = Never;
             StopListeners();
             // Nothing is wanted: the thread ends rather than wait, and the next Start makes a new one. Started again meanwhile,
@@ -310,14 +329,17 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
     private static readonly TimeSpan FollowUpDelay = TimeSpan.FromSeconds(2);
     private int _followUps;
 
+    // The waits that are no DeviceAsk: the follow-ups after a device came or went (reads made at once, which the rule lets
+    // through) and the PlayStation listening (which sends nothing). The asked kinds are timed by their DeviceAsk (DevicePolling).
     private static bool Due(long at, TimeSpan interval) => at == Never || Environment.TickCount64 - at >= (long)interval.TotalMilliseconds - 50;
     private static long Left(long at, TimeSpan interval) => at == Never ? 0 : (long)interval.TotalMilliseconds - (Environment.TickCount64 - at);
     private TimeSpan NextWait()
     {
         if (_followUps > 0) return FollowUpDelay;
-        long wait = Math.Min(Left(_logitechAt, DevicePolling.Logitech), Left(_askAt, DevicePolling.Ask));
+        // While the user is away an asked kind is a whole interval off (DeviceAsk.Left); input wakes the worker (ReadNow).
+        long wait = Math.Min(DevicePolling.Logitech.Left(_logitechAt), DevicePolling.Ask.Left(_askAt));
         if (_current.TryGetValue(DeviceSource.Sony, out var sony) && sony.Count > 0) wait = Math.Min(wait, Left(_listenAt, DevicePolling.Listen));
-        return TimeSpan.FromMilliseconds(Math.Clamp(wait, 500, (long)DevicePolling.Ask.TotalMilliseconds));
+        return TimeSpan.FromMilliseconds(Math.Clamp(wait, 500, DevicePolling.Ask.Milliseconds));
     }
 
     // Every source's current list, to the UI thread.
@@ -341,32 +363,47 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
     private static readonly DeviceSource[] Asked = [DeviceSource.Razer, DeviceSource.SteelSeries, DeviceSource.HyperX, DeviceSource.Hid];
 
     // One pass over the collections, reading the kinds that are due (Pass) into the current lists; the others keep theirs.
-    private void Scan(bool logitech, bool ask, bool listen)
+    // atOnce: every device is read whatever its use; turnedOn: the ids whose reading was just turned on, read whatever their use
+    // (DeviceUse).
+    private void Scan(bool logitech, bool ask, bool listen, bool atOnce = true, IReadOnlySet<string>? turnedOn = null)
     {
         var found = new Dictionary<DeviceSource, List<DeviceBattery>>();
+        // The physical device the readers are asking now (DeviceUse.Of), noted for each reading they give (_deviceOf).
+        string? reading = null;
         // A device read on two collections is one entry: a reading it answered beats one that found it asleep.
         void Add(DeviceBattery device)
         {
+            if (reading is not null) _deviceOf[device.Key] = reading;
             if (!found.TryGetValue(device.Source, out var list)) found[device.Source] = list = [];
             int same = list.FindIndex(known => known.Key == device.Key);
             if (same < 0) list.Add(device);
             else if (list[same].Asleep && !device.Asleep) list[same] = device;
+            else if (device.Source == DeviceSource.Hid && !device.Asleep && !list[same].Asleep && (device.Percent is null || list[same].Percent is null))
+            {
+                var prior = list[same];
+                var measured = prior.Percent is not null ? prior : device;
+                list[same] = measured with { Charging = prior.Charging || device.Charging };
+            }
         }
         var paths = Hid.Paths();
         // Windows listing no HID collection at all (a machine always has some) is a listing that failed: the last readings stay,
         // and no device counts as gone or come.
         if (paths.Count == 0 && _infos.Count > 0) throw new IOException("No HID collection was listed.");
-        foreach (var gone in _infos.Keys.Except(paths).ToList()) _infos.Remove(gone);
-        var infos = new List<HidInfo>();
+        var present = new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase);
+        if (_infos.Count > 0)
+            foreach (var gone in _infos.Keys.Where(path => !present.Contains(path)).ToList()) _infos.Remove(gone);
+        if (_ignoredBluetooth.Count > 0) _ignoredBluetooth.IntersectWith(present);
+        var infos = new List<HidInfo>(paths.Count);
         foreach (var path in paths)
         {
+            if (_ignoredBluetooth.Contains(path)) continue;
             if (!_infos.TryGetValue(path, out var info))
             {
                 // A Bluetooth collection no reader here speaks to is not opened at all (its level comes from Windows). One that
                 // is has its name and serial read as on USB: the serial keeps two pads of one model apart (a classic Bluetooth
                 // path carries no address).
                 bool bluetooth = Hid.IsBluetooth(path);
-                if (bluetooth && !Spoken(Hid.Ids(path))) continue;
+                if (bluetooth && !Spoken(Hid.Ids(path))) { _ignoredBluetooth.Add(path); continue; }
                 // A collection that could not be opened (its driver still starting) is tried again next time.
                 info = Hid.Query(path, batteries: !bluetooth);
                 if (info is not null) _infos[path] = info;
@@ -374,6 +411,8 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
             if (info is not null) { Sort(info); infos.Add(info); }
         }
         _hardware = infos.Select(info => Devices.Hardware(info.Vendor, info.Product)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var resting = ask ? Resting(infos, atOnce, turnedOn) : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool Rest(HidInfo info) => resting.Count > 0 && DeviceOf(info) is { } device && resting.Contains(device);
         Present(infos);
         _passInfos = infos;
         var claimed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -396,26 +435,43 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
         // A kind not due this pass still claims its collections, so no other reader takes them.
         // A device whose reading the user turned off (DeviceReadSwitches) is sent nothing and listened to by nothing.
         static bool Off(HidInfo info) => DeviceReadSwitches.IsOff(Devices.Hardware(info.Vendor, info.Product));
-        // The HID++ collections: the receivers' and cabled devices' 0xFF00 pair, and the G headsets' one 0xFF43 collection.
-        var hidpp = infos.Where(info => info.Vendor == Hidpp.Vendor && (info.UsagePage == 0xFF00 || Hidpp.HeadsetCollection(info.UsagePage, info.Usage, info.InputLength, info.OutputIds))
+        // The HID++ collections: the receivers' and cabled devices' 0xFF00 pair, and the G headsets' one collection
+        // (Hidpp.HeadsetCollection).
+        var hidpp = infos.Where(info => info.Vendor == Hidpp.Vendor && (info.UsagePage == 0xFF00 || Hidpp.HeadsetCollection(info.Product, info.UsagePage, info.Usage, info.InputLength, info.OutputIds))
             && !Off(info)).ToList();
-        if (logitech) Try(() => _logitech.Read(hidpp, claimed));
+        if (logitech) Try(() => _logitech.Read(hidpp, claimed, atOnce, _linked, turnedOn));
         else foreach (var info in hidpp) claimed.Add(info.Path);
         if (ask)
-            foreach (var group in infos.Where(info => info.Vendor == Razer.Vendor && !Off(info)).GroupBy(info => info.Product))
+            foreach (var group in infos.Where(info => info.Vendor == Razer.Vendor && !Off(info) && !Rest(info)).GroupBy(info => info.Product))
                 // Read with Synapse running as well (VendorSoftware says why).
-                if (Razer.Find(group.Key) is { } model) Try(() => ReadRazer(model, [.. group], claimed));
+                if (Razer.Find(group.Key) is { } model) { reading = DeviceOf(group.First()); Try(() => ReadRazer(model, [.. group], claimed)); }
+                else foreach (var device in group.GroupBy(info => info.Group))
+                    if (Razer.Unlisted(group.Key, device.Select(info => info.ProductName).FirstOrDefault(name => name.Length > 0) ?? ""))
+                    {
+                        reading = DeviceOf(device.First());
+                        Try(() => ReadUnlistedRazer([.. device], claimed));
+                    }
         // The devices (GroupKey) a dongle protocol has read this pass, and those one sent its request to that gave no reading
         // (ListUnread).
         var answered = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var unanswered = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var reportedZeros = new HashSet<string>();
         // One collection asked by its brand's reader. The device each reading came through is kept with its key (_readGroup).
         // A reader that gave none counts as unanswered only if a request went out: Family sends none to a device whose reads
         // are used up, stopped or not this collection's.
         void AskBrand(HidInfo info, Func<IEnumerable<DeviceBattery>> reader)
         {
             _familyCalls = _familyAsks = 0;
-            try { foreach (var device in reader()) { Add(device); _readGroup[device.Key] = info.Group; } }
+            try
+            {
+                foreach (var device in reader())
+                {
+                    var direct = UsbCable(info) is not null;
+                    if (direct && device.Percent == 0) reportedZeros.Add(device.Key);
+                    Add(direct && device.Asleep ? device with { Asleep = false } : device);
+                    _readGroup[device.Key] = info.Group;
+                }
+            }
             catch { }
             if (claimed.Contains(info.Path)) answered.Add(info.Group);
             else if (_familyCalls == 0 || _familyAsks > 0) unanswered.Add(info.Group);
@@ -430,7 +486,8 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
         }
         // The ROG Omni receivers, each read as a whole (its pairing table, then its paired devices).
         foreach (var receiver in infos.Where(info => info.Vendor == Asus.Vendor && info.Product == Asus.OmniReceiver && !info.Bluetooth && !Off(info)).GroupBy(info => info.Group))
-            if (ask) Try(() => ReadOmni([.. receiver], claimed)); else foreach (var each in receiver) claimed.Add(each.Path);
+            if (ask && !Rest(receiver.First())) { reading = DeviceOf(receiver.First()); Try(() => ReadOmni([.. receiver], claimed)); }
+            else foreach (var each in receiver) claimed.Add(each.Path);
         foreach (var info in infos.OrderBy(info => info.Vendor == Dongles.WlmouseVendor && info.UsagePage == 0xFFFF && info.Usage != 0 ? 1 : 0))
         {
             if (claimed.Contains(info.Path) || Off(info)) continue;
@@ -439,8 +496,20 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
                 if (listen) Try(() => ReadPlayStation(info, claimed)); else claimed.Add(info.Path);
                 continue;
             }
-            if (!ask) continue;
-            if (Headsets.Find(info.Vendor, info.Product) is { } headset) { if (Matches(info, Headsets.Channel(headset))) Try(() => ReadHeadset(headset, info, claimed, infos)); continue; }
+            if (!ask || Rest(info)) continue;
+            reading = DeviceOf(info);
+            // Apple's Magic devices: their battery input report fetched on the one collection that declares it, once a device.
+            if (AppleMagic.Find(info.Vendor, info.Product) is { } apple)
+            {
+                if (AppleMagic.Collection(info.Vendor, info.Product, info.InputIds, info.InputLength) && !answered.Contains(info.Group))
+                    Try(() => ReadApple(apple, info, claimed, answered));
+                continue;
+            }
+            if (Headsets.Find(info.Vendor, info.Product) is { } headset)
+            {
+                if (Headsets.Reads(headset, info.Interface, info.UsagePage, info.Usage)) Try(() => ReadHeadset(headset, info, claimed, infos));
+                continue;
+            }
             // AJAZZ shares Inphic's vendor ids: it does not stand aside for Inphic's software. A receiver whose mouse has answered on
             // one collection is not asked again on its others (G-Wolves' receiver has more than one that would take the request).
             if (info.Dongle is { } dongle)
@@ -453,9 +522,24 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
                 && !(brand.Family.StandAsideFor.Count > 0 && (familyAside ??= Running()).Overlaps(brand.Family.StandAsideFor)))
                 AskBrand(info, () => ReadBrand(info, claimed, brand.Family, brand.Ways));
         }
+        reading = null;
         // Every pass, so a device turned off is never carried over with its last level by a pass of another kind.
         ListOff(found);
-        HashSet<string> silent = ask ? ListUnread(infos, claimed, unanswered, found) : [];
+        // A device left alone this pass shows as it did: its missed readings and its silence stand as they were (they are not
+        // counted again until it is asked), and a silent one still turns asleep once silent for SilentAsleepMs.
+        var restingKeys = new HashSet<string>();
+        if (resting.Count > 0)
+        {
+            long restAt = Environment.TickCount64;
+            foreach (var source in Asked)
+                if (_current.TryGetValue(source, out var shown))
+                    foreach (var device in shown.ToList())
+                    {
+                        if (!_deviceOf.TryGetValue(device.Key, out var of) || !resting.Contains(of) || device.Hardware is { } off && DeviceReadSwitches.IsOff(off)) continue;
+                        restingKeys.Add(device.Key);
+                        Add(_silentAt.TryGetValue(device.Key, out var since) && restAt - since >= SilentAsleepMs ? device with { Charging = false, Asleep = true } : device);
+                    }
+        }
         // The receivers that send their battery unasked are listened to all the time (PushEvents), and Corsair's receivers are
         // read on a thread of their own (CorsairReader): this pass only hands them their collections, and lists the readings
         // they have given, while their collections are there.
@@ -484,13 +568,24 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
         // So are power devices (a UPS on the Power Device or Battery System page, 0x84 and 0x85), which are not wireless
         // devices and often count their charge in capacity units rather than percent.
         long now = Environment.TickCount64;
-        foreach (var info in infos.Where(info => ask && info.FeatureBatteries.Count > 0 && !claimed.Contains(info.Path) && !info.Bluetooth && info.UsagePage is not (0x84 or 0x85)
+        foreach (var info in infos.Where(info => ask && info.HasStandardBattery && !Off(info) && !claimed.Contains(info.Path) && !Rest(info)
             && (!_slow.TryGetValue(info.Path, out var until) || now >= until)))
         {
-            try { foreach (var device in ReadUsage(info)) Add(device); }
+            reading = DeviceOf(info);
+            try
+            {
+                if (ReadUsage(info) is { } device)
+                {
+                    if (device.Percent == 0) reportedZeros.Add(device.Key);
+                    Add(device);
+                }
+            }
             catch (TimeoutException) { _slow[info.Path] = now + 10 * 60_000; }
             catch { }
         }
+        reading = null;
+        // A standard report may supply the level even when the vendor's interface has no battery command.
+        HashSet<string> silent = ask ? ListUnread(infos, claimed, unanswered, found) : [];
         // A mouse on its cable is not listed a second time through its receiver, which finds it asleep (Dongles.AjazzShadowed,
         // Dongles.Shadowed).
         void DropShadowed()
@@ -516,7 +611,8 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
             if (!found.TryGetValue(source, out var list)) continue;
             for (int i = list.Count - 1; i >= 0; i--)
             {
-                if (list[i] is { Percent: 0, Charging: false } placeholder)
+                if (restingKeys.Contains(list[i].Key)) continue;
+                if (list[i] is { Percent: 0, Charging: false } placeholder && !reportedZeros.Contains(placeholder.Key))
                     list[i] = _lastRead.TryGetValue(placeholder.Key, out var last) && last.Device.Percent > 0
                         ? last.Device with { Charging = false, Asleep = true } : placeholder with { Percent = null, Asleep = true };
                 else if (list[i] is { Percent: null, Asleep: true } asleep)
@@ -536,14 +632,22 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
         foreach (var list in found.Values)
             foreach (var device in list)
             {
+                if (restingKeys.Contains(device.Key)) continue;
                 _lastRead[device.Key] = (device, 0);
                 if (device is { Hardware: { } hardware, Percent: not null }) _readAs[hardware] = device;
             }
-        foreach (var key in seen) _silentAt.Remove(key);
+        foreach (var key in seen) if (!restingKeys.Contains(key)) _silentAt.Remove(key);
         long passAt = Environment.TickCount64;
         foreach (var (key, (device, missed)) in _lastRead.ToList())
         {
             if (!read.Contains(device.Source) || seen.Contains(key)) continue;
+            // The unread listing listed it as "hid:" and a brand's reader now reads it under its own key: the entry it had goes
+            // now, not a pass later, so the page never shows one device twice while a device wakes.
+            if (device.Hardware is { } listedAs && _readAs.TryGetValue(listedAs, out var readAgain) && seen.Contains(readAgain.Key) && SameDeviceIdentity(key, readAgain.Key))
+            {
+                _lastRead.Remove(key); _silentAt.Remove(key); _readGroup.Remove(key);
+                continue;
+            }
             bool kept = device.Percent is not null && silent.Contains(key);
             if (!Present(key) || missed >= 1 && !kept) { _lastRead.Remove(key); _silentAt.Remove(key); _readGroup.Remove(key); continue; }
             if (kept) _silentAt.TryAdd(key, passAt); else _silentAt.Remove(key);
@@ -556,6 +660,44 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
         if (DeviceReadSwitches.Off.Count > 0)
             foreach (var (source, list) in _current)
                 if (!read.Contains(source)) list.RemoveAll(device => device.Hardware is { } hardware && DeviceReadSwitches.IsOff(hardware) && !(source == DeviceSource.Hid && _offKeys.Contains(device.Key)));
+    }
+
+    // The physical device each reading came through (DeviceUse.Of), by its key; the worker's own.
+    private readonly Dictionary<string, string> _deviceOf = new(StringComparer.Ordinal);
+    private static string? DeviceOf(HidInfo info) => DeviceUse.Of(info.Path);
+    // The physical devices to leave alone this pass: read before, and not used since they were last asked (DeviceUse.Due). Every
+    // device read through one is asked together, so any use of it counts. A read at once (atOnce, or its reading just turned on)
+    // leaves none, and counts as their asking. Only devices whose every reading is of a kind with a use (a mouse, a keyboard, a
+    // game controller, a headset), one with a level among them: a device that never answered is asked as before.
+    private HashSet<string> Resting(List<HidInfo> infos, bool atOnce, IReadOnlySet<string>? turnedOn)
+    {
+        var resting = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var through = new Dictionary<string, (bool Read, bool Other)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (device, _) in _lastRead.Values)
+        {
+            if (!Asked.Contains(device.Source) || !_deviceOf.TryGetValue(device.Key, out var of)) continue;
+            var (read, other) = through.GetValueOrDefault(of);
+            if (DeviceUses.Of(device.Kind) is null) other = true; else if (device.Percent is not null) read = true;
+            through[of] = (read, other);
+        }
+        foreach (var group in infos.GroupBy(DeviceOf))
+        {
+            if (group.Key is not { } device || !through.TryGetValue(device, out var known) || !known.Read || known.Other) continue;
+            var hardware = group.Select(info => Devices.Hardware(info.Vendor, info.Product)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (hardware.Any(DeviceReadSwitches.IsOff)) continue;
+            if (atOnce || turnedOn is { Count: > 0 } && hardware.Overlaps(turnedOn)) DeviceUse.Asked(device, InputFrom.Any, "hid");
+            else if (!DeviceUse.Due(device, InputFrom.Any, "hid")) resting.Add(device);
+        }
+        return resting;
+    }
+    // The Logitech devices whose link came up since the last Logitech pass (HidppEvents), read at once; the worker's own.
+    private readonly HashSet<(string Group, byte Index)> _linked = [];
+    // A key without its reader prefix: an unread "hid:" key and a brand's key name the same device this way.
+    // Compare all of it; two receivers of one model share the last part but are separate devices.
+    private static bool SameDeviceIdentity(string a, string b)
+    {
+        int ai = a.IndexOf(':'), bi = b.IndexOf(':');
+        return ai >= 0 && bi >= 0 && a.AsSpan(ai + 1).Equals(b.AsSpan(bi + 1), StringComparison.OrdinalIgnoreCase);
     }
 
     // The keys listed this pass as turned off (ListOff).
@@ -590,15 +732,15 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
     // entry per device (GroupKey), under its own name. unanswered: the devices (GroupKey) a reader sent its request to this pass
     // that gave no reading. Returns the keys of the levels read through those since the page opened: Scan keeps each of them
     // rather than have its device listed here without one.
-    private HashSet<string> ListUnread(List<HidInfo> infos, HashSet<string> claimed, HashSet<string> unanswered, Dictionary<DeviceSource, List<DeviceBattery>> found)
+    internal HashSet<string> ListUnread(List<HidInfo> infos, HashSet<string> claimed, HashSet<string> unanswered, Dictionary<DeviceSource, List<DeviceBattery>> found)
     {
         var silent = new HashSet<string>();
         var read = found.Values.SelectMany(list => list).Select(device => device.Hardware).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var groups = infos.Where(info => !info.Bluetooth && (info.Dongle is not null || info.Brand is not null)).GroupBy(info => info.Group)
+        var groups = infos.Where(info => !info.Bluetooth && (info.Dongle is not null || info.Brand is not null || info.HasStandardBattery || UsbCable(info) is not null)).GroupBy(info => info.Group)
             .Where(group => !group.Any(info => claimed.Contains(info.Path))).ToList();
         // First the silent ones with a level read through them: their hardware counts as listed, so no other device of the same
         // vendor and product (a second receiver of the kind) is listed under the key that level stands under.
-        foreach (var group in groups.Where(group => unanswered.Contains(group.Key)))
+        foreach (var group in groups.Where(group => unanswered.Contains(group.Key) && UsbCable(group.First()) is null))
         {
             var kept = _lastRead.Where(last => last.Value.Device.Percent is not null && _readGroup.TryGetValue(last.Key, out var through)
                 && string.Equals(through, group.Key, StringComparison.OrdinalIgnoreCase)).Select(last => last.Key).ToList();
@@ -609,28 +751,56 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
         }
         foreach (var group in groups)
         {
-            var info = group.First();
+            var info = group.FirstOrDefault(each => !string.IsNullOrWhiteSpace(each.ProductName)) ?? group.First();
+            var cable = UsbCable(info);
             string hardware = Devices.Hardware(info.Vendor, info.Product);
             // A reading of the device from the last pass is carried through this one (Scan) rather than replaced.
-            if (read.Contains(hardware) || _lastRead.Values.Any(last => last.Missed == 0 && last.Device.Percent is not null && last.Device.Hardware == hardware)) continue;
+            if (read.Contains(hardware) || cable is null && _lastRead.Values.Any(last => last.Missed == 0 && last.Device.Percent is not null && last.Device.Hardware == hardware)) continue;
             // Under the key, name and kind it was read under, this run or an earlier one (DeviceReadSwitches.Remembered), so it
             // stays the device the user knows, with its place and choices, while it gives no reading.
             DeviceBattery? before = _readAs.TryGetValue(hardware, out var known) ? known : null;
             var remembered = before is null ? DeviceReadSwitches.Remembered(hardware) : null;
             string key = before?.Key ?? remembered?.Key ?? Key("hid", info);
-            var kind = before?.Kind ?? remembered?.Kind ?? (info.Vendor == Dongles.MchoseVendor ? Dongles.MchoseKind(info.Product, info.ProductName)
+            var kind = before?.Kind ?? remembered?.Kind ?? cable?.Kind ?? (info.Vendor == Dongles.MchoseVendor ? Dongles.MchoseKind(info.Product, info.ProductName)
                 : Devices.Named(info.ProductName) ?? group.Select(each => each.Brand?.Family.Kind(Shape(each))).FirstOrDefault(each => each is not null)) ?? DeviceKind.Other;
-            string name = before?.Name ?? remembered?.Name ?? NameOf(info, hardware);
+            string name = before?.Name ?? remembered?.Name ?? cable?.Model ?? NameOf(info, cable is null ? hardware : Devices.KindName(kind) + " (" + hardware + ")");
             if (!found.TryGetValue(DeviceSource.Hid, out var list)) found[DeviceSource.Hid] = list = [];
             list.Add(new DeviceBattery(key, name, kind, DeviceSource.Hid, null) { Hardware = hardware });
             read.Add(hardware);
         }
+        // The MK870 in #397 has no collection that a battery reader claims. FL's driver lists its
+        // yzw_k210 on the keyboard collection itself. This descriptor is shared with other keyboards,
+        // so list the USB product name and send no vendor command. A real reading above takes priority.
+        var listedKeyboards = new HashSet<string>();
+        foreach (var info in infos.Where(info => !info.Bluetooth && info is
+            { Vendor: 0x05AC, Product: 0x024F, UsagePage: 1, Usage: 6, FeatureLength: 65 }))
+        {
+            string hardware = Devices.Hardware(info.Vendor, info.Product);
+            string key = Key("hid", info);
+            if (read.Contains(hardware) || claimed.Contains(info.Path) || !listedKeyboards.Add(key)) continue;
+            if (!found.TryGetValue(DeviceSource.Hid, out var list)) found[DeviceSource.Hid] = list = [];
+            string name = NameOf(info, Devices.KindName(DeviceKind.Keyboard) + " (" + hardware + ")");
+            list.Add(new DeviceBattery(key, name, DeviceKind.Keyboard, DeviceSource.Hid, null) { Hardware = hardware });
+        }
         return silent;
     }
+
+    // These USB IDs identify the peripheral itself even if the firmware exposes no battery interface.
+    // FL's V2 driver assigns 3151:4015 to many keyboards. Use the product string for its model.
+    private static (DeviceKind Kind, string? Model)? UsbCable(HidInfo info) => (info.Vendor, info.Product) switch
+    {
+        (0x3151, 0x4015) => (DeviceKind.Keyboard, null),
+        (0x0BDA, KeychronMice.L7MixCable) => (DeviceKind.Mouse, KeychronMice.L7MixName),
+        (AulaMice.Sc380Vendor, 0x0136) => (DeviceKind.Mouse, "AULA SC380 Pro"),
+        (0x391D, var product) when KeychronMice.VgnCables.TryGetValue(product, out var model) => (DeviceKind.Mouse, model),
+        (AtkHeadsets.Vendor, var product) when AtkHeadsets.CableName(product) is { } model => (DeviceKind.Headphones, model),
+        (NvidiaShield.Vendor, NvidiaShield.Product2015) => (DeviceKind.Controller, "NVIDIA SHIELD Controller"),
+        _ => null,
+    };
     // How long a device behind a receiver that is still here may be silent before its kept level reads asleep (Scan): two
     // intervals of asking, so the third pass in a row without an answer, however many passes a device plugged in or pulled
     // out adds in between.
-    private static readonly long SilentAsleepMs = 2 * (long)DevicePolling.Ask.TotalMilliseconds - 1000;
+    private static readonly long SilentAsleepMs = 2 * DevicePolling.Ask.Milliseconds - 1000;
     // The worker's own: when each kept level's device was first found silent, and the device (GroupKey) each key was last
     // read through by its brand's reader.
     private readonly Dictionary<string, long> _silentAt = [];
@@ -651,15 +821,11 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
         : KeyOwner(key);
 
     // Whether a reader here speaks to a vendor and product over Bluetooth (from the path, before it is opened): PlayStation
-    // controllers, the headsets and Razer's models. Logitech's Bluetooth collections carry HID++ on a page the receiver reader
+    // controllers, the headsets, Razer's models and Apple's Magic devices. Logitech's Bluetooth collections carry HID++ on a page the receiver reader
     // does not use, and the 2.4 GHz brands are read on their dongles only, so neither is opened over the air.
     internal static bool Spoken((int Vendor, int Product) ids) => ids.Vendor == PlayStation.Vendor
-        || ids.Vendor == Razer.Vendor && Razer.Find(ids.Product) is not null || Headsets.Find(ids.Vendor, ids.Product) is not null;
-
-    // Headsets.Channel: an interface, a usage page, or (VendorPages) any vendor-defined page.
-    private static bool Matches(HidInfo info, (int Interface, int UsagePage) channel)
-        => (channel.Interface < 0 || info.Interface == channel.Interface)
-        && (channel.UsagePage == Headsets.VendorPages ? info.UsagePage >= 0xFF00 : channel.UsagePage < 0 || info.UsagePage == channel.UsagePage);
+        || ids.Vendor == Razer.Vendor && Razer.Find(ids.Product) is not null || Headsets.Find(ids.Vendor, ids.Product) is not null
+        || AppleMagic.Find(ids.Vendor, ids.Product) is not null;
 
     // A stable key for a device on a collection: its vendor and product, and its serial where it has one, else its Bluetooth
     // address where the path carries one (LE). Not the path, which names the USB port: a receiver moved to another port is the same
@@ -668,12 +834,17 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
         => $"{prefix}:{info.Vendor:X4}:{info.Product:X4}" + (info.Serial.Length > 0 ? ":" + info.Serial : AddressOf(info) is { } address ? ":" + address : "");
     // Every collection of one device has the same (HidInfo.Group caches it).
     internal static string GroupKey(string path) => Hid.Group(path);
-    private static string NameOf(HidInfo info, string fallback) => info.ProductName.Length > 0 ? info.ProductName : fallback;
+    private static string NameOf(HidInfo info, string fallback) => string.IsNullOrWhiteSpace(info.ProductName) ? fallback : info.ProductName;
     private static string? AddressOf(HidInfo info) => info.Bluetooth ? Devices.AddressIn(info.Path) : null;
 
-    // ----- Razer (razer-battery-report's flow: the battery, then charging where the model reports it) -----
+    // ----- Razer (razer-battery-report's flow: the battery, then charging) -----
 
     private IEnumerable<DeviceBattery> ReadRazer(Razer.Model model, List<HidInfo> collections, HashSet<string> claimed)
+    {
+        if (Razer.IsViperV4(model.Product)) return ReadViperV4(model, collections, claimed);
+        return ReadRazerModel(model, collections, claimed);
+    }
+    private static IEnumerable<DeviceBattery> ReadRazerModel(Razer.Model model, List<HidInfo> collections, HashSet<string> claimed)
     {
         // On the model's interface: the mouse's (or keyboard's) own collection first, then the vendor one; the first that answers.
         int usage = model.Kind == DeviceKind.Keyboard ? 0x06 : 0x02;
@@ -691,7 +862,7 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
             {
                 var battery = RazerQuery(device, model, Razer.Battery);
                 if (battery is null) continue;
-                bool charging = model.Charging && RazerQuery(device, model, Razer.ChargingState) is { } state && state != 0;
+                bool charging = !Razer.NoCharging.Contains(model.Product) && RazerQuery(device, model, Razer.ChargingState) is { } state && state != 0;
                 foreach (var each in collections) claimed.Add(each.Path);
                 yield return new DeviceBattery(Key("razer", info), model.Name, model.Kind, DeviceSource.Razer, Razer.Percent(battery.Value))
                 { Charging = charging, Hardware = Devices.Hardware(info.Vendor, info.Product), Address = AddressOf(info) };
@@ -717,10 +888,122 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
         return null;
     }
 
+    // The Viper V4 Pro (Razer.ViperV4Collection): the request set once on its one collection, the reply got back after the
+    // model's wait and then at most twice more; after a level, the charging question the same way.
+    private static IEnumerable<DeviceBattery> ReadViperV4(Razer.Model model, List<HidInfo> collections, HashSet<string> claimed)
+    {
+        foreach (var info in collections.Where(info => Razer.ViperV4Collection(info.Interface, info.UsagePage, info.Usage, info.FeatureLength, info.FeatureIds)))
+        {
+            HidDevice device;
+            try { device = new HidDevice(info, readWrite: false); }
+            catch { continue; }
+            using (device)
+            {
+                int? percent = ViperV4Ask(device, model, Razer.Battery, Razer.ViperV4Level);
+                if (percent is null) continue;
+                bool charging = ViperV4Ask(device, model, Razer.ChargingState, reply => Razer.ViperV4Charging(reply) is { } state ? (int?)(state ? 1 : 0) : null) == 1;
+                foreach (var each in collections) claimed.Add(each.Path);
+                return [new DeviceBattery(Key("razer", info), model.Name, model.Kind, DeviceSource.Razer, percent)
+                    { Charging = charging, Hardware = Devices.Hardware(info.Vendor, info.Product), Address = AddressOf(info) }];
+            }
+        }
+        return [];
+    }
+
+    private static int? ViperV4Ask(HidDevice device, Razer.Model model, (byte Class, byte Id, byte Size) command, Func<byte[], int?> parse)
+    {
+        var request = new byte[Razer.ReportLength + 1];
+        Razer.Request(model.Transaction, command).CopyTo(request, 1);
+        if (!device.SetFeature(request)) return null;
+        for (int get = 0; get < Razer.ViperV4Gets; get++)
+        {
+            Thread.Sleep(get == 0 ? Math.Max(1, model.WaitMicroseconds / 1000) : Razer.ViperV4GapMs);
+            if (device.GetFeature(0, Razer.ReportLength + 1) is { } reply && parse(reply) is { } value) return value;
+        }
+        return null;
+    }
+
+    // A Razer device not in the catalog whose name says it has a battery (Razer.Unlisted): each transaction id in turn
+    // (Razer.UnlistedTransactions), on each collection that takes the 90-byte feature report (Razer.UnlistedOrder), through
+    // Family, so only the transaction id and collection that answered are asked from then on, and a device that never answers is
+    // left alone after Family's tries. A collection that refuses the report is not sent the other transaction ids.
+    private static IEnumerable<DeviceBattery> ReadUnlistedRazer(List<HidInfo> collections, HashSet<string> claimed)
+    {
+        var ways = Razer.UnlistedTransactions.ToDictionary(Razer.UnlistedWay);
+        foreach (var info in collections.Where(info => info.FeatureLength >= Razer.ReportLength + 1 && info.FeatureIds.Contains(0))
+            .OrderBy(info => Razer.UnlistedOrder(info.UsagePage, info.Interface)))
+        {
+            bool refused = false;
+            // A receiver may answer 0x04 (no device behind it) to a transaction id its device does not take: only the kept read's
+            // 0x04 is the device asleep, so a first try never keeps the wrong id.
+            string? kept = DeviceReadStore.Book.Entry(Devices.Hardware(info.Vendor, info.Product))?.Way;
+            (BatteryRead Read, string? Model)? Ask(string way)
+            {
+                if (refused) return null;
+                using var device = new HidDevice(info, readWrite: false);
+                return UnlistedQuery(device, ways[way], out refused) is { } read && (!read.Asleep || way == kept) ? (read, null) : null;
+            }
+            if (Family(info, [.. ways.Keys], Ask) is not { } found) continue;
+            foreach (var each in collections) claimed.Add(each.Path);
+            return [new DeviceBattery(Key("razer", info), NameOf(info, "Razer"), Devices.Named(info.ProductName) ?? DeviceKind.Other, DeviceSource.Razer, found.Read.Percent)
+                { Charging = found.Read.Charging, Asleep = found.Read.Asleep, Hardware = Devices.Hardware(info.Vendor, info.Product), Address = AddressOf(info) }];
+        }
+        return [];
+    }
+
+    // One transaction id's battery request, then after a level its charging question: status 0x04 (the device behind the
+    // receiver not answering) is the device asleep; a refused report sets refused.
+    private static BatteryRead? UnlistedQuery(HidDevice device, byte transaction, out bool refused)
+    {
+        refused = false;
+        var status = UnlistedAsk(device, transaction, Razer.Battery, out byte raw);
+        if (status is null) { refused = true; return null; }
+        if (status == Razer.NoResponse) return new BatteryRead(null, Asleep: true);
+        if (status != Razer.Success) return null;
+        bool charging = UnlistedAsk(device, transaction, Razer.ChargingState, out byte state) == Razer.Success && state != 0;
+        return new BatteryRead(Razer.Percent(raw), charging);
+    }
+    // One question as myfinder-device-battery's razer.py asks it (AGPL; facts only): set, got back 60 ms later and again every
+    // 80 ms while the device is busy (0x01) or the reply is a success for another command (another program asking the same
+    // collection), for up to a second; set once more after four replies to another command. The reply's status, Success with
+    // the value; Busy when no answer came in the time; null when the report was refused.
+    private static byte? UnlistedAsk(HidDevice device, byte transaction, (byte Class, byte Id, byte Size) command, out byte value)
+    {
+        value = 0;
+        var request = new byte[Razer.ReportLength + 1];
+        Razer.Request(transaction, command).CopyTo(request, 1);
+        if (!device.SetFeature(request)) return null;
+        int sends = 1, other = 0;
+        long deadline = Environment.TickCount64 + 1000;
+        Thread.Sleep(60);
+        while (true)
+        {
+            var reply = device.GetFeature(0, Math.Max(device.FeatureLength, Razer.ReportLength + 1));
+            if (reply is null || reply.Length < Razer.ReportLength + 1) return null;
+            var data = reply[1..(Razer.ReportLength + 1)];
+            if (Razer.Reply(data, command) is { Status: Razer.Success } answer) { value = answer.Value; return Razer.Success; }
+            bool another = data[0] == Razer.Success;
+            if (data[0] != Razer.Busy && !another) return data[0];
+            if (Environment.TickCount64 >= deadline) return Razer.Busy;
+            if (another && ++other % 4 == 0 && sends < 3)
+            {
+                if (!device.SetFeature(request)) return null;
+                sends++;
+            }
+            Thread.Sleep(80);
+        }
+    }
+
     // ----- Headsets on their own dongles -----
+
+    // Headsets.AsksOne: the collection of each device (its group) that answered last, which alone is asked while it is there.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> HeadsetAnswered = new(StringComparer.OrdinalIgnoreCase);
 
     private static IEnumerable<DeviceBattery> ReadHeadset(Headsets.Kind kind, HidInfo info, HashSet<string> claimed, List<HidInfo> infos)
     {
+        bool one = Headsets.AsksOne(kind);
+        if (one && HeadsetAnswered.TryGetValue(info.Group, out var answeredPath) && answeredPath != info.Path
+            && infos.Any(other => string.Equals(other.Path, answeredPath, StringComparison.OrdinalIgnoreCase))) return [];
         using var device = new HidDevice(info) { StripZero = true };
         // Where the reply can come on another collection of the interface, those are read as well (Headsets.ReadsSiblings).
         var listeners = new List<HidDevice> { device };
@@ -740,12 +1023,18 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
                 && Hid.Transact<object>(listeners, () => Send(ask), r => Headsets.Connected(kind, r) is { } connected ? connected : null, wait) is false) return [];
             var reading = Hid.Transact<object>(listeners, () => Send(Headsets.Request(kind)), r => Headsets.Battery(kind, r) is { } read ? read : null, wait);
             if (reading is not BatteryRead battery) return [];
+            if (one)
+            {
+                HeadsetAnswered[info.Group] = info.Path;
+                foreach (var other in infos.Where(other => other.Path != info.Path && other.Group == info.Group && Headsets.Reads(kind, other.Interface, other.UsagePage, other.Usage)))
+                    claimed.Add(other.Path);
+            }
             bool charging = battery.Charging;
             if (Headsets.ChargingRequest(kind) is { } second)
                 charging |= Hid.Transact<object>(listeners, () => Send(second), r => Headsets.Charging(kind, r) is { } state ? state : null, wait) is true;
             claimed.Add(info.Path);
             return [new DeviceBattery(Key("headset", info), NameOf(info, Headsets.Name(kind)), DeviceKind.Headphones, Headsets.Source(kind), battery.Percent)
-                { Charging = charging, Accuracy = battery.Accuracy, Hardware = Devices.Hardware(info.Vendor, info.Product), Address = AddressOf(info) }];
+                { Charging = charging, Accuracy = battery.Accuracy, Asleep = battery.Asleep, Hardware = Devices.Hardware(info.Vendor, info.Product), Address = AddressOf(info) }];
         }
         finally { foreach (var other in listeners.Skip(1)) other.Dispose(); }
     }
@@ -769,6 +1058,37 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
         return [new DeviceBattery(Key("ps", info), NameOf(info, "PlayStation Controller"), DeviceKind.Controller, DeviceSource.Sony, null)
             { Hardware = Devices.Hardware(info.Vendor, info.Product), Address = AddressOf(info) }];
     }
+
+    // ----- Apple's Magic Trackpad, Magic Mouse and Magic Keyboard (AppleMagic) -----
+
+    // Input report 0x90 fetched (HidD_GetInputReport's request, a GET_REPORT: it only reads), on the collection opened without
+    // access, as Windows keeps a mouse's or keyboard's to itself. A request that times out (a device asleep on Bluetooth)
+    // leaves the collection alone for AppleQuietMs; a device that gave no reading is left to the Bluetooth listing, which shows
+    // it without a level. Over Bluetooth the entry carries the device's address, so it is the one Bluetooth lists.
+    private IEnumerable<DeviceBattery> ReadApple(AppleMagic.Model model, HidInfo info, HashSet<string> claimed, HashSet<string> answered)
+    {
+        claimed.Add(info.Path);
+        long now = Environment.TickCount64;
+        if (_slow.TryGetValue(info.Path, out var until) && now < until) return [];
+        byte[]? report;
+        using (var device = new HidDevice(info, readWrite: false))
+        {
+            try { report = device.GetInput(AppleMagic.BatteryReport, Math.Max(info.InputLength, 3), timeoutMs: 800); }
+            catch (TimeoutException) { _slow[info.Path] = now + AppleQuietMs; return []; }
+        }
+        if (report is null || AppleMagic.Battery(report) is not { } battery) return [];
+        answered.Add(info.Group);
+        string? address = AddressOf(info);
+        if (address is null && info.Bluetooth)
+        {
+            if (!_parentAddresses.TryGetValue(info.Path, out address)) _parentAddresses[info.Path] = address = Hid.ParentAddress(info.Path);
+        }
+        return [new DeviceBattery(Key("apple", info), NameOf(info, model.Name), model.Kind, DeviceSource.Hid, battery.Percent)
+            { Charging = battery.Charging, Hardware = Devices.Hardware(info.Vendor, info.Product), Address = address }];
+    }
+    private const long AppleQuietMs = 2 * 60_000;
+    // The worker's own: each classic Bluetooth collection's address, from the device tree (Hid.ParentAddress).
+    private readonly Dictionary<string, string?> _parentAddresses = new(StringComparer.OrdinalIgnoreCase);
 
     // ----- The 2.4 GHz brands -----
 
@@ -810,10 +1130,11 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
     private static DeviceBattery Mouse(string prefix, HidInfo info, string fallback, BatteryRead battery, DeviceKind kind = DeviceKind.Mouse, string? preferredName = null)
         => new(Key(prefix, info), preferredName is { Length: > 0 } ? preferredName : NameOf(info, fallback),
             Devices.Named(info.ProductName) is { } named and not DeviceKind.Other ? named : kind, DeviceSource.Hid, battery.Percent)
-        { Charging = battery.Charging, Accuracy = battery.Accuracy, Asleep = battery.Asleep, Hardware = Devices.Hardware(info.Vendor, info.Product) };
+        { Charging = battery.Charging, Accuracy = battery.Accuracy, Asleep = battery.Asleep, Hardware = Devices.Hardware(info.Vendor, info.Product), Parts = battery.Parts ?? [] };
 
     private static IEnumerable<DeviceBattery> BitMouse(HidInfo info, HashSet<string> claimed)
     {
+        if (info.Vendor == Dongles.AtkVendor && info.Product == Dongles.AtkNano) return AtkNano(info, claimed);
         using var device = new HidDevice(info);
         // The mouse behind a receiver first; a mouse on its cable answers for itself.
         foreach (byte target in new byte[] { 1, 0 })
@@ -825,6 +1146,18 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
             return [Mouse("atk", info, "ATK / VXE", battery with { Charging = charging })];
         }
         return [];
+    }
+    // The NANO receiver (Dongles.AtkNanoBattery): only where the collection declares one input report, the mouse behind it
+    // asked once, then its charging.
+    private static IEnumerable<DeviceBattery> AtkNano(HidInfo info, HashSet<string> claimed)
+    {
+        if (Dongles.AtkNanoInput(info.InputLength, info.InputIds) is not { } input) return [];
+        using var device = new HidDevice(info);
+        if (Hid.Transact<object>([device], () => device.Write(Dongles.BitMouseRequest(0x07, 1)), r => Dongles.AtkNanoBattery(r, input) is { } b ? b : null, 1000)
+            is not BatteryRead battery) return [];
+        bool charging = Hid.Transact<object>([device], () => device.Write(Dongles.BitMouseRequest(0x0F, 1)), r => Dongles.AtkNanoCharging(r, input) is { } c ? c : null, 1000) is true;
+        claimed.Add(info.Path);
+        return [Mouse("atk", info, "ATK / VXE", battery with { Charging = charging })];
     }
 
     // The receivers Dongles.Find sends the Compx frame to (the ATK A9 Ultra). atkctl sends it as feature report 8, set then get,
@@ -854,8 +1187,8 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
     {
         using var device = new HidDevice(info);
         bool atk = info.Vendor == Dongles.AtkVendor;
-        Func<byte[], BatteryRead?> parse = atk && info.Product != 0x1012 ? Dongles.AtkKeyboardBattery : Dongles.VgnBattery;
-        var read = Hid.Transact<object>([device], () => device.Write(Dongles.VgnRequest()), r => parse(r) is { } b ? b : null, 500);
+        Func<byte[], BatteryRead?> parse = !atk ? Dongles.VgnBattery : info.Product == 0x1012 ? Dongles.EvisionKeyboardBattery : Dongles.AtkKeyboardBattery;
+        var read = Hid.Transact<object>([device], () => device.Write(Dongles.VgnRequest()), r => parse(r) is { } b ? b : null, atk ? 500 : Dongles.VgnWaitMs);
         if (read is not BatteryRead battery) return [];
         claimed.Add(info.Path);
         return [Mouse(atk ? "atkkb" : "vgn", info, atk ? "ATK" : "VGN", battery, DeviceKind.Keyboard, atk ? Dongles.AtkKeyboard(info.Product) : null)];
@@ -892,7 +1225,7 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
                 if (left <= 0 || Hid.ReadAny([device], (int)left, out var report) is null || report is null) break;
                 heard = true;
                 if (Dongles.AulaModel(report) is { } model) AulaNames[info.Path] = model;
-                battery = Dongles.AulaBattery(report);
+                battery = Dongles.AulaBattery(report, AulaNames.TryGetValue(info.Path, out var named) ? named : null);
             }
         }
         if (heard) AulaQuiet.TryRemove(info.Path, out _); else AulaQuiet.TryAdd(info.Path, Environment.TickCount64);
@@ -918,14 +1251,15 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
         : Feature(info, claimed, "vaxee", "VAXEE", Dongles.VaxeeRequest(info.FeatureLength), 120, Dongles.VaxeeBattery);
 
     // Inphic IN9 and Machenike's mice on the same ids: the battery query alone (Dongles.InphicRequest), as Machenike's app sends it.
+    // A new sequence number for each request, as the official apps count it up (Dongles.InphicExchange).
+    private static int _inphicSequence;
     private static IEnumerable<DeviceBattery> Inphic(HidInfo info, HashSet<string> claimed)
     {
         using var device = new HidDevice(info);
-        if (!device.SetFeature(Dongles.InphicRequest(0x20, 1))) return [];
-        Thread.Sleep(10);
-        if (device.GetFeature(0x0C, 33) is not { } reply || Dongles.InphicBattery(reply) is not { } battery) return [];
+        if (Dongles.InphicExchange(sequence => device.SetFeature(Dongles.InphicRequest(0x20, sequence)), () => device.GetFeature(0x0C, 33), Thread.Sleep,
+            () => (byte)(Interlocked.Increment(ref _inphicSequence) % 255 + 1)) is not { } found) return [];
         claimed.Add(info.Path);
-        return [Mouse("inphic", info, "Inphic", battery)];
+        return [Mouse("inphic", info, "Inphic", found.Read, preferredName: Dongles.InphicModel(found.Reply))];
     }
 
     // ----- Brands read by whichever of their reads a device answers (DeviceReadBook) -----
@@ -1062,7 +1396,8 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
         var onAsleep = ways.Where(way => way.ProbeOnAsleep).Select(way => way.Name).ToHashSet();
         if (Family(info, [.. byName.Keys], name => Run(info, byName[name]) is { } read ? (read, null) : null, onAsleep) is not { } found) return [];
         claimed.Add(info.Path);
-        return [Mouse(family.Prefix, info, family.Brand, found.Read, family.WayKind(found.Way) ?? family.Kind(shape) ?? DeviceKind.Other, family.DisplayName(shape))];
+        return [Mouse(family.Prefix, info, family.Brand, found.Read, family.WayKind(found.Way) ?? family.Kind(shape) ?? DeviceKind.Other,
+            found.Read.Model ?? family.DisplayName(shape))];
     }
 
     // One read as its family declares it (BrandWay): its frames before, its gate, the request and the answer, its charging
@@ -1155,6 +1490,23 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
                 catch (Exception error) when (error is System.ComponentModel.Win32Exception or TimeoutException or IOException) { }
                 read = BrandWay.WithCharging(level, state);
             }
+            // The model behind the collection (BrandWay.Identify): asked once the level came, kept for the run, put on every
+            // reading after.
+            if (way.Identify is { Length: > 0 } identify && way.Identity is { } identity && way.Transport is not (WayTransport.Listen or WayTransport.Converse)
+                && read is { } got)
+            {
+                var known = Identities.GetValueOrDefault(info.Path);
+                if (known.Name is null && known.Tries < BrandWay.IdentifyTries && got.Percent is not null)
+                {
+                    string? name = null;
+                    // An answer that names no model ("") is kept too: it is not asked again.
+                    try { name = Ask(identify, r => identity(r) is { } n ? new Named(n) : (Named?)null)?.Name; }
+                    catch (Exception error) when (error is System.ComponentModel.Win32Exception or TimeoutException or IOException) { }
+                    known = (name, known.Tries + 1);
+                    Identities[info.Path] = known;
+                }
+                if (known.Name is { Length: > 0 } model) read = got with { Model = model };
+            }
             return read;
         }
         finally
@@ -1162,6 +1514,10 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
             foreach (var frame in way.After) try { Send(frame); } catch (Exception error) when (error is System.ComponentModel.Win32Exception or TimeoutException or IOException) { }
         }
     }
+
+    // The models BrandWay.Identify found, by collection path, and how many times it was asked there (this run).
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string? Name, int Tries)> Identities = new(StringComparer.OrdinalIgnoreCase);
+    private readonly record struct Named(string Name);
 
     // A collection as a Converse read talks to it.
     private sealed class Exchange(string key, HidDevice device) : IHidExchange
@@ -1191,6 +1547,11 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
         return [Mouse(prefix, info, "MCHOSE", found.Read, kind, found.Model)];
     }
 
+    // The Qhw command's sequence number, one more on every request (the first 0), as myfinder-device-battery's
+    // mchose_qhw_keyboard.py counts it (AGPL; facts only).
+    private static int _qhwSequence = -1;
+    private static Func<(byte[] Request, Func<byte[], BatteryRead?> Parse)> Fixed(byte[] request, Func<byte[], BatteryRead?> parse) => () => (request, parse);
+
     // One of MCHOSE's reads on one collection; null when it was not answered.
     private static (BatteryRead Read, string? Model)? MchoseAsk(HidInfo info, Dongles.MchoseRead read)
     {
@@ -1201,27 +1562,46 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
             case Dongles.MchoseRead.Gmouse:
             {
                 using var device = new HidDevice(info) { StripZero = true };
+                // The G3 V2's receiver: asked whether its mouse is online first (Dongles.G3V2Online).
+                if (info.Product == Dongles.MchoseG3V2)
+                {
+                    // No answer to it is no reason to stop: the battery read itself is measured on the G3 V2 (vigil-watt).
+                    var state = Hid.Transact<object>([device], () => device.Write(Dongles.G3V2OnlineRequest()), r => Dongles.G3V2Online(r) is { } s ? s : null, 550) as int?;
+                    if (state == 1) return (new(null, Asleep: true), null);
+                    if (state is not (null or 0 or 2)) return null;
+                }
                 return Hid.Transact<object>([device], () => device.Write(Dongles.GmouseRequest()), r => Dongles.GmouseBattery(r) is { } b ? b : null, 800) is BatteryRead battery
                     ? (battery, null) : null;
             }
             default:
             {
                 // Status, Audio, the keyboards' configuration read and the Qhw command: twice, 400 ms each (HaloBattery's budget);
-                // the BY keyboards' 13 4A read once, for 1500 ms (the time mchose-battery-tray gives it); the 0x4D frame three
-                // times, 30 ms apart. The configuration read is on reports without an id, so the id is dropped from its answers.
-                var (request, parse, attempts, timeout) = read switch
+                // the BY keyboards' 13 4A read once, for 1500 ms (the time mchose-battery-tray gives it); the 0x4D frame once, for
+                // 1500 ms. The configuration read is on reports without an id, so the id is dropped from its answers. The Qhw
+                // command carries a new sequence number on every request.
+                Func<byte[], BatteryRead?> status = Dongles.MchoseStatusHeadsets.Contains(info.Product) ? Dongles.MchoseHeadsetStatus : Dongles.MchoseStatus;
+                var (next, attempts, timeout) = read switch
                 {
-                    Dongles.MchoseRead.Status => (Dongles.MchoseStatusRequest(), (Func<byte[], BatteryRead?>)Dongles.MchoseStatus, 2, 400),
-                    Dongles.MchoseRead.Audio => (Dongles.MchoseAudioRequest(), Dongles.MchoseAudio, 2, 400),
-                    Dongles.MchoseRead.Config => (Dongles.MchoseConfigRequest(), Dongles.MchoseConfig, 2, 400),
-                    Dongles.MchoseRead.Qhw => (Dongles.MchoseQhwRequest(), Dongles.MchoseQhw, 2, 400),
-                    Dongles.MchoseRead.By => (Dongles.MchoseKeyboardRequest(), Dongles.MchoseKeyboardBattery, 1, 1500),
-                    _ => (Dongles.MchoseRequest(), Dongles.MchoseBattery, 3, 400)
+                    Dongles.MchoseRead.Status => (Fixed(Dongles.MchoseStatusRequest(), status), 2, 400),
+                    Dongles.MchoseRead.Audio => (Fixed(Dongles.MchoseAudioRequest(), Dongles.MchoseAudio), 2, 400),
+                    Dongles.MchoseRead.Config => (Fixed(Dongles.MchoseConfigRequest(), Dongles.MchoseConfig), 2, 400),
+                    Dongles.MchoseRead.Qhw => ((Func<(byte[], Func<byte[], BatteryRead?>)>)(() =>
+                    {
+                        byte sequence = (byte)Interlocked.Increment(ref _qhwSequence);
+                        return (Dongles.MchoseQhwRequest(sequence), r => Dongles.MchoseQhw(r, sequence));
+                    }), 2, 400),
+                    // 3837:201B is the G87 V2 1K by M HUB's device table, so its model is known.
+                    Dongles.MchoseRead.By => (Fixed(Dongles.MchoseKeyboardRequest(), r => Dongles.MchoseKeyboardBattery(r, modelKnown: true)), 1, 1500),
+                    // Asked once and waited on for 1.5 s: the receiver answers about a second later (measured upstream, as
+                    // myfinder-device-battery's upstream-protocols.md gives it; AGPL, facts only), and asking again would flush
+                    // that answer before it came.
+                    _ => (Fixed(Dongles.MchoseRequest(), Dongles.MchoseBattery), 1, 1500)
                 };
-                using var device = new HidDevice(info) { StripZero = read == Dongles.MchoseRead.Config };
+                using var device = new HidDevice(info) { StripZero = read is Dongles.MchoseRead.Config };
                 for (int attempt = 0; attempt < attempts; attempt++)
                 {
                     if (attempt > 0) Thread.Sleep(30);
+                    var (request, parse) = next();
                     if (Hid.Transact<object>([device], () => device.Write(request), r => parse(r) is { } b ? b : null, timeout) is BatteryRead battery) return (battery, null);
                 }
                 return null;
@@ -1238,14 +1618,14 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
         {
             if (Dongles.AjazzParseInfo(r) is { } infoReply) return infoReply;
             // A passive 0xC0 while waiting: only take it when the mouse is online and the battery byte is valid.
-            if (Dongles.AjazzParseStatus(r) is { Online: true, Percent: { } percent })
-                return new Dongles.AjazzInfo(percent, Charging: false, Connected: true, DeviceId: "");
+            if (Dongles.AjazzParseStatus(r) is { Online: true, Percent: { } percent } status)
+                return new Dongles.AjazzInfo(percent, status.Charging, Connected: true, DeviceId: "");
             return null;
         }, 1500);
         bool cable = info.Vendor == Dongles.AjazzWiredVendor && Dongles.IsAjazzWired(info.Product);
         if (reading is not Dongles.AjazzInfo parsed || Dongles.AjazzBattery(parsed, cable) is not { } battery) return [];
         claimed.Add(info.Path);
-        string name = parsed.DeviceId.Length > 0 ? parsed.DeviceId : NameOf(info, "AJAZZ");
+        string name = Dongles.AjazzModel(parsed.DeviceId) ?? (parsed.DeviceId.Length > 0 ? parsed.DeviceId : NameOf(info, "AJAZZ"));
         return [Mouse("ajazz", info, "AJAZZ", battery, preferredName: name)];
     }
 
@@ -1254,7 +1634,7 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
     private static IEnumerable<DeviceBattery> CompxFramed(HidInfo info, HashSet<string> claimed)
     {
         using var device = new HidDevice(info);
-        var read = Hid.Transact<object>([device], () => device.Write(Dongles.CompxRequest(0x04)), r => Dongles.CompxFrame(r) is { } b ? b : null, 600);
+        var read = Hid.Transact<object>([device], () => device.Write(Dongles.CompxRequest(0x04)), r => Dongles.CompxFrame(r, info.Vendor == Dongles.PulsarVendor) is { } b ? b : null, 600);
         if (read is not BatteryRead battery) return [];
         claimed.Add(info.Path);
         // An ATK mouse listed from ATK HUB was read with BitMouse on its 0xFF05 collection before (key "atk:"); it keeps that key
@@ -1289,17 +1669,24 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
     }
 
     // The 0x83 exchange (Dongles.F83): the request set once, the reply got back until it comes (HaloBattery's 34 ms, then up to
-    // fifteen reads 50 ms apart; WLmouse's web driver waits 100 ms and re-sends on 0xA2). A collection that refuses the request is not the one.
+    // fifteen reads 50 ms apart; WLmouse's web driver waits 100 ms and re-sends on 0xA2; LAMZU's Aurora web driver waits 100 ms
+    // and re-sends up to 5 times on any non-0xA1 reply). A collection that refuses the request is not the one.
     private static IEnumerable<DeviceBattery> F83(HidInfo info, HashSet<string> claimed)
     {
         if (Dongles.F83Find(info.Vendor, info.Product) is not { } model) return [];
-        using var device = new HidDevice(info);
+        bool wlmouse = Dongles.IsWlmouseF83(model), lamzu = Dongles.IsLamzuF83(model);
+        HidDevice Open()
+        {
+            if (wlmouse) return new HidDevice(info);
+            try { return new HidDevice(info); }
+            catch (System.ComponentModel.Win32Exception) { return new HidDevice(info, readWrite: false); }
+        }
+        using var device = Open();
         var request = Dongles.F83Request(model);
-        bool wlmouse = Dongles.IsWlmouseF83(model);
         BatteryRead? read = null;
         if (device.SetFeature(request))
         {
-            Thread.Sleep(wlmouse ? 100 : 34);
+            Thread.Sleep(wlmouse || lamzu ? 100 : 34);
             int resends = 0;
             for (int attempt = 0; attempt < 15 && read is null; attempt++)
             {
@@ -1311,6 +1698,12 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
                 {
                     device.SetFeature(request);
                     Thread.Sleep(80);
+                    resends++;
+                }
+                else if (read is null && lamzu && resends < 5 && reply.Length > 1 && reply[0] != 0xA1 && reply[1] != 0xA1)
+                {
+                    device.SetFeature(request);
+                    Thread.Sleep(60);
                     resends++;
                 }
             }
@@ -1333,9 +1726,34 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
     }
 
     private static IEnumerable<DeviceBattery> Nordic(HidInfo info, HashSet<string> claimed)
-        => Feature(info, claimed, "nordic", "Ninjutso Sora V2", Dongles.NordicRequest(32), 90, Dongles.NordicBattery);
+    {
+        if (Dongles.NinjutsoLegacy(info.Product, info.ProductName, info.Usage, info.FeatureLength, info.FeatureSizes)) return NinjutsoLegacy(info, claimed);
+        bool cable = Dongles.IsNordicCable(info.Product);
+        bool sprime = Dongles.IsSprime(info.Product);
+        return Feature(info, claimed, sprime ? "sprime" : "nordic", sprime ? "Sprime PM1" : "Ninjutso Sora V2",
+            Dongles.NordicRequest(32), 90, reply => Dongles.NordicBattery(reply, cable));
+    }
+    // The Sora V2's legacy settings read (Dongles.NinjutsoLegacy): the profile from report 5, asked a second time only when a
+    // well-formed reply names none, then that profile's settings from report 4. A failed request is not repeated.
+    private static IEnumerable<DeviceBattery> NinjutsoLegacy(HidInfo info, HashSet<string> claimed)
+    {
+        using var device = new HidDevice(info);
+        int? profile = null;
+        for (int attempt = 0; attempt < 2 && profile is not (>= 1 and <= 255); attempt++)
+        {
+            if (!device.SetFeature(Dongles.NinjutsoProfileRequest())) return [];
+            Thread.Sleep(15);
+            profile = device.GetFeature(0x05, Dongles.NinjutsoProfileLength) is { } reply ? Dongles.NinjutsoProfile(reply) : null;
+            if (profile is null) return [];
+        }
+        if (profile is not (>= 1 and <= 255) || !device.SetFeature(Dongles.NinjutsoSettingsRequest((byte)profile))) return [];
+        Thread.Sleep(90);
+        if (device.GetFeature(0x04, Dongles.NinjutsoSettingsLength) is not { } settings || Dongles.NinjutsoSettingsBattery(settings) is not { } battery) return [];
+        claimed.Add(info.Path);
+        return [Mouse("nordic", info, Dongles.NinjutsoLegacyName, battery)];
+    }
     private static IEnumerable<DeviceBattery> Lingbao(HidInfo info, HashSet<string> claimed)
-        => Feature(info, claimed, "lingbao", "LINGBAO M5PRO Max", Dongles.LingbaoRequest(), 50, Dongles.LingbaoBattery);
+        => Feature(info, claimed, "lingbao", Dongles.LingbaoFallbackName, Dongles.LingbaoRequest(), 50, Dongles.LingbaoBattery);
 
     // ATK's N9 Pro and N9 Ultra: read on the serial port of the device whose consumer collection this is (AtkHeadsets.Serial*),
     // through Family so a read that goes wrong is never sent again. Nothing is sent to the HID collection.
@@ -1377,6 +1795,7 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
     // (an awake mouse's answer comes in about one exchange in two), and stands only when none gives a level.
     private static (BatteryRead Read, int Model)? RealtekAsk(HidInfo info)
     {
+        if (info.Vendor == Dongles.MchoseVendor && info.Product == Dongles.MchoseA5V2Receiver) return A5V2Ask(info);
         using var device = new HidDevice(info);
         (BatteryRead Read, int Model)? asleep = null;
         foreach (bool longReport in new[] { false, true })
@@ -1387,7 +1806,7 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
             {
                 if (!device.SetFeature(request)) break;
                 Thread.Sleep(120);
-                if (device.GetFeature(request[0], Math.Max(request.Length, device.FeatureLength)) is not { } reply || Dongles.MchoseRealtekBattery(reply) is not { } answer) continue;
+                if (device.GetFeature(request[0], Math.Max(request.Length, device.FeatureLength)) is not { } reply || Dongles.MchoseRealtekBattery(reply, info.Vendor) is not { } answer) continue;
                 if (!answer.Read.Asleep) return answer;
                 asleep = answer;
             }
@@ -1395,32 +1814,82 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
         return asleep;
     }
 
-    // The MCHOSE keyboards on 41E4:2001 (Dongles.MchoseKeyboardRequest): the command written, the answer read off the input
-    // reports, given the 1.5 seconds mchose-battery-tray waits for it. Named by the receiver (a G87 and a K87 share it).
+    // The A5 V2 Ultra's receiver 3837:100C (Dongles.MchoseA5V2*): report 0x11 set, 90 ms, got back, up to 20 rounds within
+    // 2 s; a reading as soon as two answers in a row decode the same, else the last answer when the rounds or the time run
+    // out. A round whose get fails or whose answer is none starts the pair afresh; a set that is refused ends the read.
+    private static (BatteryRead Read, int Model)? A5V2Ask(HidInfo info)
+    {
+        if (Dongles.MchoseA5V2Request(info.FeatureLength) is not { } request) return null;
+        using var device = new HidDevice(info);
+        long deadline = Environment.TickCount64 + Dongles.MchoseA5V2BudgetMs;
+        byte[]? previous = null, last = null;
+        for (int round = 0; round < Dongles.MchoseA5V2Rounds; round++)
+        {
+            if (Environment.TickCount64 >= deadline || !device.SetFeature(request)) break;
+            if (deadline - Environment.TickCount64 < Dongles.MchoseA5V2WaitMs) break;
+            Thread.Sleep(Dongles.MchoseA5V2WaitMs);
+            byte[]? reply = null;
+            try { reply = device.GetFeature(0x11, request.Length); }
+            catch (Exception error) when (error is System.ComponentModel.Win32Exception or TimeoutException or IOException) { }
+            if (reply is null || Dongles.MchoseA5V2Payload(reply) is not { } payload) { previous = null; continue; }
+            if (previous is not null && payload.AsSpan().SequenceEqual(previous)) return Dongles.MchoseA5V2Battery(payload);
+            previous = last = payload;
+        }
+        return last is null ? null : Dongles.MchoseA5V2Battery(last);
+    }
+
+    // The MCHOSE keyboards on 41E4:2001 and 41E4:2004 (Dongles.MchoseKeyboardRequest): the command written, the answer read off the input
+    // reports, given the 1.5 seconds mchose-battery-tray waits for it. Before that, the identity request 13 05 that the
+    // 3554:FA09 receivers take (Dongles.AulaIdentity), waited on for 500 ms: M HUB names the keyboard behind 41E4:2001 the same
+    // way (myfinder-device-battery's upstream-protocols.md, AGPL; facts only). An answer is kept for 30 minutes (another
+    // keyboard may be paired to the receiver since); an unanswered request is asked again after a minute, then twice as long
+    // each time up to 30 minutes, as myfinder-device-battery backs off. An MCHOSE keyboard it names is shown by that name, its
+    // charging read as M HUB reads it; any other by the receiver's own name, the high nibble of its flags charging.
+    private sealed record KeyboardIdentity(string? Model, bool Answered, long Next, long Wait);
+    private const long IdentityKeptMs = 30 * 60_000, IdentityFirstWaitMs = 60_000;
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, KeyboardIdentity> MchoseKeyboardModels = new(StringComparer.OrdinalIgnoreCase);
     private static IEnumerable<DeviceBattery> MchoseKeyboard(HidInfo info, HashSet<string> claimed)
     {
         using var device = new HidDevice(info);
-        var read = Hid.Transact<object>([device], () => device.Write(Dongles.MchoseKeyboardRequest()), r => Dongles.MchoseKeyboardBattery(r) is { } b ? b : null, 1500);
+        long now = Environment.TickCount64;
+        MchoseKeyboardModels.TryGetValue(info.Path, out var identity);
+        if (identity is null || now >= identity.Next)
+        {
+            if (Hid.Transact<object>([device], () => device.Write(Dongles.AulaRequest(0x05)), r => Dongles.AulaIdentity(r) is { } named ? named : null, 500)
+                is ValueTuple<string?, bool> answer)
+                identity = new(answer.Item1, true, now + IdentityKeptMs, IdentityFirstWaitMs);
+            else
+            {
+                long wait = identity is { Answered: false } ? identity.Wait : IdentityFirstWaitMs;
+                identity = new(identity?.Model, identity?.Answered ?? false, now + wait, Math.Min(wait * 2, IdentityKeptMs));
+            }
+            MchoseKeyboardModels[info.Path] = identity;
+        }
+        string? model = identity.Model;
+        var read = Hid.Transact<object>([device], () => device.Write(Dongles.MchoseKeyboardRequest()),
+            r => Dongles.MchoseKeyboardBattery(r, Dongles.IsMchoseModel(model)) is { } b ? b : null, 1500);
         if (read is not BatteryRead battery) return [];
         claimed.Add(info.Path);
-        return [Mouse("mchose", info, "MCHOSE", battery, DeviceKind.Keyboard)];
+        return [Mouse("mchose", info, "MCHOSE", battery, DeviceKind.Keyboard, model)];
     }
 
     private static IEnumerable<DeviceBattery> Gmouse(HidInfo info, HashSet<string> claimed)
     {
-        // The VGN N87's collection on the same receiver (report 0xF0, Dongles.N87Request).
+        // The 2255 receiver can answer for a VGN keyboard, an AJAZZ mouse or a MCHOSE G7.
         if (info.OutputIds.Contains(0xF0) && Dongles.N87Ids.Contains((info.Vendor, info.Product)))
         {
-            using var keyboard = new HidDevice(info);
-            var answer = Hid.Transact<object>([keyboard], () => keyboard.Write(Dongles.N87Request()), r => Dongles.N87Battery(r) is { } b ? b : null, 600);
-            if (answer is not BatteryRead level) return [];
+            var ways = AjazzDevices.GmouseWays(Shape(info)).ToDictionary(way => way.Name);
+            if (Family(info, [.. ways.Keys], name => Run(info, ways[name]) is { } read ? (read, null) : null) is not { } found) return [];
             claimed.Add(info.Path);
-            return [Mouse("vgn", info, "VGN N87", level, DeviceKind.Keyboard)];
+            if (found.Way == AjazzDevices.N87Way.Name) return [Mouse("vgn", info, "VGN N87", found.Read, DeviceKind.Keyboard)];
+            if (found.Way == AjazzDevices.G7Way.Name) return [Mouse("mchose", info, "MCHOSE", found.Read)];
+            return [Mouse("ajazz", info, "AJAZZ", found.Read)];
         }
         using var device = new HidDevice(info) { StripZero = true };
         var read = Hid.Transact<object>([device], () => device.Write(Dongles.GmouseRequest()), r => Dongles.GmouseBattery(r) is { } b ? b : null, 800);
         if (read is not BatteryRead battery) return [];
         claimed.Add(info.Path);
+        if (Dongles.IsAjazzGmouse(info.Vendor, info.Product)) return [Mouse("ajazz", info, "AJAZZ", battery)];
         return [Mouse("mchose", info, "MCHOSE", battery)];
     }
 
@@ -1495,7 +1964,7 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
                 using var device = new HidDevice(info);
                 if (AskAsus(device, model) is not { } battery) continue;
                 found.Add(new DeviceBattery(Key("asus", info) + $":{model.Product:X4}", model.Name, Asus.Kind(model), DeviceSource.Hid, battery.Percent)
-                    { Charging = battery.Charging, Accuracy = battery.Accuracy, Hardware = Devices.Hardware(info.Vendor, info.Product) });
+                    { Charging = battery.Charging, Accuracy = battery.Accuracy, Asleep = battery.Asleep, Hardware = Devices.Hardware(info.Vendor, info.Product) });
             }
             catch (Exception error) when (error is System.ComponentModel.Win32Exception or TimeoutException or IOException) { }
         }
@@ -1552,7 +2021,7 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
             if (reply is not null && Dongles.RapooGen1Status(reply) == true && Dongles.RapooGen1Battery(reply) is { } battery)
             {
                 claimed.Add(info.Path);
-                return [Mouse("rapoo", info, "Rapoo Mouse", battery)];
+                return [Mouse("rapoo", info, "Rapoo Mouse", battery, preferredName: Pushes.RapooMice.GetValueOrDefault(info.Product))];
             }
         }
         return [];
@@ -1570,20 +2039,42 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
 
     // ----- The standard battery usages -----
 
-    private static IEnumerable<DeviceBattery> ReadUsage(HidInfo info)
+    private static DeviceBattery? ReadUsage(HidInfo info)
     {
         using var device = new HidDevice(info, readWrite: false);
-        foreach (var battery in info.FeatureBatteries)
+        return StandardBattery(info, field => Hid.BatteryValue(device, field, info));
+    }
+
+    internal static DeviceBattery? StandardBattery(HidInfo info, Func<HidBatteryField, int?> read)
+    {
+        BatteryReportType? timedOut = null;
+        int? percent = null;
+        bool? charging = null;
+        foreach (var battery in info.BatteryFields)
         {
-            if (Hid.FeatureValue(device, battery, info.FeatureLength) is not { } value || HidBattery.Percent(value, battery.Min, battery.Max) is not { } percent) continue;
-            var kind = (info.UsagePage, info.Usage) switch
+            if (battery.Type == timedOut || (battery.Charging ? charging.HasValue : percent.HasValue)) continue;
+            int? raw;
+            try { raw = read(battery); }
+            catch (TimeoutException) { timedOut = battery.Type; continue; }
+            if (raw is not { } value) continue;
+            if (battery.Charging)
             {
-                (0x01, 0x06) => DeviceKind.Keyboard, (0x01, 0x02) => DeviceKind.Mouse, (0x01, 0x04 or 0x05) => DeviceKind.Controller, (0x0D, _) => DeviceKind.Pen, _ => DeviceKind.Other
-            };
-            return [new DeviceBattery(Key("hid", info), NameOf(info, Devices.KindName(kind)), Devices.Named(info.ProductName) ?? kind, DeviceSource.Hid, percent)
-                { Hardware = Devices.Hardware(info.Vendor, info.Product), Address = AddressOf(info) }];
+                if (value is 0 or 1) charging = value == 1;
+            }
+            else percent = HidBattery.Percent(value, battery.Min, battery.Max);
         }
-        return [];
+        if (percent is null && charging != true)
+        {
+            if (timedOut is not null) throw new TimeoutException();
+            return null;
+        }
+        var cable = UsbCable(info);
+        var kind = cable?.Kind ?? Devices.Named(info.ProductName) ?? (info.UsagePage, info.Usage) switch
+        {
+            (0x01, 0x06) => DeviceKind.Keyboard, (0x01, 0x02) => DeviceKind.Mouse, (0x01, 0x04 or 0x05) => DeviceKind.Controller, (0x0D, _) => DeviceKind.Pen, _ => DeviceKind.Other
+        };
+        return new DeviceBattery(Key("hid", info), cable?.Model ?? NameOf(info, Devices.KindName(kind)), kind, DeviceSource.Hid, percent)
+            { Charging = charging == true, Hardware = Devices.Hardware(info.Vendor, info.Product), Address = AddressOf(info) };
     }
 
     // ----- Logitech HID++ (device-battery-viewer's LogitechHidpp, ported) -----
@@ -1593,34 +2084,41 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
     // reading costs one request.
     private sealed class LogitechReader
     {
-        private const int TimeoutMs = 400, PingTimeoutMs = 1500;
-        // Legacy: a HID++ 1.0 device, read through its registers.
+        // Legacy: a HID++ 1.0 device, read through its registers. Empty: the receiver said nothing is paired in the slot
+        // (Hidpp.PingError.Empty); only the key and last reading of the device that was there are kept.
         // Hardware: the receiver's or cable's vendor and product, which the read switch stops (DeviceReadSwitches).
-        private sealed class Slot { public string Key = "", Name = "", Hardware = ""; public bool Legacy; public DeviceKind Kind = DeviceKind.Other; public readonly Dictionary<int, byte> Features = []; public byte[]? Capabilities; public DeviceBattery? Last; public long LastAt; }
+        // Asleep: its last ping went unanswered or its link was lost, so a pass that leaves it alone (DeviceUse) shows it asleep.
+        private sealed class Slot { public string Key = "", Name = "", Hardware = ""; public bool Legacy, Empty, Asleep; public DeviceKind Kind = DeviceKind.Other; public readonly Dictionary<int, byte> Features = []; public DeviceBattery? Last; public long LastAt; }
         // A device that sleeps between readings (a mouse left alone) keeps its last level this long, as asleep and not charging: a
         // device that charges on its cable is powered and answers, so a reading taken while it charged (a mouse just unplugged,
         // which sleeps at once) does not say it still does.
         private const long Asleep = 10 * 60_000;
         private static DeviceBattery? Remembered(Slot? slot) => slot?.Last is { } last && Environment.TickCount64 - slot.LastAt < Asleep ? last with { Charging = false, Asleep = true } : null;
         private readonly Dictionary<string, Slot> _known = [];
-        public void Clear() => _known.Clear();
+        // The slots whose last ping went unanswered (asleep), pinged with the short wait until they answer (Hidpp.PingTimeout).
+        private readonly HashSet<string> _silent = [];
+        public void Clear() { _known.Clear(); _silent.Clear(); }
         // The receiver (its collections' group) a device was last read through, by the device's key.
         public string? Receiver(string key) => _known.FirstOrDefault(pair => pair.Value.Key == key).Key is { } slot ? slot[..slot.LastIndexOf('|')] : null;
 
         // The receivers and cabled devices the last Read went through, for the event listener (HidppEvents).
         public List<HidppEvents.Group> Groups { get; } = [];
 
-        public IEnumerable<DeviceBattery> Read(List<HidInfo> collections, HashSet<string> claimed)
+        // atOnce: every device is asked whatever its use, as is one whose link just came up (linked) or whose reading was just turned
+        // on (turnedOn); otherwise a device read before is asked only once it has been used since it was last asked (DeviceUse).
+        // Alone on its receiver, any use of the receiver counts; beside devices of other kinds, only its own kind's (DeviceUses.Among):
+        // a mouse's pointer input, a keyboard's keys.
+        public IEnumerable<DeviceBattery> Read(List<HidInfo> collections, HashSet<string> claimed, bool atOnce = true, IReadOnlySet<(string Group, byte Index)>? linked = null, IReadOnlySet<string>? turnedOn = null)
         {
             var found = new List<DeviceBattery>();
             var shorts = collections.Where(info => info.UsagePage == 0xFF00 && info.Usage == 0x0001).GroupBy(info => info.Group).ToDictionary(g => g.Key, g => g.First());
             Groups.Clear();
             // A headset's one collection is its long one (Hidpp.HeadsetCollection); it has no short one.
-            foreach (var longInfo in collections.Where(info => info.UsagePage == 0xFF00 ? info.Usage == 0x0002 : Hidpp.HeadsetCollection(info.UsagePage, info.Usage, info.InputLength, info.OutputIds)))
+            foreach (var longInfo in collections.Where(info => info.UsagePage == 0xFF00 ? info.Usage == 0x0002 : Hidpp.HeadsetCollection(info.Product, info.UsagePage, info.Usage, info.InputLength, info.OutputIds)))
             {
                 string group = longInfo.Group;
                 shorts.TryGetValue(group, out var shortInfo);
-                // A G headset's dongle (its 0xFF43 collection) is its headset's alone, whatever its name says: only slot 0xFF.
+                // A G headset's dongle (its one HID++ collection) is its headset's alone, whatever its name says: only slot 0xFF.
                 bool receiver = longInfo.UsagePage == 0xFF00 && Hidpp.IsReceiver(longInfo.Product, longInfo.ProductName);
                 Groups.Add(new HidppEvents.Group(group, longInfo, shortInfo, receiver));
                 Channel channel;
@@ -1629,11 +2127,14 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
                 using (channel)
                 {
                     claimed.Add(longInfo.Path); if (shortInfo is not null) claimed.Add(shortInfo.Path);
+                    var use = new Use(DeviceUse.Of(longInfo.Path), [.. _known.Where(pair => pair.Key.StartsWith(group + "|", StringComparison.Ordinal) && !pair.Value.Empty).Select(pair => pair.Value.Kind)]);
+                    bool switchedOn = turnedOn is { Count: > 0 } && turnedOn.Contains(Devices.Hardware(longInfo.Vendor, longInfo.Product));
                     foreach (var index in Hidpp.Indices(receiver))
                     {
                         DeviceBattery? device;
+                        bool now = atOnce || switchedOn || linked is { Count: > 0 } && linked.Contains((group, index));
                         // A failed write or read (the receiver pulled out half way) costs this slot its reading, not the others'.
-                        try { device = ReadOne(channel, group, index, longInfo); }
+                        try { device = ReadOne(channel, group, index, longInfo, now, use); }
                         catch (Exception error) when (error is System.ComponentModel.Win32Exception or IOException or InvalidOperationException) { device = Remembered(_known.GetValueOrDefault(group + "|" + index)); }
                         // A device read on its cable and through its receiver is one entry: a reading it answered beats one kept
                         // from before (Remembered), whichever came first.
@@ -1647,37 +2148,53 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
             return found;
         }
 
-        private DeviceBattery? ReadOne(Channel channel, string group, byte index, HidInfo info)
+        // The receiver as a physical device (DeviceUse.Of), and the kinds of the devices known on it.
+        private sealed record Use(string? Device, List<DeviceKind> Kinds);
+
+        private DeviceBattery? ReadOne(Channel channel, string group, byte index, HidInfo info, bool atOnce, Use use)
         {
             string slotKey = group + "|" + index;
             _known.TryGetValue(slotKey, out var slot);
-            // The G535 on its 0xFF43 collection: HID++ 1.0 without a feature table to ping, read through its charge register.
-            if (info.Product == Hidpp.G535 && Hidpp.HeadsetCollection(info.UsagePage, info.Usage, info.InputLength, info.OutputIds))
+            // A device read before and not used since it was last asked is sent nothing: it shows as it was, asleep if it was.
+            if (slot is { Empty: false, Last: { } last } && DeviceUses.Among(slot.Kind, use.Kinds) is { } from)
             {
-                if (channel.HeadsetRegister(index, 0x0D) is not { } battery) return Remembered(slot is { Legacy: true } ? slot : null);
-                string name = info.ProductName.Length > 0 ? info.ProductName : "Logitech G535";
-                var read = new DeviceBattery($"logitech:{info.Product:X4}:{index}", name, DeviceKind.Headphones, DeviceSource.Logitech, battery.Percent)
-                    { Charging = battery.Charging, Accuracy = battery.Accuracy, Hardware = Devices.Hardware(info.Vendor, info.Product) };
-                _known[slotKey] = new Slot { Key = read.Key, Name = name, Legacy = true, Last = read, LastAt = Environment.TickCount64 };
-                return read;
+                if (atOnce) DeviceUse.Asked(use.Device, from, "logitech:" + slotKey);
+                else if (!DeviceUse.Due(use.Device, from, "logitech:" + slotKey)) return slot.Asleep ? Remembered(slot) : last;
             }
             try
             {
-                // Root's protocol version is the ping; a sleeping or empty slot does not answer.
-                var version = channel.Request(index, 0x00, 1, [0, 0, 0x5A], PingTimeoutMs);
+                // Root's protocol version is the ping. A paired device asleep does not answer at all, which costs the ping's whole
+                // wait: a slot that went silent is pinged with the short wait until it answers again.
+                var version = channel.Request(index, 0x00, 1, [0, 0, 0x5A], Hidpp.PingTimeout(_silent.Contains(slotKey)));
+                _silent.Remove(slotKey);
                 if (version[0] < 2) return null;
             }
-            catch (HidppError error) when (error.Code == Hidpp.InvalidSubId)
+            catch (TimeoutException) { _silent.Add(slotKey); if (slot is not null) slot.Asleep = true; return Remembered(slot); }
+            catch (HidppError error)
             {
-                // HID++ 1.0: the battery registers. Its slot is kept as a 2.0 device's is, so it counts as present and keeps
-                // its last reading through a missed one.
-                if (Registers(channel, index, info) is not { } read) return Remembered(slot is { Legacy: true } ? slot : null);
-                _known[slotKey] = new Slot { Key = read.Key, Name = read.Name, Legacy = true, Last = read, LastAt = Environment.TickCount64 };
-                return read;
+                // An error is an answer: the receiver is awake and says why the slot gives none (Hidpp.Ping).
+                _silent.Remove(slotKey);
+                switch (Hidpp.Ping(error.Code))
+                {
+                    case Hidpp.PingError.Legacy:
+                        // HID++ 1.0: the battery registers. Its slot is kept as a 2.0 device's is, so it counts as present and keeps
+                        // its last reading through a missed one.
+                        if (Registers(channel, index, info) is not { } read) return Remembered(slot is { Legacy: true } ? slot : null);
+                        _known[slotKey] = new Slot { Key = read.Key, Name = read.Name, Legacy = true, Last = read, LastAt = Environment.TickCount64, Kind = read.Kind, Hardware = read.Hardware ?? "" };
+                        return read;
+                    case Hidpp.PingError.Empty:
+                        // Nothing is paired here: what was known of the device goes, so one paired later is found afresh; its last
+                        // reading stands as a silent device's does.
+                        if (slot is not null) _known[slotKey] = slot = new Slot { Key = slot.Key, Hardware = slot.Hardware, Empty = true, Last = slot.Last, LastAt = slot.LastAt };
+                        return Remembered(slot);
+                    default:
+                        // Paired but switched off or out of range (or another code): its last reading stands.
+                        if (slot is not null) slot.Asleep = true;
+                        return Remembered(slot);
+                }
             }
-            catch (Exception error) when (error is TimeoutException or HidppError) { return Remembered(slot); }
-            // A slot a HID++ 1.0 device held is found afresh.
-            if (slot is { Legacy: true }) slot = null;
+            // A slot a HID++ 1.0 device held, or one the receiver said was empty, is found afresh.
+            if (slot is { Legacy: true } or { Empty: true }) slot = null;
             var device = new Device(channel, index, slot ?? new Slot());
             try
             {
@@ -1685,21 +2202,27 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
                 {
                     var identity = device.Call(Hidpp.DeviceInfo, 0);
                     string unit = identity is { Length: >= 5 } ? Convert.ToHexString(identity, 1, 4) : "";
-                    device.Slot.Key = "logitech:" + (unit.Length > 0 && unit != "00000000" ? unit : $"{info.Product:X4}:{index}");
+                    // The G535 keeps the key it had when read through its register 0x0D (its product and slot), so its choices stay.
+                    device.Slot.Key = "logitech:" + (unit.Length > 0 && unit != "00000000" && info.Product != Hidpp.G535 ? unit : $"{info.Product:X4}:{index}");
                     device.Slot.Hardware = Devices.Hardware(info.Vendor, info.Product);
                     string name = device.ReadName();
-                    device.Slot.Name = name.Length > 0 ? name : info.ProductName.Length > 0 && index == 0xFF ? info.ProductName : "Logitech #" + index;
+                    // A G headset without a name of its own or a product string has its model's (Hidpp.HeadsetName), and is a headset
+                    // when it does not say what it is.
+                    device.Slot.Name = name.Length > 0 ? name : info.ProductName.Length > 0 && index == 0xFF ? info.ProductName : Hidpp.HeadsetName(info.Product) ?? "Logitech #" + index;
                     device.Slot.Kind = device.ReadKind();
+                    if (device.Slot.Kind == DeviceKind.Other && Hidpp.HeadsetName(info.Product) is not null) device.Slot.Kind = DeviceKind.Headphones;
                     _known[slotKey] = slot = device.Slot;
                 }
-                // A device without a battery feature (a keyboard on a cable) is not listed.
-                if (device.ReadBattery() is not { } battery) return null;
+                // No level: a device without a battery feature (a keyboard on a cable), never read, is not listed; a headset off or
+                // not active keeps its last reading as a silent device does.
+                if (device.ReadBattery() is not { } battery) return Remembered(slot);
                 return Take(slot, battery);
             }
             catch (Exception error) when (error is TimeoutException or HidppError)
             {
                 // The device fell asleep half way; its feature indices may have changed, so they are asked again next time.
                 slot?.Features.Clear();
+                if (slot is not null) slot.Asleep = true;
                 return Remembered(slot);
             }
         }
@@ -1709,6 +2232,7 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
             slot.Last = new DeviceBattery(slot.Key, slot.Name, slot.Kind != DeviceKind.Other ? slot.Kind : Devices.Named(slot.Name) ?? DeviceKind.Other, DeviceSource.Logitech, battery.Percent)
             { Charging = battery.Charging, Accuracy = battery.Accuracy, Hardware = slot.Hardware.Length > 0 ? slot.Hardware : null };
             slot.LastAt = Environment.TickCount64;
+            slot.Asleep = false;
             return slot.Last;
         }
 
@@ -1733,16 +2257,20 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
         // A battery event's reading for the device in a slot; null for a slot not known.
         public DeviceBattery? Event(string group, byte index, int battery, byte[] parameters)
         {
-            if (!_known.TryGetValue(group + "|" + index, out var slot) || slot.Legacy || slot.Key.Length == 0) return null;
-            var read = battery == Hidpp.UnifiedBattery ? Hidpp.Unified(parameters, slot.Capabilities) : Hidpp.Status(parameters);
-            return Take(slot, read);
+            if (!_known.TryGetValue(group + "|" + index, out var slot) || slot.Legacy || slot.Empty || slot.Key.Length == 0) return null;
+            var read = battery == Hidpp.UnifiedBattery ? Hidpp.Unified(parameters) : Hidpp.Status(parameters);
+            return read is { } level ? Take(slot, level) : null;
         }
 
         // A device whose link the receiver reports lost: its last reading, asleep and not charging (as Remembered).
         public DeviceBattery? LinkLost(string group, byte index)
-            => _known.TryGetValue(group + "|" + index, out var slot) && slot.Last is { } last ? last with { Charging = false, Asleep = true } : null;
+        {
+            if (!_known.TryGetValue(group + "|" + index, out var slot) || slot.Last is not { } last) return null;
+            slot.Asleep = true;
+            return last with { Charging = false, Asleep = true };
+        }
 
-        // HID++ 1.0 devices: register 0x0D (mileage) or 0x07 (a level 1 to 7).
+        // HID++ 1.0 devices: register 0x0D (the percentage), or 0x07 (a level in steps) where 0x0D gives none.
         private static DeviceBattery? Registers(Channel channel, byte index, HidInfo info)
         {
             BatteryRead? read = null;
@@ -1771,7 +2299,7 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
             public void Dispose() { foreach (var device in _all) device.Dispose(); }
 
             // A request; the reply's parameters, or TimeoutException, or HidppError.
-            public byte[] Request(byte index, byte feature, int function, byte[] parameters, int timeoutMs = TimeoutMs)
+            public byte[] Request(byte index, byte feature, int function, byte[] parameters, int timeoutMs = Hidpp.RequestTimeoutMs)
             {
                 var message = Hidpp.Request(index, feature, function, parameters);
                 var result = Hid.Transact<object>(_all, () => _long.Write(message), report =>
@@ -1781,11 +2309,6 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
                 }, timeoutMs);
                 return result switch { byte[] reply => reply, HidppError error => throw error, _ => throw new TimeoutException() };
             }
-
-            // A HID++ 1.0 register read sent long, as the headsets without a short collection take it (Hidpp.G535Battery).
-            public BatteryRead? HeadsetRegister(byte index, byte register)
-                => Hid.Transact<object>(_all, () => _long.Write(Hidpp.HeadsetRegisterRequest(index, register)), report => Hidpp.G535Battery(report, index) is { } read ? read : null, TimeoutMs) is BatteryRead battery
-                    ? battery : null;
 
             // A HID++ 1.0 register read, sent short.
             public byte[] Register(byte index, byte register)
@@ -1799,7 +2322,7 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
                     if (report[2] == 0x81 && report[3] == register) return report[4..];
                     if (report[2] == 0x8F && report[3] == 0x81 && report[4] == register) return new HidppError(report[5]);
                     return null;
-                }, TimeoutMs);
+                }, Hidpp.RequestTimeoutMs);
                 return result switch { byte[] reply => reply, HidppError error => throw error, _ => throw new TimeoutException() };
             }
         }
@@ -1833,16 +2356,17 @@ internal sealed class HidBatteries(Dispatcher dispatcher, Action<DeviceSource, I
 
             public DeviceKind ReadKind() => Call(Hidpp.DeviceName, 2) is { } reply ? Hidpp.Kind(reply[0]) : DeviceKind.Other;
 
-            // 0x1004, then 0x1000, then 0x1001, then the headsets' 0x1F20.
+            // The first of 0x1004, 0x1000, 0x1001 and the headsets' 0x1F20 the device has that gives a level (a reply without a valid
+            // one moves on to the next; myfinder-device-battery's logitech.py). A headset that is off answers 0x1F20 without its
+            // connected bit, and one connected but not active answers it with an error: no reading either way.
             public BatteryRead? ReadBattery()
             {
-                // 0x1004 capabilities do not change: asked once per device.
-                if (Call(Hidpp.UnifiedBattery, 1) is { } status) return Hidpp.Unified(status, Slot.Capabilities ??= Call(Hidpp.UnifiedBattery, 0));
-                if (Call(Hidpp.BatteryStatus, 0) is { } level) return Hidpp.Status(level);
-                if (Call(Hidpp.BatteryVoltage, 0) is { } voltage) return Hidpp.Voltage(voltage);
-                // A headset that is off answers without a valid measurement: no reading.
-                if (Call(Hidpp.AdcMeasurement, 0) is { } adc) return Hidpp.Adc(adc);
-                return null;
+                if (Call(Hidpp.UnifiedBattery, 1) is { } status && Hidpp.Unified(status) is { } unified) return unified;
+                if (Call(Hidpp.BatteryStatus, 0) is { } level && Hidpp.Status(level) is { } read) return read;
+                if (Call(Hidpp.BatteryVoltage, 0) is { } voltage && Hidpp.Voltage(voltage) is { } volts) return volts;
+                bool g535 = Slot.Hardware == Devices.Hardware(Hidpp.Vendor, Hidpp.G535);
+                try { return Call(Hidpp.AdcMeasurement, 0) is { } adc ? Hidpp.Adc(adc, g535) : null; }
+                catch (HidppError) when (Slot.Features.GetValueOrDefault(Hidpp.AdcMeasurement) != 0) { return null; }
             }
         }
     }

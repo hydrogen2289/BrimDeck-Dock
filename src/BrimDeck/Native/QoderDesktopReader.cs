@@ -15,8 +15,32 @@ namespace BrimDeck.Native;
 internal static partial class QoderDesktopReader
 {
     private const string Uninstall = @"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+    private static readonly object FindGate = new();
+    private static readonly (string? Path, long CheckedTicks)[] FoundCache = new (string?, long)[2];
 
     public static string? Find(bool china)
+    {
+        int slot = china ? 1 : 0;
+        var exe = china ? "Qoder CN.exe" : "Qoder.exe";
+        long now = Environment.TickCount64;
+        lock (FindGate)
+        {
+            var (cached, checkedAt) = FoundCache[slot];
+            if (checkedAt != 0)
+            {
+                if (cached is not null)
+                {
+                    if (File.Exists(Path.Combine(cached, exe))) return cached;
+                }
+                else if (now - checkedAt < 60_000) return null;
+            }
+        }
+        var found = ScanInstall(china, exe);
+        lock (FindGate) FoundCache[slot] = (found, now == 0 ? 1 : now);
+        return found;
+    }
+
+    private static string? ScanInstall(bool china, string exe)
     {
         var name = china ? NameCn() : NameGlobal();
         foreach (var hive in new[] { Registry.CurrentUser, Registry.LocalMachine })
@@ -29,7 +53,7 @@ internal static partial class QoderDesktopReader
                 {
                     using var entry = root.OpenSubKey(subkey);
                     if (entry?.GetValue("DisplayName") is not string display || !name.IsMatch(display) || entry.GetValue("Publisher") as string != "Qoder") continue;
-                    if (Folder(entry.GetValue("UninstallString") as string) is { } folder && File.Exists(Path.Combine(folder, china ? "Qoder CN.exe" : "Qoder.exe"))) return folder;
+                    if (Folder(entry.GetValue("UninstallString") as string) is { } folder && File.Exists(Path.Combine(folder, exe))) return folder;
                 }
             }
             catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException or IOException) { }
@@ -52,20 +76,12 @@ internal static partial class QoderDesktopReader
     {
         var file = Path.Combine(folder, name);
         if (!File.Exists(file)) return null;
-        byte[]? key = null, plain = null;
         try
         {
-            key = ChromiumSecrets.Key(Path.Combine(folder, "Local State"));
-            plain = ChromiumSecrets.Decrypt(key, Convert.ToBase64String(File.ReadAllBytes(file)));
-            return Encoding.UTF8.GetString(plain);
+            return ChromiumSecrets.DecryptUtf8(Path.Combine(folder, "Local State"), SharedFile.ReadAllBytes(file));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or FormatException or CryptographicException or ArgumentException)
         { return null; }
-        finally
-        {
-            if (key is not null) CryptographicOperations.ZeroMemory(key);
-            if (plain is not null) CryptographicOperations.ZeroMemory(plain);
-        }
     }
 
     [GeneratedRegex(@"^Qoder \d")] private static partial Regex NameGlobal();

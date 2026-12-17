@@ -67,13 +67,13 @@ public sealed partial class WeTypeSyncClient(WeTypeIdentity identity, Action sav
     }
     public async Task ConnectAsync(CancellationToken cancellation)
     {
-        await InitializeAsync(cancellation);
-        await GroupAsync(cancellation);
+        await InitializeAsync(cancellation).ConfigureAwait(false);
+        await GroupAsync(cancellation).ConfigureAwait(false);
     }
     private async Task InitializeAsync(CancellationToken ct)
     {
         long start = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        var clock = await PacketAsync("/timestamp", 0, [], null, 0, "", ct);
+        var clock = await PacketAsync("/timestamp", 0, [], null, 0, "", ct).ConfigureAwait(false);
         ulong serverTime = clock.GetNumber(1);
         if (serverTime == 0 || serverTime > long.MaxValue) throw new InvalidDataException("Missing server time.");
         _offset = (long)serverTime - (start + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) / 2;
@@ -88,7 +88,7 @@ public sealed partial class WeTypeSyncClient(WeTypeIdentity identity, Action sav
         var body = new WeTypeWire().Text(1, publicKey).Text(2, identity.ServerKey).Number(3, identity.Uin == 0 ? 1UL : 0)
             .Text(4, identity.DeviceCode).Text(7, "").Text(8, DeviceInfo).Text(9, Name);
         if (identity.Uin == 0) body.Text(6, ""); else body.Number(5, identity.Uin);
-        var handshake = await PacketAsync("/oauth_pubkey_v2", 0, body.Encode(), Encoding.ASCII.GetBytes("G7E1C8B0D7D7E4L3J2U9D6W0B2M8Q6O5"), 2147483646, "", ct);
+        var handshake = await PacketAsync("/oauth_pubkey_v2", 0, body.Encode(), Encoding.ASCII.GetBytes("G7E1C8B0D7D7E4L3J2U9D6W0B2M8Q6O5"), 2147483646, "", ct).ConfigureAwait(false);
         Success(handshake);
         var pointBytes = Convert.FromHexString(handshake.GetText(2));
         if (pointBytes.Length != 33 || pointBytes[0] != 4) throw new InvalidDataException("Invalid peer public key.");
@@ -100,7 +100,7 @@ public sealed partial class WeTypeSyncClient(WeTypeIdentity identity, Action sav
         {
             if (handshake.GetText(4).Length == 0) throw new InvalidDataException("Missing registration token.");
             var registration = await PacketAsync("/gen_uin_v2", 0,
-                new WeTypeWire().Text(1, identity.DeviceCode).Text(2, handshake.GetText(2)).Text(4, identity.Uuid).Text(5, "").Encode(), key, 2147483645, handshake.GetText(4), ct);
+                new WeTypeWire().Text(1, identity.DeviceCode).Text(2, handshake.GetText(2)).Text(4, identity.Uuid).Text(5, "").Encode(), key, 2147483645, handshake.GetText(4), ct).ConfigureAwait(false);
             Success(registration); identity.Uin = registration.GetNumber(2);
             if (identity.Uin == 0) throw new InvalidDataException("Missing device identifier.");
         }
@@ -186,7 +186,7 @@ public sealed partial class WeTypeSyncClient(WeTypeIdentity identity, Action sav
         ulong filter = 1UL | (clipboard ? 2UL : 0UL) | (fileInvites ? 64UL : 0UL);
         var request = new WeTypeWire().Number(1, identity.Uin).Number(2, 1).Number(3, filter);
         if (clipboard) request.Number(4, 0);
-        var response = await ApiAsync(34, request, ct);
+        var response = await ApiAsync(34, request, ct).ConfigureAwait(false);
         // 10020 with no group: this device is in no group any more (checked against wx-ime-sdk's session.rs).
         if (response.GetNumber(2) == 10020 && !response.Has(1)) throw new WeTypeUnpairedException();
         Success(response, 2);
@@ -212,17 +212,17 @@ public sealed partial class WeTypeSyncClient(WeTypeIdentity identity, Action sav
     // Reads the names again: another device may have renamed this one, or joined or left.
     public async Task RefreshNamesAsync(CancellationToken ct)
     {
-        await InitializeAsync(ct);
-        await GroupAsync(ct);
+        await InitializeAsync(ct).ConfigureAwait(false);
+        await GroupAsync(ct).ConfigureAwait(false);
     }
     public Task SendAsync(string text, CancellationToken ct) => PublishAsync(1, SyncTransport.TextBytes(text), ct);
     public async Task SendImageAsync(byte[] image, int width, int height, CancellationToken ct)
     {
         if (image.Length == 0 || !SyncTransport.IsPicture(image)) throw new InvalidDataException("A PNG or JPEG picture is required.");
         if (image.Length > SyncTransport.MaxImageBytes) throw new SyncImageTooLargeException();
-        await GroupAsync(ct);
+        await GroupAsync(ct).ConfigureAwait(false);
         ulong group = _group;
-        var place = await ApiAsync(60, new WeTypeWire().Number(1, 6).Text(2, "{\"log_fully_custom_path\":\"" + Stamp + "\"}").Number(3, 3), ct);
+        var place = await ApiAsync(60, new WeTypeWire().Number(1, 6).Text(2, "{\"log_fully_custom_path\":\"" + Stamp + "\"}").Number(3, 3), ct).ConfigureAwait(false);
         ulong limit = place.GetNumber(6);
         if (limit == 0) throw new InvalidDataException("Missing upload limit.");
         if ((ulong)image.Length > limit * 1024) throw new SyncImageTooLargeException();
@@ -233,23 +233,23 @@ public sealed partial class WeTypeSyncClient(WeTypeIdentity identity, Action sav
         using (var request = new HttpRequestMessage(HttpMethod.Put, upload) { Content = new ByteArrayContent(WeTypeObjects.Crypt(key, image)) })
         {
             request.Content.Headers.ContentType = new("application/octet-stream");
-            using var stored = await _objects.SendAsync(request, ct);
+            using var stored = await _objects.SendAsync(request, ct).ConfigureAwait(false);
             if ((int)stored.StatusCode is not (200 or 201 or 204)) throw new HttpRequestException("The image was not stored (" + (int)stored.StatusCode + ").");
         }
-        await PublishAsync(6, WeTypeObjects.ImageReference(download, image, key), ct, group);
+        await PublishAsync(6, WeTypeObjects.ImageReference(download, image, key), ct, group).ConfigureAwait(false);
     }
     private async Task PublishAsync(uint kind, byte[] bytes, CancellationToken ct, ulong expected = 0)
     {
-        await GroupAsync(ct);
+        await GroupAsync(ct).ConfigureAwait(false);
         if (expected != 0 && _group != expected) throw new InvalidDataException("The paired devices changed during the upload.");
         var response = await ApiAsync(36, new WeTypeWire().Number(1, identity.Uin).Number(2, 1).Number(4, _group)
-            .Message(3, new WeTypeWire().Number(2, kind).Bytes(6, bytes).Text(9, Guid.NewGuid().ToString("N"))), ct);
+            .Message(3, new WeTypeWire().Number(2, kind).Bytes(6, bytes).Text(9, Guid.NewGuid().ToString("N"))), ct).ConfigureAwait(false);
         Success(response);
         if (response.GetNumber(2) == 0) throw new InvalidDataException("Missing send receipt.");
     }
     private async Task<(string Id, WeTypeWire Clip)?> LatestAsync(CancellationToken ct)
     {
-        var group = await GroupAsync(ct, true, FileInviteChanged != null);
+        var group = await GroupAsync(ct, true, FileInviteChanged != null).ConfigureAwait(false);
         FileInviteChanged?.Invoke(ReadIncomingFile(group));
         var clip = group.GetMessage(3);
         ulong sender = clip.GetNumber(7), version = clip.GetNumber(1), expiry = clip.GetNumber(4);
@@ -257,10 +257,10 @@ public sealed partial class WeTypeSyncClient(WeTypeIdentity identity, Action sav
         if (!_members.Contains(sender)) throw new InvalidDataException("Unknown clipboard sender.");
         return ($"{_group}:{version}", clip);
     }
-    public async Task<string?> PeekAsync(CancellationToken ct) => (await LatestAsync(ct))?.Id;
+    public async Task<string?> PeekAsync(CancellationToken ct) => (await LatestAsync(ct).ConfigureAwait(false))?.Id;
     public async Task<RemoteClip?> ReceiveAsync(string? known, CancellationToken ct)
     {
-        if (await LatestAsync(ct) is not var (id, clip) || id == known) return null;
+        if (await LatestAsync(ct).ConfigureAwait(false) is not var (id, clip) || id == known) return null;
         var bytes = clip.GetBytes(6);
         if (bytes.Length == 0) return null;
         // 1: text. 2: long text stored as an object. 6: a picture stored as an encrypted object. Other kinds are not synced.
@@ -269,11 +269,11 @@ public sealed partial class WeTypeSyncClient(WeTypeIdentity identity, Action sav
             case 1:
                 return bytes.Length > SyncTransport.MaxRemoteTextBytes ? null : new RemoteClip(id, SyncTransport.Utf8.GetString(bytes));
             case 2:
-                var text = await ObjectAsync(WeTypeObjects.CheckUrl(SyncTransport.Utf8.GetString(bytes)), SyncTransport.MaxRemoteTextBytes, ct);
+                var text = await ObjectAsync(WeTypeObjects.CheckUrl(SyncTransport.Utf8.GetString(bytes)), SyncTransport.MaxRemoteTextBytes, ct).ConfigureAwait(false);
                 return new RemoteClip(id, SyncTransport.Utf8.GetString(text));
             case 6:
                 var (url, md5, key) = WeTypeObjects.ParseImageReference(bytes);
-                var picture = WeTypeObjects.OpenImage(await ObjectAsync(url, SyncTransport.MaxImageBytes, ct), md5, key);
+                var picture = WeTypeObjects.OpenImage(await ObjectAsync(url, SyncTransport.MaxImageBytes, ct).ConfigureAwait(false), md5, key);
                 if (!SyncTransport.IsPicture(picture)) throw new InvalidDataException("Unsupported image format.");
                 return new RemoteClip(id, "", picture);
             default:
@@ -282,8 +282,8 @@ public sealed partial class WeTypeSyncClient(WeTypeIdentity identity, Action sav
     }
     private async Task<byte[]> ObjectAsync(Uri url, int limit, CancellationToken ct)
     {
-        using var response = await _objects.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
-        var bytes = await SyncTransport.ReadAsync(response, ct, limit);
+        using var response = await _objects.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        var bytes = await SyncTransport.ReadAsync(response, ct, limit).ConfigureAwait(false);
         return bytes.Length == 0 ? throw new InvalidDataException("Empty object.") : bytes;
     }
     private async Task<WeTypeWire> ApiAsync(uint command, WeTypeWire body, CancellationToken ct)
@@ -293,7 +293,7 @@ public sealed partial class WeTypeSyncClient(WeTypeIdentity identity, Action sav
         foreach (var pair in new[] { ("vid", identity.Uin.ToString()), ("app_ver", Version), ("platform", "1"), ("device", DeviceInfo), ("channelid", ""), ("client_timestamp", Stamp.ToString()) })
             headers.Message(1, new WeTypeWire().Text(1, pair.Item1).Text(2, pair.Item2));
         var envelope = new WeTypeWire().Number(2, identity.Uin).Number(3, command).Message(4, headers).Message(5, body);
-        var response = await PacketAsync("/api_v2", command, envelope.Encode(), _key, _task++, "", ct);
+        var response = await PacketAsync("/api_v2", command, envelope.Encode(), _key, _task++, "", ct).ConfigureAwait(false);
         if (!response.Has(6)) throw new InvalidDataException("Missing response body.");
         return response.GetMessage(6);
     }
@@ -320,8 +320,8 @@ public sealed partial class WeTypeSyncClient(WeTypeIdentity identity, Action sav
         using var request = new HttpRequestMessage(HttpMethod.Post, "https://wetype.weixin.qq.com" + path) { Content = new ByteArrayContent(bytes) };
         request.Content.Headers.ContentType = new("application/octet-stream");
         foreach (var pair in headers) request.Headers.Add(pair.Key, pair.Value);
-        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-        bytes = await SyncTransport.ReadAsync(response, ct);
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        bytes = await SyncTransport.ReadAsync(response, ct).ConfigureAwait(false);
         if (key is not null) bytes = Crypt(key, bytes, false);
         var compression = response.Headers.TryGetValues("Kb-CompressionType", out var values) ? values.FirstOrDefault() : "1";
         if (compression == "2") bytes = WeTypeWire.Unsnappy(bytes);

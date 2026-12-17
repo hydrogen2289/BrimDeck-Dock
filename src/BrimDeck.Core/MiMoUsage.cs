@@ -28,8 +28,18 @@ public static class MiMoUsage
     public const string DesktopProvider = "mimo-desktop";
     private static readonly TimeSpan ChinaTime = TimeSpan.FromHours(8);
 
-    public static string Database(string home, string? xdgData) =>
-        Path.Combine(!string.IsNullOrWhiteSpace(xdgData) && Path.IsPathFullyQualified(xdgData) ? xdgData : Path.Combine(home, ".local", "share"), "mimocode", "mimocode.db");
+    internal static string DataFolder(string home, string? xdgData, string? mimoHome) =>
+        DataLocations.AbsolutePath(mimoHome) is { } root ? Path.Combine(root, "data")
+            : Path.Combine(DataLocations.AbsolutePath(xdgData) ?? Path.Combine(home, ".local", "share"), "mimocode");
+
+    internal static string DatabasePath(string data, string? custom)
+    {
+        if (custom == ":memory:") return "";
+        if (!string.IsNullOrWhiteSpace(custom) && DataLocations.AbsolutePath(Path.Combine(data, custom)) is { } path) return path;
+        return Path.Combine(data, "mimocode.db");
+    }
+
+    public static string Database(string home, string? xdgData) => DatabasePath(DataFolder(home, xdgData, null), null);
 
     // What BrimDeck keeps of a sign-in (encrypted, IDesktopSources.ReadMiMoSession): Cookie is the Cookie header for the MiMo server,
     // and Account the one for account.xiaomi.com, which holds the Xiaomi account's longer sign-in (passToken, userId, cUserId) next
@@ -108,11 +118,20 @@ public static class MiMoUsage
     //      the browser to its sign-in page instead, and the user has to sign in again.
     //   3. /api/sts sets the MiMo server's cookies.
     // Each request carries the user agent of the browser that signed in. Null when the account's sign-in was refused; the session
-    // returned holds both the MiMo server's new cookies and the account's, and has to be kept.
-    public static async Task<MiMoSession?> RenewAsync(MiMoSession session, HttpMessageHandler? handler, CancellationToken cancellation)
+    // returned holds both the MiMo server's new cookies and the account's, and has to be kept. keep: given the session with the
+    // account's replaced cookies as soon as step 2 answers, so a later step that fails does not lose the new passToken.
+    private static readonly HttpClient RenewClient = new(new SocketsHttpHandler
+    {
+        AllowAutoRedirect = false,
+        UseCookies = false,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+    }) { Timeout = TimeSpan.FromSeconds(20) };
+
+    public static async Task<MiMoSession?> RenewAsync(MiMoSession session, HttpMessageHandler? handler, CancellationToken cancellation, Action<MiMoSession>? keep = null)
     {
         if (CookieValue(session.Account, "passToken").Length == 0) return null;
-        using var http = new HttpClient(handler ?? new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false }, handler is null) { Timeout = TimeSpan.FromSeconds(20) };
+        using var custom = handler is not null ? new HttpClient(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) } : null;
+        var http = custom ?? RenewClient;
         async Task<HttpResponseMessage> Get(Uri address, string cookie)
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, address);
@@ -128,6 +147,7 @@ public static class MiMoUsage
         if (Next(first, start) is not { Scheme: "https", Host: AccountHost } login) return null;
         using var second = await Get(login, session.Account);
         var account = Merge(session.Account, SetCookies(second));
+        if (account != session.Account && account.Length > 0) keep?.Invoke(session with { Account = account });
         if (Next(second, login) is not { Scheme: "https" } sts || sts.Host != server) return null;
         using var third = await Get(sts, "");
         var cookie = Merge(session.Cookie, SetCookies(third));
@@ -164,19 +184,36 @@ public static class MiMoUsage
     }
 
     public static void Read(ProviderSnapshot snapshot, IDesktopSources desktop, string database, DateTimeOffset start, DateTimeOffset now)
+        => Read(snapshot, desktop, database, start, now, null);
+
+    internal static void Read(ProviderSnapshot snapshot, IDesktopSources desktop, string database, DateTimeOffset start, DateTimeOffset now, SqliteUsageCache? cache)
     {
         snapshot.UsageAvailable = File.Exists(database);
         if (!snapshot.UsageAvailable) { snapshot.UsageNote = Loc.T("未找到本机 MiMo 记录。", "No local MiMo records were found."); return; }
+        var stamp = cache is not null ? SqliteUsageCache.ReadDbStamp(database) : null;
+        var slot = "mimo:tokens:" + database;
+        if (cache is not null && stamp is { } s && cache.TryGet(slot, (s, start), out OpenCodeSqliteReader.CachedRows cached)
+            && (cached.NextFuture is null || now < cached.NextFuture))
+        {
+            Apply(snapshot, cached, start);
+            return;
+        }
         var since = start.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture);
         var rows = desktop.QueryDatabase(database, "SELECT id, session_id, time_created, json_extract(data, '$.providerID'), json_extract(data, '$.modelID'), " +
             "json_extract(data, '$.tokens.input'), json_extract(data, '$.tokens.cache.read'), json_extract(data, '$.tokens.cache.write'), " +
             "json_extract(data, '$.tokens.output'), json_extract(data, '$.tokens.reasoning'), json_extract(data, '$.cost') " +
             $"FROM message WHERE json_extract(data, '$.role') = 'assistant' AND time_created >= {since}");
         if (rows is null) { snapshot.UsageComplete = false; snapshot.UsageNote = Loc.T("MiMo 记录暂时无法读取。", "The MiMo records cannot be read right now."); return; }
-        snapshot.Entries = Parse(rows).Where(e => e.Time >= start && e.Time <= now && e.Total > 0).OrderBy(e => e.Time).ToList();
-        int sessions = rows.Where(row => row.Length > 1 && row[1] is not null).Select(row => row[1]).Distinct().Count();
-        snapshot.UsageNote = Loc.T($"本机 MiMo {start.LocalDateTime:yyyy-MM-dd} 起 · {sessions} 个会话 · {snapshot.Entries.Count} 次模型请求",
-            $"Local MiMo since {start.LocalDateTime:yyyy-MM-dd} · " + Loc.Count(sessions, "session", "sessions") + " · " + Loc.Count(snapshot.Entries.Count, "model request", "model requests"));
+        var built = OpenCodeSqliteReader.BuildResult(Parse(rows), rows, start, now, true);
+        if (cache is not null && stamp is { } st) cache.Set(ProviderId.MiMo, slot, (st, start), built);
+        Apply(snapshot, built, start);
+    }
+
+    private static void Apply(ProviderSnapshot snapshot, OpenCodeSqliteReader.CachedRows result, DateTimeOffset start)
+    {
+        snapshot.Entries = result.Entries;
+        snapshot.UsageNote = Loc.T($"本机 MiMo {start.LocalDateTime:yyyy-MM-dd} 起 · {result.Sessions} 个会话 · {result.Entries.Count} 次模型请求",
+            $"Local MiMo since {start.LocalDateTime:yyyy-MM-dd} · " + Loc.Count(result.Sessions, "session", "sessions") + " · " + Loc.Count(result.Entries.Count, "model request", "model requests"));
     }
 
     // Xiaomi MiMo API (ProviderId.MiMoApi): a pay-as-you-go Open Platform key (sk-…) entered by hand, read at api.xiaomimimo.com as
@@ -205,12 +242,18 @@ public static class MiMoUsage
         public override string ToString() => nameof(LinkedKey) + ":" + Host.Host;
     }
 
-    public static IReadOnlyList<LinkedKey> ReadLinkedKeys(string database)
+    public static IReadOnlyList<LinkedKey> ReadLinkedKeys(string database) => ReadLinkedKeys(database, null);
+
+    internal static IReadOnlyList<LinkedKey> ReadLinkedKeys(string database, SqliteUsageCache? cache, string? data = null)
     {
+        var path = Path.Combine(data ?? Path.GetDirectoryName(database) ?? "", "auth.json");
+        var stamp = cache is not null ? SqliteUsageCache.ReadFileStamp(path) : null;
+        var slot = "mimo:linked:" + path;
+        if (cache is not null && stamp is { } s && cache.TryGet(slot, s, out IReadOnlyList<LinkedKey> cached)) return cached;
         var keys = new List<LinkedKey>();
         try
         {
-            using var doc = SharedFile.ReadJson(Path.Combine(Path.GetDirectoryName(database) ?? "", "auth.json"));
+            using var doc = SharedFile.ReadJson(path);
             if (doc is null || doc.RootElement.ValueKind != JsonValueKind.Object) return keys;
             foreach (var entry in doc.RootElement.EnumerateObject())
             {
@@ -223,7 +266,9 @@ public static class MiMoUsage
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
-        return keys.OrderBy(k => k.TokenPlan ? 0 : 1).ToList();
+        var ordered = keys.OrderBy(k => k.TokenPlan ? 0 : 1).ToList();
+        if (cache is not null && stamp is { } st) cache.Set(ProviderId.MiMoLinked, slot, st, (IReadOnlyList<LinkedKey>)ordered);
+        return ordered;
     }
 
     public static List<UsageMetric> Balance(JsonElement root, out bool available)
@@ -271,13 +316,11 @@ public static class MiMoUsage
     {
         foreach (var row in rows)
         {
-            if (row.Length < 11 || string.IsNullOrEmpty(row[0]) || !long.TryParse(row[2], out var millis)) continue;
-            long Count(int i) => double.TryParse(row[i], NumberStyles.Float, CultureInfo.InvariantCulture, out var value) && double.IsFinite(value) ? (long)Math.Clamp(value, 0, 1e15) : 0;
-            DateTimeOffset time;
-            try { time = DateTimeOffset.FromUnixTimeMilliseconds(millis).ToLocalTime(); }
-            catch (ArgumentOutOfRangeException) { continue; }
-            decimal? cost = row[3] != DesktopProvider && decimal.TryParse(row[10], NumberStyles.Float, CultureInfo.InvariantCulture, out var amount) && amount >= 0 ? amount : null;
-            yield return new TokenEntry("mimo:" + row[0], time, row[4] ?? "", Count(5), Count(6), Count(7), 0, Count(8) + Count(9), cost);
+            if (row.Length < 11 || string.IsNullOrEmpty(row[0]) || !OpenCodeSqliteReader.TryParseMillis(row[2], out var time)) continue;
+            decimal? cost = row[3] != DesktopProvider ? OpenCodeSqliteReader.ParseCost(row[10]) : null;
+            yield return new TokenEntry("mimo:" + row[0], time, row[4] ?? "",
+                OpenCodeSqliteReader.ParseCount(row[5]), OpenCodeSqliteReader.ParseCount(row[6]), OpenCodeSqliteReader.ParseCount(row[7]),
+                0, OpenCodeSqliteReader.ParseCount(row[8]) + OpenCodeSqliteReader.ParseCount(row[9]), cost);
         }
     }
 }

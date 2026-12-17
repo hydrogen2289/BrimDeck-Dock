@@ -62,7 +62,7 @@ internal sealed class PageHandover
             var child = content.Children[i];
             if (child == keep) continue;
             content.Children.RemoveAt(i);
-            _held.Insert(0, child);
+            _held.Add(child);
         }
     }
 
@@ -71,6 +71,8 @@ internal sealed class PageHandover
         if (_held.Count == 0 || motion == Handover.None || !Soft.At(_layer)) { _held.Clear(); return; }
         var leaving = _held.ToList();
         _held.Clear();
+        // Hold detaches from the end. Restore stacking order only when the old elements will be shown.
+        leaving.Reverse();
         // A rebuild while the page was still arriving (the usage page's own panel is what arrives): its elements leave from the
         // opacity and shift the page had, not from fully in place.
         Begin(leaving, _margin, content, motion, content.Opacity, (content.RenderTransform as TranslateTransform)?.X ?? 0);
@@ -91,6 +93,9 @@ internal sealed class PageHandover
     // not part of it. Its own opacity and render transform are: the brush draws the element as it is drawn.
     public static BitmapSource Snapshot(Visual element, double width, double height, DpiScale dpi)
     {
+        // The picture is drawn at the panel's scale (UI.Scale) too, so it is taken at that many more pixels and stays as sharp
+        // as the page.
+        if (element is DependencyObject owner && UI.GetScale(owner) is var drawn and > 0 and not 1) dpi = new DpiScale(dpi.DpiScaleX * drawn, dpi.DpiScaleY * drawn);
         var picture = new RenderTargetBitmap((int)Math.Ceiling(width * dpi.DpiScaleX), (int)Math.Ceiling(height * dpi.DpiScaleY), dpi.PixelsPerInchX, dpi.PixelsPerInchY, PixelFormats.Pbgra32);
         var drawing = new DrawingVisual();
         using (var context = drawing.RenderOpen()) context.DrawRectangle(Exactly(element, width, height), null, new Rect(0, 0, width, height));
@@ -168,14 +173,14 @@ internal sealed class PageHandover
         {
             if (_version != version) return;
             _holding = null;
-            if (motion == Handover.Dissolve) { content.BeginAnimation(UIElement.OpacityProperty, Arrival(Faint, 1, Soft.Short)); return; }
+            if (motion == Handover.Dissolve) { FadeIn(content, Faint, Soft.Short); return; }
             if (_waiting is not { } batch) return;
             _waiting = null;
             int leave = motion == Handover.Morph ? Soft.Hover : PageLeave;
             var away = Soft.Fade(opacity, 0, leave, Soft.Follow);
             away.Completed += (_, _) => Remove(batch);
             batch.BeginAnimation(UIElement.OpacityProperty, away);
-            content.BeginAnimation(UIElement.OpacityProperty, Arrival(0, 1, Soft.Short));
+            FadeIn(content, 0, Soft.Short);
             if (motion == Handover.Morph) return;
             double direction = motion == Handover.Back ? -1 : 1;
             batch.RenderTransform.BeginAnimation(TranslateTransform.XProperty, Soft.Fade(x, x - direction * Travel, leave, Soft.Follow));
@@ -233,7 +238,16 @@ internal sealed class PageHandover
     {
         if (!Soft.At(element)) return;
         element.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(from, from, TimeSpan.Zero));
-        element.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () => element.BeginAnimation(UIElement.OpacityProperty, Arrival(from, 1, milliseconds)));
+        element.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () => FadeIn(element, from, milliseconds));
+    }
+
+    private static void FadeIn(UIElement element, double from, int milliseconds)
+    {
+        // Opacity animations do not cause layout. A label painted during the fade
+        // otherwise keeps its grayscale bitmap until an unrelated layout change.
+        var animation = Arrival(from, 1, milliseconds);
+        animation.Completed += (_, _) => BrowserLabel.RefreshAfterFade(element);
+        element.BeginAnimation(UIElement.OpacityProperty, animation);
     }
 
     // An arrival returns the property to its value when it ends, so nothing is left animated.

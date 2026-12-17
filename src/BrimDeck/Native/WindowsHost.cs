@@ -10,7 +10,7 @@ namespace BrimDeck.Native;
 
 public sealed class WindowsHost : IDisposable
 {
-    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(400) };
+    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(1000) };
     private readonly Func<IntPtr> _monitor;
     // The foreground window's app, as the detection reads it: the empty pair on the desktop.
     private string _appName = "", _appPath = "";
@@ -59,38 +59,60 @@ public sealed class WindowsHost : IDisposable
         _timer.Tick += (_, _) => Poll();
         _timer.Start();
         DisplayPower.Changed += DisplayChanged;
-        if (DisplayPower.Off) _timer.Stop(); // created while the display is already off: it rests until the display comes on
+        if (DisplayPower.Unseen) _timer.Stop(); // created while the screen is already unseen: it rests until it is seen
         _desktopSettle.Tick += (_, _) => { _desktopSettle.Stop(); RaiseOverDesktop(_window()); };
         _lowerAgain.Tick += (_, _) => { _lowerAgain.Stop(); if (!_overDesktop) Lower(_window()); };
-        _orderEvent = OnOrderEvent;
-        _hooks = [Hook(0x0003), Hook(0x8002), Hook(0x8004)]; // EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_SHOW, EVENT_OBJECT_REORDER
+        RegisterSharedHooks(this);
     }
     // Polling alone leaves the panel covered for up to a poll, longer while this thread is busy, each time another window
     // raises itself. A z-order change among top-level windows is reported as a reorder of the desktop window's children,
     // and a window coming up as a show or a foreground event, so each of these asks for a check of the order at once; the
-    // poll stays for whatever the events miss. The hooks are out of context and skip this process: the events arrive as
-    // messages on this thread, and a burst of them runs one check.
-    private readonly WinEventProc _orderEvent;
-    private readonly IntPtr[] _hooks;
-    private bool _orderCheckPending;
+    // poll stays for whatever the events miss. One shared set of out-of-context hooks serves every panel window on the UI thread,
+    // so multi-monitor setups do not multiply global WinEvent callbacks.
+    private static readonly WinEventProc s_orderEvent = OnSharedOrderEvent;
+    private static readonly List<WindowsHost> s_hosts = [];
+    private static IntPtr[]? s_hooks;
+    private static bool s_orderCheckPending, s_foregroundPending;
     private static readonly IntPtr DesktopWindow = GetDesktopWindow();
-    private IntPtr Hook(uint winEvent) => SetWinEventHook(winEvent, winEvent, IntPtr.Zero, _orderEvent, 0, 0, 0x0002); // WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
-    private void OnOrderEvent(IntPtr hook, uint winEvent, IntPtr window, int idObject, int idChild, uint thread, uint time)
+    private static IntPtr Hook(uint winEvent) => SetWinEventHook(winEvent, winEvent, IntPtr.Zero, s_orderEvent, 0, 0, 0x0002); // WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+    private static void RegisterSharedHooks(WindowsHost host)
+    {
+        if (!s_hosts.Contains(host)) s_hosts.Add(host);
+        s_hooks ??= [Hook(0x0003), Hook(0x8002), Hook(0x8004)]; // EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_SHOW, EVENT_OBJECT_REORDER
+    }
+    private static void UnregisterSharedHooks(WindowsHost host)
+    {
+        s_hosts.Remove(host);
+        if (s_hosts.Count > 0 || s_hooks is null) return;
+        foreach (var hook in s_hooks) if (hook != IntPtr.Zero) UnhookWinEvent(hook);
+        s_hooks = null;
+    }
+    private static void OnSharedOrderEvent(IntPtr hook, uint winEvent, IntPtr window, int idObject, int idChild, uint thread, uint time)
     {
         // Reorders of the desktop's children only, which are the top-level windows; other events for windows only, not
         // for carets or cursors.
         if (winEvent == 0x8004 ? window != DesktopWindow : idObject != 0 || idChild != 0) return;
         // A window coming to the front may be a program just started: the players' shared process list is taken anew.
-        if (winEvent == 0x0003) { ProcessSnapshot.Expire(); _foregroundPending = true; }
-        if (_orderCheckPending) return;
-        _orderCheckPending = true;
-        _timer.Dispatcher.BeginInvoke(() =>
+        if (winEvent == 0x0003) { ProcessSnapshot.Expire(); s_foregroundPending = true; LastForeground = window; }
+        if (s_orderCheckPending || s_hosts.Count == 0) return;
+        s_orderCheckPending = true;
+        var dispatcher = s_hosts[0]._timer.Dispatcher;
+        dispatcher.BeginInvoke(() =>
         {
-            _orderCheckPending = false; WatchOrder(_window());
-            if (_foregroundPending) { _foregroundPending = false; ForegroundSwitched?.Invoke(); }
+            s_orderCheckPending = false;
+            bool switched = s_foregroundPending;
+            s_foregroundPending = false;
+            for (int i = 0; i < s_hosts.Count; i++)
+            {
+                var host = s_hosts[i];
+                host.WatchOrder(host._window());
+                if (switched) host.ForegroundSwitched?.Invoke();
+            }
         });
     }
-    private bool _foregroundPending;
+    // The last window of another program that came to the front (the hooks skip this process): where a paste from the panel goes
+    // when a click on a capturable panel (DeckSettings.WindowCapture) left no window, or the panel itself, in front.
+    internal static IntPtr LastForeground;
     // After every check of the panel's order, and when another window has taken the foreground (TaskbarMirror).
     public event Action? OrderChecked;
     public event Action? ForegroundSwitched;
@@ -113,16 +135,21 @@ public sealed class WindowsHost : IDisposable
     private readonly Func<Rect?> _island;
     private string _raisedName = "", _raisedPath = "";
     private ScreenContext _raisedKind = ScreenContext.Desktop;
-    // With the display off nothing can be seen or covered, so the poll rests; when it comes on again one check runs at once.
+    // With the display off or the session locked nothing can be seen or covered, so the poll rests; when the screen is seen
+    // again one check runs at once.
     private void DisplayChanged()
     {
-        if (DisplayPower.Off) { _timer.Stop(); return; }
+        if (DisplayPower.Unseen) { _timer.Stop(); return; }
         if (_timer.IsEnabled) return;
         _timer.Start();
         Poll();
     }
-    private void Poll()
+    // A move lays the panel out at temporary positions. Keep the last context and its app for both
+    // the timer and direct reads from ApplySettings, while still watching the window order.
+    internal Func<bool>? HoldContext { get; init; }
+    internal void Poll()
     {
+        if (HoldContext?.Invoke() == true) { WatchOrder(_window()); return; }
         var taken = _taken;
         var context = DetectNow();
         _taken = null;
@@ -393,9 +420,9 @@ public sealed class WindowsHost : IDisposable
         return false;
     }
     // The desktop and the taskbars.
-    private static bool IsShell(IntPtr window) => ClassName(window, stackalloc char[32]) is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd";
+    internal static bool IsShell(IntPtr window) => ClassName(window, stackalloc char[32]) is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd";
     // The window's class name, read into the caller's buffer: the windows are polled several times a second.
-    private static ReadOnlySpan<char> ClassName(IntPtr window, Span<char> buffer) =>
+    internal static ReadOnlySpan<char> ClassName(IntPtr window, Span<char> buffer) =>
         buffer[..Math.Max(0, GetClassName(window, ref Unsafe.As<char, ushort>(ref MemoryMarshal.GetReference(buffer)), buffer.Length))];
     private static string ProcessName(IntPtr window)
     {
@@ -406,20 +433,31 @@ public sealed class WindowsHost : IDisposable
     // notes survive a rotation: zorder.log, then zorder.1.log, zorder.2.log, up to three.
     private const long OrderLogLimit = 262144;
     private const int OrderLogKept = 3;
+    private static Task s_orderLog = Task.CompletedTask;
+    private static readonly object s_orderLogLock = new();
     private static void NoteOrder(string line)
+    {
+        lock (s_orderLogLock)
+        {
+            s_orderLog = s_orderLog.ContinueWith(_ => WriteOrderLog(line), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        }
+    }
+    private static void WriteOrderLog(string line)
     {
         try
         {
-            var file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BrimDeck", "zorder.log");
+            var file = Path.Combine(Core.DataHome.Root, "zorder.log");
             var folder = Path.GetDirectoryName(file);
             if (folder is { Length: > 0 }) Directory.CreateDirectory(folder);
             if (File.Exists(file) && new FileInfo(file).Length >= OrderLogLimit)
+            {
                 for (int i = OrderLogKept - 1; i >= 1; i--)
                 {
                     var from = $"{file}.{i}";
                     if (File.Exists(from)) File.Move(from, $"{file}.{i + 1}", true);
                 }
-            if (File.Exists(file) && new FileInfo(file).Length >= OrderLogLimit) File.Move(file, file + ".1", true);
+                File.Move(file, file + ".1", true);
+            }
             File.AppendAllText(file, line + Environment.NewLine);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
@@ -427,6 +465,7 @@ public sealed class WindowsHost : IDisposable
     // The context right now, without raising ContextChanged; a caller applies it itself, for instance at startup.
     public ScreenContext DetectNow()
     {
+        if (HoldContext?.Invoke() == true) return _taken ?? Current;
         var context = Detect(_monitor());
         // A background full screen is answered for by the window behind the foreground one; every other context by the
         // foreground app the detection has just read.
@@ -444,11 +483,23 @@ public sealed class WindowsHost : IDisposable
     public static (Rect Bounds, Rect Work, double Scale)? MonitorScreen(IntPtr monitor)
     {
         var info = new MONITORINFO { Size = Marshal.SizeOf<MONITORINFO>() };
-        return monitor != IntPtr.Zero && GetMonitorInfo(monitor, ref info) ? Screen(monitor) : null;
+        return monitor != IntPtr.Zero && GetMonitorInfo(monitor, ref info) ? Screen(monitor, info) : null;
     }
     // Moves the window without resizing it, in one step and in device pixels.
     public static void MoveTo(Window window, int x, int y)
         => SetWindowPos(new WindowInteropHelper(window).Handle, IntPtr.Zero, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010); // SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+    // A layered window needs a new backing surface on resize. Changing Width and Height
+    // separately also builds the intermediate surface. WPF updates both properties from WM_SIZE.
+    internal static bool TryResizePanel(Window window, double width, double height)
+    {
+        if (window.WindowState != WindowState.Normal || window.SizeToContent != SizeToContent.Manual ||
+            PresentationSource.FromVisual(window) is not HwndSource { CompositionTarget: { } target } source) return false;
+        var pixels = target.TransformToDevice.Transform(new Vector(width, height));
+        int w = (int)Math.Round(pixels.X, MidpointRounding.AwayFromZero);
+        int h = (int)Math.Round(pixels.Y, MidpointRounding.AwayFromZero);
+        const uint noMove = 0x0002, noZOrder = 0x0004, noActivate = 0x0010;
+        return w > 0 && h > 0 && SetWindowPos(source.Handle, IntPtr.Zero, 0, 0, w, h, noMove | noZOrder | noActivate);
+    }
     // Raises a visible panel once, preserving focus and display/hide rules; an ordinary panel (topmost false) stays ordinary,
     // in front of the other ordinary windows, the window in use included.
     public static void RaiseOnce(Window window, bool topmost = true)
@@ -458,10 +509,14 @@ public sealed class WindowsHost : IDisposable
         SetWindowPos(handle, new IntPtr(topmost ? -1 : 0), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
     }
     // Whether the window under a point, in screen physical pixels, belongs to this app.
+    // The drop helper's window (DropHelper), laid over a panel during a drag while BrimDeck runs as administrator: it belongs to
+    // another process but stands for the panel, so it neither covers the panel nor counts as another app's window.
+    internal static IntPtr RelayWindow { get; set; }
     public static bool OwnWindowAt(Point point)
     {
         var hit = WindowFromPoint(new POINT { X = (int)point.X, Y = (int)point.Y });
         if (hit == IntPtr.Zero) return false;
+        if (hit == RelayWindow) return true;
         GetWindowThreadProcessId(hit, out var pid);
         return pid == Environment.ProcessId;
     }
@@ -474,7 +529,7 @@ public sealed class WindowsHost : IDisposable
         var hit = WindowFromPoint(new POINT { X = (int)point.X, Y = (int)point.Y });
         if (handle == IntPtr.Zero || hit == IntPtr.Zero) return false;
         hit = GetAncestor(hit, 2); // GA_ROOT
-        if (hit == handle) return false;
+        if (hit == handle || hit == RelayWindow) return false;
         GetWindowThreadProcessId(hit, out var pid);
         if (pid == Environment.ProcessId) return false;
         for (var above = GetWindow(handle, 3); above != IntPtr.Zero; above = GetWindow(above, 3))
@@ -500,6 +555,10 @@ public sealed class WindowsHost : IDisposable
     {
         var info = new MONITORINFO { Size = Marshal.SizeOf<MONITORINFO>() };
         GetMonitorInfo(monitor, ref info);
+        return Screen(monitor, info);
+    }
+    private static (Rect Bounds, Rect Work, double Scale) Screen(IntPtr monitor, MONITORINFO info)
+    {
         GetDpiForMonitor(monitor, 0, out var dpi, out _);
         return (info.Monitor.ToRect(), info.Work.ToRect(), dpi > 0 ? dpi / 96.0 : 1);
     }
@@ -507,16 +566,22 @@ public sealed class WindowsHost : IDisposable
     { GetCursorPos(out var point); return new Point(point.X, point.Y); }
     // Clicking a capturable overlay can leave Windows with no foreground window, or with the overlay itself
     // in front. While the pointer is on that open panel, keep evaluating the window the user was working in.
+    // The panel itself in front is never the user's app either: it took the foreground to be typed in (the planner's form, the
+    // clipboard's search), and the window before it is still the one the user works in. Read as the panel, the context could turn
+    // to the desktop or a background full screen, and turn back once the typing ended and that window got the keyboard back; a
+    // change of context closes an open panel even under the pointer (issue 326).
     internal IntPtr ForegroundForRules(IntPtr foreground)
     {
-        if (foreground != IntPtr.Zero && foreground != _window())
+        var own = _window();
+        if (foreground != IntPtr.Zero && foreground != own)
         {
             GetWindowThreadProcessId(foreground, out var pid);
             _previousForeground = (foreground, pid);
             return foreground;
         }
         var (previous, previousPid) = _previousForeground;
-        if (previousPid != 0 && _interactingWithCapturePanel?.Invoke() == true && IsWindowVisible(previous) && !IsIconic(previous))
+        bool panelInFront = foreground != IntPtr.Zero && foreground == own;
+        if (previousPid != 0 && (panelInFront || _interactingWithCapturePanel?.Invoke() == true) && IsWindowVisible(previous) && !IsIconic(previous))
         {
             GetWindowThreadProcessId(previous, out var pid);
             if (pid == previousPid && (DwmGetWindowAttribute(previous, 14, out int cloaked, sizeof(int)) != 0 || cloaked == 0))
@@ -544,7 +609,7 @@ public sealed class WindowsHost : IDisposable
             if (background is null)
             {
                 bool behind = _backgroundWindows?.Invoke() != false;
-                var filled = behind ? BackgroundFilled(monitor, foreground) : IntPtr.Zero;
+                var (filled, filledKind) = behind ? BackgroundFilled(monitor, foreground) : (IntPtr.Zero, ScreenContext.Desktop);
                 background = filled != IntPtr.Zero ? ScreenContext.BackgroundFullscreen
                     : behind && area is { } place && AnyOccupies(place) ? ScreenContext.Occupied : ScreenContext.Desktop;
                 if (filled != IntPtr.Zero)
@@ -553,7 +618,7 @@ public sealed class WindowsHost : IDisposable
                     // travel with the answer: an app that asked to keep the panel's style is then left alone here too.
                     GetWindowThreadProcessId(filled, out var filledPid);
                     DescribeBackground(filled, filledPid, out _backgroundName, out _backgroundPath);
-                    _backgroundKind = KindOf(filled, monitor);
+                    _backgroundKind = filledKind;
                 }
             }
             return background.Value;
@@ -581,6 +646,9 @@ public sealed class WindowsHost : IDisposable
     private static bool Occupies(IntPtr window, Rect area)
     {
         if ((GetWindowLongPtr(window, -20).ToInt64() & 0xA0) != 0) return false; // WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW
+        // Fast local bounds prefilter: extended frame bounds lie inside GetWindowRect, so non-overlapping windows skip DWM IPC.
+        if (GetWindowRect(window, out var wr) && (wr.Right <= wr.Left || wr.Bottom <= wr.Top
+            || wr.Left >= area.Right || wr.Right <= area.Left || wr.Top >= area.Bottom || wr.Bottom <= area.Top)) return false;
         if (DwmGetWindowAttribute(window, 9, out RECT r, Marshal.SizeOf<RECT>()) != 0 && !GetWindowRect(window, out r)) return false;
         return r.Right > r.Left && r.Bottom > r.Top
             && r.Left < area.Right && r.Right > area.Left && r.Top < area.Bottom && r.Bottom > area.Top;
@@ -591,10 +659,12 @@ public sealed class WindowsHost : IDisposable
     {
         for (var window = GetTopWindow(IntPtr.Zero); window != IntPtr.Zero; window = GetWindow(window, 2)) // GW_HWNDNEXT
         {
-            if (!IsWindowVisible(window) || IsIconic(window) || !Occupies(window, area)) continue;
-            if (DwmGetWindowAttribute(window, 14, out int cloaked, sizeof(int)) == 0 && cloaked != 0) continue;
+            if (!IsWindowVisible(window) || IsIconic(window)) continue;
+            if ((GetWindowLongPtr(window, -20).ToInt64() & 0xA0) != 0) continue;
             GetWindowThreadProcessId(window, out var pid);
             if (pid == Environment.ProcessId || IsShell(window)) continue;
+            if (!Occupies(window, area)) continue;
+            if (DwmGetWindowAttribute(window, 14, out int cloaked, sizeof(int)) == 0 && cloaked != 0) continue;
             return true;
         }
         return false;
@@ -604,52 +674,41 @@ public sealed class WindowsHost : IDisposable
     // filled window is partly hidden behind it, which is what the user opened it for. Excluded: the desktop shell, tool
     // windows, our own windows, minimised windows and the ones the window manager keeps cloaked (the windows of other
     // virtual desktops are still "visible" to the API).
-    private static IntPtr BackgroundFilled(IntPtr monitor, IntPtr foreground)
+    private static (IntPtr Window, ScreenContext Kind) BackgroundFilled(IntPtr monitor, IntPtr foreground)
     {
         var info = new MONITORINFO { Size = Marshal.SizeOf<MONITORINFO>() };
-        if (!GetMonitorInfo(monitor, ref info)) return IntPtr.Zero;
+        if (!GetMonitorInfo(monitor, ref info)) return (IntPtr.Zero, ScreenContext.Desktop);
         var found = IntPtr.Zero;
+        var kind = ScreenContext.Desktop;
         EnumWindows((window, _) =>
         {
             if (window == foreground) return true;
             if (!IsWindowVisible(window) || IsIconic(window)) return true;
             if ((GetWindowLongPtr(window, -20).ToInt64() & 0x00000080) != 0) return true;              // WS_EX_TOOLWINDOW
             if (MonitorFromWindow(window, 2) != monitor) return true;
-            // A maximised window counts here too. The island is a topmost strip at the top of the screen, so a window that
-            // fills the screen is partly hidden behind it even when that window is not in front — the case reported for a
-            // browser left maximised behind another app. Only the window the user is actually working in is excluded, by
-            // being the foreground window itself.
-            //
-            // A maximised window fills the work area, not the monitor: with a taskbar on screen its rectangle stops above
-            // the taskbar, so testing it against the monitor rectangle would never match. IsZoomed answers it directly.
-            if (DwmGetWindowAttribute(window, 9, out RECT rect, Marshal.SizeOf<RECT>()) != 0) GetWindowRect(window, out rect);
-            var coversMonitor = rect.Left <= info.Monitor.Left + 2 && rect.Top <= info.Monitor.Top + 2
-                             && rect.Right >= info.Monitor.Right - 2 && rect.Bottom >= info.Monitor.Bottom - 2;
-            var caption = (GetWindowLongPtr(window, -16).ToInt64() & 0x00C00000) != 0;
-            // Maximised, or frameless across the whole monitor (browser F11, a borderless game, a full-screen video).
-            if (!IsZoomed(window) && !(coversMonitor && !caption)) return true;
+            // Fast local checks before DWM IPC: maximized windows match directly, and non-maximized captioned windows never do.
+            bool zoomed = IsZoomed(window);
+            ScreenContext matchedKind;
+            if (zoomed) matchedKind = ScreenContext.Maximized;
+            else
+            {
+                bool caption = (GetWindowLongPtr(window, -16).ToInt64() & 0x00C00000) != 0;
+                if (caption) return true;
+                if (DwmGetWindowAttribute(window, 9, out RECT rect, Marshal.SizeOf<RECT>()) != 0) GetWindowRect(window, out rect);
+                bool coversMonitor = rect.Left <= info.Monitor.Left + 2 && rect.Top <= info.Monitor.Top + 2
+                                  && rect.Right >= info.Monitor.Right - 2 && rect.Bottom >= info.Monitor.Bottom - 2;
+                if (!coversMonitor) return true;
+                matchedKind = ScreenContext.Borderless;
+            }
             // Asked only of a window that fills the screen, which few do.
             if (DwmGetWindowAttribute(window, 14, out int cloaked, sizeof(int)) == 0 && cloaked != 0) return true;
             GetWindowThreadProcessId(window, out var pid);
             if (pid == Environment.ProcessId || IsShell(window)) return true;
             found = window;
+            kind = matchedKind;
             return false;
         }, IntPtr.Zero);
-        return found;
-    }
-    // The way a background window fills the screen, in the same terms the foreground context is read in, so that the
-    // app's own rule can answer for it: a frameless window across the whole monitor is Borderless, a maximised one is
-    // Maximized. The two tests that accept the window above are the ones deciding here, so an accepted window never
-    // reads as Desktop.
-    private static ScreenContext KindOf(IntPtr window, IntPtr monitor)
-    {
-        var info = new MONITORINFO { Size = Marshal.SizeOf<MONITORINFO>() };
-        if (!GetMonitorInfo(monitor, ref info)) return ScreenContext.Desktop;
-        if (DwmGetWindowAttribute(window, 9, out RECT rect, Marshal.SizeOf<RECT>()) != 0) GetWindowRect(window, out rect);
-        var coversMonitor = rect.Left <= info.Monitor.Left + 2 && rect.Top <= info.Monitor.Top + 2
-                         && rect.Right >= info.Monitor.Right - 2 && rect.Bottom >= info.Monitor.Bottom - 2;
-        var caption = (GetWindowLongPtr(window, -16).ToInt64() & 0x00C00000) != 0;
-        return ScreenPolicy.Classify(false, coversMonitor, caption, IsZoomed(window));
+        return (found, kind);
     }
     // A window's process name and executable, read once per window. Both reads can fail when the process exited, runs as
     // administrator or has another bitness; the name alone still matches a saved exception. The foreground window and the
@@ -696,7 +755,7 @@ public sealed class WindowsHost : IDisposable
     {
         DisplayPower.Changed -= DisplayChanged;
         _timer.Stop(); _desktopSettle.Stop(); _lowerAgain.Stop();
-        foreach (var hook in _hooks) if (hook != IntPtr.Zero) UnhookWinEvent(hook);
+        UnregisterSharedHooks(this);
     }
     [StructLayout(LayoutKind.Sequential)] private struct POINT { public int X, Y; }
     [StructLayout(LayoutKind.Sequential)] private struct RECT

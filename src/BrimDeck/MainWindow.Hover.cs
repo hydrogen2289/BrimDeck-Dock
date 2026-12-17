@@ -30,13 +30,38 @@ public partial class MainWindow
         return (zone.Top, zone.Height, zone.Left, zone.Width);
     }
 
+    // Lays the HoverExtension strip across and decides whether it takes clicks, for LayoutExpansion (which then sets its height
+    // and offset) and for a pass-through change made without a layout (ClickThroughChanged). Collapsed, it covers the box above
+    // (Stage coordinates; HoverZone starts at the island's left edge). Open, it stretches across the island and shrinks to
+    // nothing, as the NaN box asks. Returns the box and whether the strip stretches.
+    private ((double Top, double Height, double Left, double Width) Box, bool Stretch) PlaceHoverStrip(bool expanded, bool indicator)
+    {
+        var box = HoverExtensionBox(expanded);
+        bool stretch = double.IsNaN(box.Left) || double.IsNaN(box.Width);
+        HoverExtension.HorizontalAlignment = stretch ? HorizontalAlignment.Stretch : HorizontalAlignment.Left;
+        HoverExtension.Width = stretch ? double.NaN : Math.Max(0, box.Width);
+        // Collapsed, hovering is detected by polling the cursor (TrackPointer), so the strip is not drawn: its nearly transparent
+        // pixels would still catch clicks for this layered window (Windows only lets clicks through fully transparent pixels).
+        // The indicator that a click opens (ClickToExpand) is the exception: it is a few pixels thick and stands off the screen's
+        // edge, so the strip takes the clicks around it, up to the edge, where the pointer pushed against the edge lands.
+        bool strip = expanded || indicator && Settings.ClickToExpand && !_preview && !ClickThrough;
+        HoverExtension.IsHitTestVisible = strip;
+        HoverExtension.Visibility = strip ? Visibility.Visible : Visibility.Hidden;
+        return (box, stretch);
+    }
+
+    // A capsule docked at the bottom bridges to the frame's edge (MainWindow.Edge.cs).
+    internal DipRect CompactHoverZone => CollapsedHover.Zone(Collapsed.Style, Collapsed.Surface,
+        Collapsed.Style == CompactStyle.Capsule && _frame.Edge != ScreenEdge.Top ? 0 : WorkDip.Y);
+
     // The collapsed shape is relative to the monitor's top-left corner. Stage starts at the window's corner, which Place puts
     // at the top of the monitor and _windowOffset DIPs to the right of its left edge; the island is drawn with the same offset.
     private Rect HoverZoneOnStage()
     {
-        // A capsule docked with the bottom bridges to the line it is docked with (MainWindow.Edge.cs), the frame's edge.
-        var zone = CollapsedHover.Zone(Collapsed.Style, Collapsed.Surface, Collapsed.Style == CompactStyle.Capsule && _frame.Edge != ScreenEdge.Top ? 0 : WorkDip.Y);
-        return new Rect(zone.X - _windowOffset, zone.Y, Math.Max(0, zone.Width), Math.Max(0, zone.Height));
+        var zone = CompactHoverZone;
+        // The indicator's unread dot is part of it for the pointer (MainWindow.LineDot.cs).
+        double dot = Math.Max(0, LineDotReach - CollapsedHover.LinePadX);
+        return new Rect(zone.X - _windowOffset, zone.Y, Math.Max(0, zone.Width + dot), Math.Max(0, zone.Height));
     }
 
     // ---- The part under the pointer (DefaultDeckPage.Hover) ----
@@ -52,6 +77,10 @@ public partial class MainWindow
         CompactPart.Devices => new(DeckPage.Devices),
         CompactPart.Rings => new(DeckPage.Usage),
         CompactPart.Transfer => new(DeckPage.Clipboard, Files: true),
+        CompactPart.Notices => new(DeckPage.Notices),
+        CompactPart.Agents => new(DeckPage.Notices),
+        CompactPart.Agenda => new(DeckPage.Agenda),
+        CompactPart.Weather => new(DeckPage.Weather),
         _ => new(null),
     };
 
@@ -74,7 +103,7 @@ public partial class MainWindow
     // none still leaves the pointer that much room to be seen coming.
     private Rect HoverApproachOnStage()
     {
-        double reach = Math.Max(MinApproach, IslandShadow.Effect is DropShadowEffect shadow ? shadow.BlurRadius + shadow.ShadowDepth : 0);
+        double reach = Math.Max(MinApproach, IslandShadow.ShadowReach);
         var area = SurfaceOnStage();
         area.Inflate(reach, reach);
         area.Union(HoverZoneOnStage());
@@ -88,32 +117,89 @@ public partial class MainWindow
     // only the place along the edge decides, however fast the pointer came in. Neighbours that open the same page (a side edge's
     // reading lines) are one part. A part that glides partly out of a notch (ColumnCarousel) answers only for what is still inside.
     // Same: every part that opens the same as the one found, itself among them, in order along the surface.
+    private int _hoverPartsVersion, _hoverCachedVersion = -1;
+    private Rect _hoverCachedSurface;
+    private List<(List<FrameworkElement> Elements, HoverPart Part, double Start, double End)>? _hoverPartsCache;
+    private (double Start, double End)[] _hoverCachedSpans = [];
+    private Point _hoverLastCursor = new(double.NaN, double.NaN);
+    private void InvalidateHoverParts() { _hoverPartsVersion++; _hoverLastCursor = new(double.NaN, double.NaN); }
+
     private (List<List<FrameworkElement>> Same, HoverPart Part)? HoverPartAt(double along)
     {
         var surface = SurfaceOnStage();
-        var found = new List<(FrameworkElement Element, HoverPart Part, double Start, double End)>();
-        // A quota notice takes the row's place (LayoutCompactAlert): it is about the usage, and is one part.
-        IEnumerable<FrameworkElement> elements = CompactRings.IsVisible ? HoverPartElements(CompactRings) : CompactAlert.IsVisible ? [CompactAlert] : [];
-        foreach (var element in elements)
+        List<(List<FrameworkElement> Elements, HoverPart Part, double Start, double End)> parts;
+        (double Start, double End)[] spans;
+        if (_columnCarousel is null && _hoverPartsCache is not null && _hoverCachedVersion == _hoverPartsVersion && _hoverCachedSurface == surface)
         {
-            if (!element.IsVisible || element.ActualWidth <= 0 || element.ActualHeight <= 0) continue;
+            parts = _hoverPartsCache;
+            spans = _hoverCachedSpans;
+        }
+        else
+        {
+            var found = new List<(FrameworkElement Element, HoverPart Part, double Start, double End)>();
+            IEnumerable<FrameworkElement> elements = CompactRings.IsVisible ? HoverPartElements(CompactRings) : [];
+            foreach (var element in elements)
+            {
+                if (!element.IsVisible || element.ActualWidth <= 0 || element.ActualHeight <= 0) continue;
+                Rect box;
+                try { box = element.TransformToAncestor(Stage).TransformBounds(new Rect(0, 0, element.ActualWidth, element.ActualHeight)); }
+                catch (InvalidOperationException) { continue; }
+                double start = Math.Max(box.Left, surface.Left), end = Math.Min(box.Right, surface.Right);
+                if (end > start) found.Add((element, (HoverPart)element.Tag, start, end));
+            }
+            found.Sort((a, b) => a.Start.CompareTo(b.Start));
+            parts = [];
+            foreach (var (element, part, start, end) in found)
+            {
+                if (parts.Count > 0 && parts[^1].Part == part) { parts[^1].Elements.Add(element); parts[^1] = parts[^1] with { End = Math.Max(parts[^1].End, end) }; }
+                else parts.Add(([element], part, start, end));
+            }
+            spans = new (double, double)[parts.Count];
+            for (int i = 0; i < parts.Count; i++) spans[i] = (parts[i].Start, parts[i].End);
+            if (_columnCarousel is null)
+            {
+                _hoverPartsCache = parts;
+                _hoverCachedSpans = spans;
+                _hoverCachedVersion = _hoverPartsVersion;
+                _hoverCachedSurface = surface;
+            }
+        }
+        int at = CollapsedHover.PartAt(spans, along);
+        if (at < 0) return null;
+        var chosen = parts[at].Part;
+        var same = new List<List<FrameworkElement>>();
+        for (int i = 0; i < parts.Count; i++) if (parts[i].Part == chosen) same.Add(parts[i].Elements);
+        return (same, chosen);
+    }
+
+    // Which collapsed part an element of the row or the column shows (CompactPart, or "cover"), for a notice that takes a part's place
+    // (CompactPartBounds); HoverPart only says what the part opens.
+    private static readonly DependencyProperty CompactPartOfProperty = DependencyProperty.RegisterAttached("CompactPartOf", typeof(object), typeof(MainWindow));
+
+    // The frame of the edge the island hangs from, in which Collapsed.Surface and CompactPartBounds are given (MainWindow.Edge.cs).
+    internal EdgeFrame Frame => _frame;
+
+    // Where a collapsed part is on the island now, in DIPs from the monitor's top-left corner (as Collapsed.Surface): in the row, its
+    // stretch of the island from top to bottom; in the column, its lines. Null when the part is not shown, or the island has no
+    // parts (the indicator, an open panel, a quota notice in the row's place).
+    internal Rect? CompactPartBounds(CompactPart part)
+    {
+        if (_expanded || Collapsed.Style == CompactStyle.Line || !CompactRings.IsVisible || PresentationSource.FromVisual(Stage) is null) return null;
+        var surface = new Rect(Collapsed.Surface.X, Collapsed.Surface.Y, Math.Max(0, Collapsed.Surface.Width), Math.Max(0, Collapsed.Surface.Height));
+        Rect found = Rect.Empty;
+        foreach (var element in HoverPartElements(CompactRings))
+        {
+            if (!Equals(element.GetValue(CompactPartOfProperty), part) || !element.IsVisible || element.ActualWidth <= 0 || element.ActualHeight <= 0) continue;
             Rect box;
             try { box = element.TransformToAncestor(Stage).TransformBounds(new Rect(0, 0, element.ActualWidth, element.ActualHeight)); }
             catch (InvalidOperationException) { continue; }
-            double start = Math.Max(box.Left, surface.Left), end = Math.Min(box.Right, surface.Right);
-            if (end > start) found.Add((element, element == CompactAlert ? new HoverPart(DeckPage.Usage) : (HoverPart)element.Tag, start, end));
+            box.Offset(_windowOffset, 0);
+            if (VisualTreeHelper.GetParent(element) is Grid row && ReferenceEquals(VisualTreeHelper.GetParent(row), CompactRings)) box = new Rect(box.X, surface.Y, box.Width, surface.Height);
+            found.Union(box);
         }
-        found.Sort((a, b) => a.Start.CompareTo(b.Start));
-        var parts = new List<(List<FrameworkElement> Elements, HoverPart Part, double Start, double End)>();
-        foreach (var (element, part, start, end) in found)
-        {
-            if (parts.Count > 0 && parts[^1].Part == part) { parts[^1].Elements.Add(element); parts[^1] = parts[^1] with { End = Math.Max(parts[^1].End, end) }; }
-            else parts.Add(([element], part, start, end));
-        }
-        int at = CollapsedHover.PartAt([.. parts.Select(part => (part.Start, part.End))], along);
-        if (at < 0) return null;
-        var chosen = parts[at].Part;
-        return ([.. parts.Where(part => part.Part == chosen).Select(part => part.Elements)], chosen);
+        if (found.IsEmpty) return null;
+        found.Intersect(surface);
+        return found.IsEmpty || found.Width < 1 ? null : found;
     }
 
     // The tagged parts of the collapsed content, however deep; a tagged part's own children are not parts.
@@ -155,9 +241,15 @@ public partial class MainWindow
     // whether another window lies over the pointer, asked only once it is near.
     private bool TrackHoverFrame(Point cursor, bool allowed, Func<bool> covered)
     {
-        if (!allowed || !OpensOnHoverPart || _expanded || PresentationSource.FromVisual(Stage) is null) { HideHoverFrame(); return false; }
+        if (!allowed || !OpensOnHoverPart || _expanded || PresentationSource.FromVisual(Stage) is null) { HideHoverFrame(); _hoverLastCursor = new(double.NaN, double.NaN); return false; }
+        if (cursor == _hoverLastCursor && _columnCarousel is null && _hoverCachedVersion == _hoverPartsVersion)
+        {
+            if (covered()) { HideHoverFrame(); _hoverLastCursor = new(double.NaN, double.NaN); return false; }
+            return _hoverFrameShown;
+        }
         var point = Stage.PointFromScreen(cursor);
-        if (!HoverApproachOnStage().Contains(point) || covered()) { HideHoverFrame(); return false; }
+        if (!HoverApproachOnStage().Contains(point) || covered()) { HideHoverFrame(); _hoverLastCursor = new(double.NaN, double.NaN); return false; }
+        _hoverLastCursor = cursor;
         if (HoverPartAt(point.X) is { Part.Page: { } page } found && DeckPages.Shown(Settings, page)) ShowHoverFrame(found.Same);
         else HideHoverFrame();
         return true;
@@ -192,14 +284,14 @@ public partial class MainWindow
         if (_hoverFrames is null)
         {
             _hoverFrames = new Grid { IsHitTestVisible = false, Opacity = 0, Visibility = Visibility.Hidden };
-            IslandContent.Children.Insert(IslandContent.Children.IndexOf(Compact) + 1, _hoverFrames);
+            ContentLayer.Children.Insert(ContentLayer.Children.IndexOf(Compact) + 1, _hoverFrames);
         }
         var ink = Look.ColorOf("textPrimary");
         bool recolor = ink != _hoverFrameInk || _hoverFill is null;
         if (recolor)
         {
             _hoverFrameInk = ink;
-            _hoverFill = Frozen(Color.FromArgb(0x1C, ink.R, ink.G, ink.B)); _hoverStroke = Frozen(Color.FromArgb(0x4A, ink.R, ink.G, ink.B));
+            _hoverFill = UI.Brush(Color.FromArgb(0x1C, ink.R, ink.G, ink.B)); _hoverStroke = UI.Brush(Color.FromArgb(0x4A, ink.R, ink.G, ink.B));
         }
         Brush fill = _hoverFill!, edge = _hoverStroke!;
         while (_hoverFrames.Children.Count < frames.Count)
@@ -224,11 +316,10 @@ public partial class MainWindow
             var margin = new Thickness(frame.Left, frame.Top, 0, 0);
             if (glide && was)
             {
-                var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
                 var span = TimeSpan.FromMilliseconds(HoverFrameGlide);
-                border.BeginAnimation(MarginProperty, new ThicknessAnimation(margin, span) { EasingFunction = ease }, HandoffBehavior.SnapshotAndReplace);
-                border.BeginAnimation(WidthProperty, new DoubleAnimation(frame.Width, span) { EasingFunction = ease }, HandoffBehavior.SnapshotAndReplace);
-                border.BeginAnimation(HeightProperty, new DoubleAnimation(frame.Height, span) { EasingFunction = ease }, HandoffBehavior.SnapshotAndReplace);
+                border.BeginAnimation(MarginProperty, new ThicknessAnimation(margin, span) { EasingFunction = HoverEaseOut }, HandoffBehavior.SnapshotAndReplace);
+                border.BeginAnimation(WidthProperty, new DoubleAnimation(frame.Width, span) { EasingFunction = HoverEaseOut }, HandoffBehavior.SnapshotAndReplace);
+                border.BeginAnimation(HeightProperty, new DoubleAnimation(frame.Height, span) { EasingFunction = HoverEaseOut }, HandoffBehavior.SnapshotAndReplace);
             }
             else
             {
@@ -239,9 +330,9 @@ public partial class MainWindow
         }
         _hoverFrameAt.Clear(); _hoverFrameAt.AddRange(frames);
         if (_hoverFrameShown) return;
-        _hoverFrameShown = true;
+        _hoverFrameShown = true; RowLayer.Check(this);
         _hoverFrames.Visibility = Visibility.Visible;
-        if (Animates) _hoverFrames.BeginAnimation(OpacityProperty, new DoubleAnimation(1, TimeSpan.FromMilliseconds(HoverFrameFade)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } }, HandoffBehavior.SnapshotAndReplace);
+        if (Animates) _hoverFrames.BeginAnimation(OpacityProperty, new DoubleAnimation(1, TimeSpan.FromMilliseconds(HoverFrameFade)) { EasingFunction = HoverEaseOut }, HandoffBehavior.SnapshotAndReplace);
         else SetImmediate(_hoverFrames, OpacityProperty, 1d);
     }
 
@@ -252,15 +343,12 @@ public partial class MainWindow
         _hoverFrameShown = false; _hoverFrameAt.Clear();
         void Gone() { foreach (UIElement border in frames.Children) border.Visibility = Visibility.Collapsed; frames.Visibility = Visibility.Hidden; }
         if (!Animates) { SetImmediate(frames, OpacityProperty, 0d); Gone(); return; }
-        var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(HoverFrameFade)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
+        var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(HoverFrameFade)) { EasingFunction = HoverEaseIn };
         fade.Completed += (_, _) => { if (!_hoverFrameShown) Gone(); };
         frames.BeginAnimation(OpacityProperty, fade, HandoffBehavior.SnapshotAndReplace);
     }
 
-    private static SolidColorBrush Frozen(Color color)
-    {
-        var brush = new SolidColorBrush(color);
-        brush.Freeze();
-        return brush;
-    }
+    private static readonly CubicEase HoverEaseOut = FrozenEase(EasingMode.EaseOut);
+    private static readonly CubicEase HoverEaseIn = FrozenEase(EasingMode.EaseIn);
+    private static CubicEase FrozenEase(EasingMode mode) { var ease = new CubicEase { EasingMode = mode }; ease.Freeze(); return ease; }
 }

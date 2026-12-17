@@ -9,7 +9,6 @@ public sealed record LanPng(byte[] Bytes, int Width, int Height)
     public const int MaxSide = 8192;
     public const int MaxPixels = 16_777_216;
     private static ReadOnlySpan<byte> Signature => [137, 80, 78, 71, 13, 10, 26, 10];
-    private static readonly uint[] CrcTable = MakeCrcTable();
 
     public static bool Fits(int width, int height, int bytes) =>
         width is > 0 and <= MaxSide && height is > 0 and <= MaxSide &&
@@ -38,7 +37,7 @@ public sealed record LanPng(byte[] Bytes, int Width, int Height)
             var type = remaining.Slice(4, 4);
             var data = remaining.Slice(8, length);
             var chunk = remaining[..(length + 12)];
-            if (Crc(remaining.Slice(4, 4 + length)) != BinaryPrimitives.ReadUInt32BigEndian(chunk[^4..]))
+            if (WeTypeRelayCrypto.Crc32(remaining.Slice(4, 4 + length)) != BinaryPrimitives.ReadUInt32BigEndian(chunk[^4..]))
                 throw new InvalidDataException("Invalid PNG checksum.");
             if (width == 0 && !type.SequenceEqual("IHDR"u8))
                 throw new InvalidDataException("PNG is missing its header.");
@@ -115,24 +114,5 @@ public sealed record LanPng(byte[] Bytes, int Width, int Height)
             if (row[0] > 4) throw new InvalidDataException("Invalid PNG row filter.");
         }
         if (decoded.ReadByte() != -1) throw new InvalidDataException("PNG expands beyond its declared dimensions.");
-    }
-
-    private static uint Crc(ReadOnlySpan<byte> bytes)
-    {
-        uint crc = uint.MaxValue;
-        foreach (byte value in bytes) crc = CrcTable[(byte)(crc ^ value)] ^ (crc >> 8);
-        return ~crc;
-    }
-
-    private static uint[] MakeCrcTable()
-    {
-        var table = new uint[256];
-        for (uint value = 0; value < table.Length; value++)
-        {
-            uint crc = value;
-            for (int bit = 0; bit < 8; bit++) crc = (crc & 1) == 0 ? crc >> 1 : (crc >> 1) ^ 0xEDB88320U;
-            table[value] = crc;
-        }
-        return table;
     }
 }

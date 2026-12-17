@@ -16,7 +16,8 @@ public sealed partial class SettingsWindow
 
     private void DismissPreviewOutsideControl(object? source)
     {
-        if (_page is 1 or 2 or ThemePage or MonitorSettingsPage or ShelfLayoutSettingsPage && (source is not DependencyObject control || !(bool)control.GetValue(PreviewControlProperty)))
+        // The general page holds the transparency's sliders (SettingsTransparency); the panel shown for them ends on a press elsewhere.
+        if (_page is 0 or 1 or 2 or ThemePage or MonitorSettingsPage or ShelfLayoutSettingsPage && (source is not DependencyObject control || !(bool)control.GetValue(PreviewControlProperty)))
             QueuePreviewDismissal();
     }
 
