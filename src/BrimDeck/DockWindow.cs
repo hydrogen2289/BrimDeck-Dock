@@ -385,7 +385,10 @@ internal sealed class DockWindow : Window
 
         double previousWidth = _widthDip;
         _widthDip = DockModel.Width(_cells.Select(c => c.Width));
-        _heightDip = Thickness + Gap + ShadowRoom;
+        double rawHeightDip = Thickness + Gap + ShadowRoom;
+        // Snap the window's height down to whole device pixels so the strip lands on an exact pixel count (for
+        // example 49 DIP of thickness at 150% gives 112 px rather than 112.5 rounding up to 113).
+        _heightDip = Math.Floor(rawHeightDip * _scale) / _scale;
         // The dock is only as long as its cells: when that changes it springs to the new length, staying centred
         // (PixelPerch bar.rs: spring_to). The first layout and a DPI move land at once.
         bool spring = _widthReady && Animate && IsVisible && Math.Abs(previousWidth - _widthDip) > 0.5;

@@ -229,3 +229,7 @@ ISCC.exe -dAppVersion=1.4.3 "-dSourceDir=<pub>" "-o<out>" installer/BrimDeck.iss
 
 - 用户要求“现在的状态下 dock 高度不变 把 dock 上的图标变大”：`DockMetrics` 图标整体放大——`IconSize 20→28`、`SearchIconSize 19→26`、`StatusIconSize 15→18`、`TrayIconSize/BatteryIconSize 16→19`、`LogoSize 16→22`；配套 `ButtonWidth 36→46`、`HighlightSize 28→36`、`HighlightRadius 7→9`、`DividerWidth 13→15`、`TailWidth 30→34`、`LangWidth 48→52`、`BatteryWidth 62→68`、`ClockWidth 74→78`、`SpeedWidth 46→50`、`DesktopWidth 22→24`、`TwoLineHighlight 34→40`、`ClockTextSize 12→13`、`SpeedTextSize 11→12`、`LineHeight 16→18`、`BadgeTextSize 9→10`、`BadgeHeight 13→15`、`LogoGap 1.5→2`、`LogoRadius 1.5→2`。Dock 厚度与高度不变（当前 60 DIP，窗口 129px）。
 - 测试 `DockTests` 的尺寸与 PillInset 断言同步更新；构建 0 警告 0 错误，2446 项全过；发布并安装 1.7.3。
+
+## 1.7.4：Dock 高度 129px → 112px（2026-12-18）
+- 用户要求 Dock 高度降到 112px、图标尺寸不变：所有 profile 的 DockThickness 60→49；DockWindow 的 _heightDip 按整数设备像素向下取整（75 DIP × 1.5 = 112.5 → 112px）。应用图标仍为 28 DIP。
+- 构建 0 警告 0 错误，2446 项测试全过；发布安装 1.7.4，实测窗口高度 112px。
