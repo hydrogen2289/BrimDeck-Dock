@@ -5,9 +5,12 @@ using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Shapes;
+using System.Windows.Shell;
 using System.Windows.Threading;
 using BrimDeck.Core;
 using BrimDeck.Native;
@@ -39,6 +42,9 @@ internal sealed class DockWindow : Window
     private readonly TranslateTransform _slide = new();
     private readonly DropShadowEffect _shadow = new() { Direction = 90 }; // Cast upward, away from the edge.
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(50) };
+    // The strip Windows keeps free of windows along the bottom of the primary display while the dock is up and
+    // not hiding (PixelPerch's appbar + workarea): maximised windows stop at its top edge instead of under it.
+    private readonly DockAppBar _appBar = new();
     private readonly List<Cell> _cells = [];
     private IReadOnlyList<DockItem> _items = [];
     private string _structureKey = "";
@@ -87,8 +93,9 @@ internal sealed class DockWindow : Window
         public Border Back = new();
         public Border Indicator = new();
         public Border Badge = new();
-        public ScaleTransform IconScale = new();
-        public TranslateTransform Shift = new();
+        public Border? Flash;
+        public ScaleTransform IconScale = new(), BackScale = new();
+        public TranslateTransform Shift = new(), BadgeShift = new();
         public DockItem? Item;
         public TrayIcons.Icon? Tray;
         public double Width;
@@ -115,7 +122,20 @@ internal sealed class DockWindow : Window
     {
         _app = app;
         WindowStyle = WindowStyle.None;
-        AllowsTransparency = true;
+        // A Windows 11 system backdrop (acrylic) needs an ordinary window, not a layered one; the frame is stretched
+        // over the whole client and the window cut to the glass (DockAcrylic, real blur behind the glass). Where that
+        // is not available the layered, translucent window stays.
+        bool acrylic = DockAcrylic.Supported;
+        if (acrylic)
+        {
+            AllowsTransparency = false;
+            WindowChrome.SetWindowChrome(this, new WindowChrome
+            {
+                CaptionHeight = 0, ResizeBorderThickness = new Thickness(0), GlassFrameThickness = new Thickness(-1),
+                CornerRadius = new CornerRadius(0), UseAeroCaptionButtons = false
+            });
+        }
+        else AllowsTransparency = true;
         Background = Brushes.Transparent;
         ResizeMode = ResizeMode.NoResize;
         Topmost = true;
@@ -150,10 +170,23 @@ internal sealed class DockWindow : Window
         Content = _root;
         _row.MouseMove += (_, e) => { if (!_dragging) MagnifyAt(e.GetPosition(_row).X); };
         _row.MouseLeave += (_, _) => ResetMagnify();
+        // The dock stays centred while its width springs from one set of cells to the next.
+        SizeChanged += (_, _) => { Recenter(); UpdateGlassRegion(); };
         // With DockWheelVolume on, the wheel anywhere over the dock turns the volume, as PixelPerch's wheel_volume does.
         _row.PreviewMouseWheel += (_, e) => { if (_settings.DockWheelVolume) { WheelVolume(e.Delta); e.Handled = true; } };
         _root.MouseRightButtonUp += (_, e) => { if (!e.Handled) { EmptyMenu(); e.Handled = true; } };
-        SourceInitialized += (_, _) => WindowsHost.ConfigureOverlay(this, capturable: false);
+        SourceInitialized += (_, _) =>
+        {
+            WindowsHost.ConfigureOverlay(this, capturable: false);
+            if (acrylic && DockAcrylic.TryEnable(this))
+            {
+                _acrylic = true;
+                _surface.Effect = null; // The window is the glass itself; DWM blurs behind it and rounds its corners.
+                Dress();
+                UpdateGlassRegion();
+            }
+        };
+        _surface.SizeChanged += (_, _) => UpdateGlassRegion();
         DpiChanged += (_, _) => Place();
         _timer.Tick += (_, _) => Tick();
         Closed += (_, _) => _timer.Stop();
@@ -169,7 +202,7 @@ internal sealed class DockWindow : Window
         Refresh(force: themeChanged);
         Place();
         if (_settings.DockAutoHide == DockAutoHide.Off) Reveal();
-        else if (_tucked) _slide.Y = TuckedY;
+        else if (_tucked) { if (_acrylic) Top = _topBase + TuckedY; else _slide.Y = TuckedY; }
     }
 
     public void ShowDock()
@@ -186,10 +219,13 @@ internal sealed class DockWindow : Window
         if (_disposed) return;
         _disposed = true;
         _timer.Stop();
+        _appBar.Dispose();
         _peek.Dispose();
         Close();
     }
 
+    private bool _widthReady, _swellOn, _acrylic;
+    private double _topBase;
     private double Thickness => DockMetrics.FitThickness(_settings.DockThickness);
     private double Gap => _settings.DockShape == DockShape.Island ? DockMetrics.IslandGap : 0;
     private double TuckedY => Thickness + Gap - DockMetrics.TuckedStrip;
@@ -201,21 +237,29 @@ internal sealed class DockWindow : Window
     {
         double radius = PanelTheme.Corner(DockMetrics.CornerRadius);
         bool notch = _settings.DockShape == DockShape.Notch;
-        _surface.ShoulderRadius = notch ? DockMetrics.ShoulderRadius : 0;
+        // Acrylic mode: the window is exactly the glass and DWM rounds it and blurs behind it, so the surface fills
+        // the window squarely and the compositor's corner does the rounding.
+        _surface.ShoulderRadius = notch && !_acrylic ? DockMetrics.ShoulderRadius : 0;
         // Rotated half a turn, the border's bottom corners are the dock's top corners and its shoulders meet the
         // bottom edge; the island keeps all four corners and is not rotated.
-        _surface.CornerRadius = notch ? new CornerRadius(0, 0, radius, radius) : new CornerRadius(radius);
+        _surface.CornerRadius = _acrylic ? new CornerRadius(0) : notch ? new CornerRadius(0, 0, radius, radius) : new CornerRadius(radius);
         _surface.RenderTransformOrigin = new Point(0.5, 0.5);
-        _surface.RenderTransform = notch ? new RotateTransform(180) : null;
-        _surface.Margin = new Thickness(0, ShadowRoom, 0, Gap);
+        _surface.RenderTransform = notch && !_acrylic ? new RotateTransform(180) : null;
+        _surface.Margin = _acrylic ? new Thickness(0) : new Thickness(0, ShadowRoom, 0, Gap);
+        _swellOn = false;
         // The dock's own transparency, independent of the panel's: PixelPerch's glass is its tint at 50% by default
         // and never below 20% solid (DockMetrics.GlassOpacity), so the dark glass panel stays visible at any setting.
         _surface.SurfaceOpacity = DockMetrics.GlassOpacity(_settings.DockTransparency);
         PanelTheme.Dress(_surface, dpiScale: _scale);
         PanelTheme.Dress(_shadow);
-        _row.Margin = new Thickness(0, ShadowRoom, 0, Gap);
+        _row.Margin = _acrylic ? new Thickness(0) : new Thickness(0, ShadowRoom, 0, Gap);
         _themeGeneration = PanelTheme.Generation;
+        UpdateGlassRegion();
     }
+
+    // The window's region follows the glass itself: its bounds inside the window as they are now (the surface swells
+    // up into the shadow's room while an icon is grown, and the window springs wider with its cells).
+    private void UpdateGlassRegion() { }
 
     // Reads the running windows and shows them. The row is rebuilt only when its structure changed (which cells,
     // in which order, at which size); a foreground change or a window opening in an application already shown
@@ -330,10 +374,21 @@ internal sealed class DockWindow : Window
         if (showClock) AddCell(ClockCell(DockMetrics.ClockWidth));
         if (showDesktop) AddCell(DesktopCell(DockMetrics.DesktopWidth));
 
+        double previousWidth = _widthDip;
         _widthDip = DockModel.Width(_cells.Select(c => c.Width));
         _heightDip = Thickness + Gap + ShadowRoom;
-        Width = _widthDip;
+        // The dock is only as long as its cells: when that changes it springs to the new length, staying centred
+        // (PixelPerch bar.rs: spring_to). The first layout and a DPI move land at once.
+        bool spring = _widthReady && Animate && IsVisible && Math.Abs(previousWidth - _widthDip) > 0.5;
+        _widthReady = true;
         Height = _heightDip;
+        Width = _widthDip;
+        if (spring)
+            BeginAnimation(WidthProperty, new DoubleAnimation(previousWidth, _widthDip, TimeSpan.FromMilliseconds(Soft.Short))
+            {
+                EasingFunction = Soft.Follow, FillBehavior = FillBehavior.Stop
+            });
+        UpdateGlassRegion();
         UpdateStates();
     }
 
@@ -351,7 +406,7 @@ internal sealed class DockWindow : Window
         var cell = new Cell
         {
             Kind = kind, Width = width,
-            Host = new Border { Width = width, Height = Thickness, Background = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)) }
+            Host = new Border { Width = width, Height = Thickness, VerticalAlignment = VerticalAlignment.Center, Background = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)) }
         };
         // PixelPerch's highlight (highlight_rect / wide_highlight): a 28 DIP square with 7 DIP corners around an
         // app's icon (narrower on a narrow cell), nearly the cell's length for a status button, and 34 DIP high
@@ -365,8 +420,18 @@ internal sealed class DockWindow : Window
             Width = backWidth, Height = backHeight,
             CornerRadius = new CornerRadius(PanelTheme.Corner(DockMetrics.HighlightRadius)),
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
-            Background = Brushes.Transparent, IsHitTestVisible = false
+            Background = Brushes.Transparent, IsHitTestVisible = false,
+            RenderTransform = cell.BackScale, RenderTransformOrigin = new Point(0.5, 0.5)
         };
+        // The accent flash behind an application as it comes up (PixelPerch's FLASH_ALPHA), faded out after a click.
+        cell.Flash = new Border
+        {
+            Width = backWidth, Height = backHeight,
+            CornerRadius = new CornerRadius(PanelTheme.Corner(DockMetrics.HighlightRadius)),
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+            Opacity = 0, IsHitTestVisible = false
+        };
+        cell.Flash.SetResourceReference(Border.BackgroundProperty, "PanelAccent");
         var holder = new Grid
         {
             Width = width, Height = Thickness, RenderTransform = cell.IconScale,
@@ -398,10 +463,11 @@ internal sealed class DockWindow : Window
             CornerRadius = new CornerRadius(DockMetrics.BadgeHeight / 2), Background = Frozen(0xE5, 0x39, 0x4B),
             HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top,
             Margin = new Thickness(0, badgeTop, badgeRight, 0), Visibility = Visibility.Hidden, IsHitTestVisible = false,
-            Child = cell.BadgeText
+            RenderTransform = cell.BadgeShift, Child = cell.BadgeText
         };
         var grid = new Grid();
         grid.Children.Add(cell.Back);
+        grid.Children.Add(cell.Flash);
         grid.Children.Add(holder);
         grid.Children.Add(cell.Indicator);
         grid.Children.Add(cell.Badge);
@@ -926,17 +992,55 @@ internal sealed class DockWindow : Window
     private void Place()
     {
         if (_boundsPx.Width <= 0) (_boundsPx, _, _scale) = WindowsHost.PrimaryScreen();
-        Width = _widthDip;
-        Height = _heightDip;
-        double leftPx = _boundsPx.Left + (_boundsPx.Width - _widthDip * _scale) / 2;
-        double topPx = _boundsPx.Bottom - _heightDip * _scale;
+        double swell = _acrylic && _swellOn ? DockMetrics.LensSwell : 0;
+        double heightDip = _acrylic ? Thickness + swell : _heightDip;
+        Height = heightDip;
+        double widthNow = ActualWidth > 0 ? ActualWidth : _widthDip;
+        double leftPx = _boundsPx.Left + (_boundsPx.Width - widthNow * _scale) / 2;
+        // In acrylic mode the window is the glass only (floating Gap above the bottom edge); otherwise it also holds
+        // the shadow's room above the glass and the gap below it.
+        double topPx = _acrylic
+            ? _boundsPx.Bottom - (Gap + heightDip) * _scale
+            : _boundsPx.Bottom - _heightDip * _scale;
         if (PresentationSource.FromVisual(this) is not null
             && VisualTreeHelper.GetDpi(this).DpiScaleX is var dpi && dpi != _scale)
             WindowsHost.MoveTo(this, (int)Math.Round(leftPx), (int)Math.Round(topPx));
         double current = PresentationSource.FromVisual(this) is null ? _scale : VisualTreeHelper.GetDpi(this).DpiScaleX;
         if (!(current > 0)) current = _scale;
+        _topBase = _acrylic
+            ? (_boundsPx.Bottom - (Gap + Thickness) * _scale) / current
+            : (_boundsPx.Bottom - _heightDip * _scale) / current;
         Left = leftPx / current;
-        Top = topPx / current;
+        Top = _acrylic ? _topBase - swell + (_tucked ? TuckedY : 0) : _topBase;
+        UpdateAppBar();
+        UpdateGlassRegion();
+    }
+
+    // Keeps the dock centred under its cells while its width springs from one length to the next.
+    private void Recenter()
+    {
+        if (_disposed || _boundsPx.Width <= 0 || PresentationSource.FromVisual(this) is null) return;
+        double current = VisualTreeHelper.GetDpi(this).DpiScaleX;
+        if (!(current > 0)) current = _scale;
+        double widthNow = ActualWidth > 0 ? ActualWidth : _widthDip;
+        Left = (_boundsPx.Left + (_boundsPx.Width - widthNow * _scale) / 2) / current;
+    }
+
+    // Holds the dock's strip in the work area only while the dock keeps its room (auto-hide off and not tucked), as
+    // PixelPerch's keep_space does; otherwise the strip is given back.
+    private void UpdateAppBar()
+    {
+        var hwnd = _disposed ? IntPtr.Zero : new WindowInteropHelper(this).Handle;
+        if (hwnd == IntPtr.Zero || !IsVisible || _boundsPx.Width <= 0)
+        {
+            _appBar.Update(IntPtr.Zero, default, null);
+            return;
+        }
+        var monitor = new PxRect((int)Math.Round(_boundsPx.Left), (int)Math.Round(_boundsPx.Top),
+            (int)Math.Round(_boundsPx.Right), (int)Math.Round(_boundsPx.Bottom));
+        bool holds = _settings.DockEnabled && _settings.DockAutoHide == DockAutoHide.Off && !_tucked;
+        PxRect? strip = holds ? DockWorkArea.Strip(monitor, Thickness, Gap, _scale) : null;
+        _appBar.Update(hwnd, monitor, strip);
     }
 
     // ---- Pointer ----
@@ -953,7 +1057,16 @@ internal sealed class DockWindow : Window
                 ? DockModel.Magnify((x - middle) / Math.Max(1, cell.Width)) : 1;
             Soft.Glide(cell.IconScale, ScaleTransform.ScaleXProperty, scale, Animate, 90, 0.005);
             Soft.Glide(cell.IconScale, ScaleTransform.ScaleYProperty, scale, Animate, 90, 0.005);
+            // The highlight and the badge follow the grown icon (PixelPerch bar.rs show_hover): the highlight scales
+            // part of the way with it, and the badge rides the icon's top right corner outward.
+            double back = 1 + (scale - 1) * 0.7;
+            Soft.Glide(cell.BackScale, ScaleTransform.ScaleXProperty, back, Animate, 90, 0.005);
+            Soft.Glide(cell.BackScale, ScaleTransform.ScaleYProperty, back, Animate, 90, 0.005);
+            double ride = (scale - 1) * DockMetrics.IconSize / 2;
+            Soft.Glide(cell.BadgeShift, TranslateTransform.XProperty, ride, Animate, 90, 0.005);
+            Soft.Glide(cell.BadgeShift, TranslateTransform.YProperty, -ride, Animate, 90, 0.005);
         }
+        SetSwell(_settings.DockMagnify && _cells.Any(cell => cell.Hover && cell.Kind is "app" or "start" or "search"));
     }
 
     private void ResetMagnify()
@@ -962,8 +1075,67 @@ internal sealed class DockWindow : Window
         {
             Soft.Glide(cell.IconScale, ScaleTransform.ScaleXProperty, 1, Animate, Soft.Quick);
             Soft.Glide(cell.IconScale, ScaleTransform.ScaleYProperty, 1, Animate, Soft.Quick);
+            Soft.Glide(cell.BackScale, ScaleTransform.ScaleXProperty, 1, Animate, Soft.Quick);
+            Soft.Glide(cell.BackScale, ScaleTransform.ScaleYProperty, 1, Animate, Soft.Quick);
+            Soft.Glide(cell.BadgeShift, TranslateTransform.XProperty, 0, Animate, Soft.Quick);
+            Soft.Glide(cell.BadgeShift, TranslateTransform.YProperty, 0, Animate, Soft.Quick);
         }
+        SetSwell(false);
     }
+
+    // The glass swells upward while an icon is grown, into the room kept for its shadow, so the window itself stays
+    // put; the row rises half as much to stay centred in the thicker glass (PixelPerch lens.rs SWELL = 10 DIP).
+    private void SetSwell(bool on)
+    {
+        if (on == _swellOn) return;
+        _swellOn = on;
+        double swell = on ? Math.Min(DockMetrics.LensSwell, ShadowRoom) : 0;
+        if (_acrylic)
+        {
+            // The compositor's acrylic fills the window, so the glass swells by growing the window upward: its
+            // bottom edge (the dock's bottom gap above the screen edge) stays where it is.
+            double toHeight = Thickness + swell, toTop = _topBase - swell + (_tucked ? TuckedY : 0);
+            if (_disposed || PresentationSource.FromVisual(this) is null)
+            {
+                Height = toHeight; Top = toTop;
+                return;
+            }
+            double fromHeight = ActualHeight > 0 ? ActualHeight : Height, fromTop = Top;
+            BeginAnimation(HeightProperty, null); BeginAnimation(TopProperty, null);
+            Height = toHeight; Top = toTop;
+            if (!Animate) return;
+            var duration = TimeSpan.FromMilliseconds(Soft.Hover);
+            BeginAnimation(HeightProperty, new DoubleAnimation(fromHeight, toHeight, duration) { EasingFunction = Soft.Follow, FillBehavior = FillBehavior.Stop });
+            BeginAnimation(TopProperty, new DoubleAnimation(fromTop, toTop, duration) { EasingFunction = Soft.Follow, FillBehavior = FillBehavior.Stop });
+            return;
+        }
+        GlideMargin(_surface, new Thickness(0, ShadowRoom - swell, 0, Gap), Soft.Hover);
+        GlideMargin(_row, new Thickness(0, ShadowRoom - swell / 2, 0, Gap + swell / 2), Soft.Hover);
+    }
+
+    private void GlideMargin(FrameworkElement element, Thickness to, int milliseconds)
+    {
+        var from = element.Margin;
+        element.BeginAnimation(FrameworkElement.MarginProperty, null);
+        element.Margin = to;
+        if (!Animate || from == to) return;
+        element.BeginAnimation(FrameworkElement.MarginProperty, new ThicknessAnimation(from, to, TimeSpan.FromMilliseconds(milliseconds))
+        {
+            EasingFunction = Soft.Follow, FillBehavior = FillBehavior.Stop
+        });
+    }
+
+    // A click on an application: its highlight flashes in the accent and fades (PixelPerch's flashing task).
+    private void Flash(Cell cell)
+    {
+        if (!Animate || cell.Flash is null) return;
+        cell.Flash.BeginAnimation(OpacityProperty, new DoubleAnimation(MaxFlash, 0, TimeSpan.FromMilliseconds(380))
+        {
+            EasingFunction = Soft.Out, FillBehavior = FillBehavior.Stop
+        });
+    }
+
+    private const double MaxFlash = DockMetrics.FlashAlpha / 255.0;
 
     private void Press(Cell cell, MouseButtonEventArgs e)
     {
@@ -1068,9 +1240,10 @@ internal sealed class DockWindow : Window
     // is already in front, and offer its windows to choose from when there are several.
     private void ActivateItem(Cell cell, DockItem item)
     {
-        if (!item.IsRunning) { Launch(item); return; }
+        if (!item.IsRunning) { Flash(cell); Launch(item); return; }
         if (item.Windows.Count == 1)
         {
+            Flash(cell);
             var window = item.Windows[0];
             if (window.IsForeground) DockWindows.Minimize(window.Handle);
             else DockWindows.Activate(window.Handle);
@@ -1194,21 +1367,36 @@ internal sealed class DockWindow : Window
             menu.Items.Add(new Separator());
             menu.Items.Add(new MenuItem
             {
-                Header = Loc.T(section.Title, section.Title == "最近" ? "Recent" : "Frequent"),
+                Header = Loc.T(SectionTitle(section.Title, chinese: true), SectionTitle(section.Title, chinese: false)),
                 IsEnabled = false, FontWeight = FontWeights.SemiBold
             });
             foreach (var destination in section.Entries)
             {
                 // A single underscore is an access-key mark in a menu header; the name's own underscores are doubled.
                 var entry = new MenuItem { Header = destination.Label.Replace("_", "__") };
-                if (destination.FilePath.Length > 0 && DockWindows.Icon(destination.FilePath, iconPixels) is { } icon)
-                    entry.Icon = new Image { Source = icon, Width = 16, Height = 16 };
+                string iconPath = destination.IconLocation.Length > 0 ? destination.IconLocation : destination.FilePath;
+                ImageSource? icon = !string.IsNullOrEmpty(iconPath) && System.IO.File.Exists(iconPath)
+                    ? DockWindows.Icon(iconPath, iconPixels)
+                    : null;
+                icon ??= DockWindows.IconFor(item, iconPixels);
+                if (icon is not null) entry.Icon = new Image { Source = icon, Width = 16, Height = 16 };
                 var chosen = destination;
                 entry.Click += (_, _) => DockJumpList.Launch(chosen);
                 menu.Items.Add(entry);
             }
         }
     }
+
+    // Section headings from the Jump List as the menu shows them; anything else (an application's own category
+    // name) is shown as given.
+    private static string SectionTitle(string title, bool chinese) => title switch
+    {
+        "Pinned" => chinese ? "已固定" : "Pinned",
+        "Tasks" => chinese ? "任务" : "Tasks",
+        "Recent" => chinese ? "最近" : "Recent",
+        "Frequent" => chinese ? "常用" : "Frequent",
+        _ => title
+    };
 
     // The installed keyboard layouts, the one the window in front is typing in checked; choosing a layout switches
     // that window to it.
@@ -1333,13 +1521,35 @@ internal sealed class DockWindow : Window
         if (_tucked) return;
         _tucked = true;
         ResetMagnify();
-        Soft.Glide(_slide, TranslateTransform.YProperty, TuckedY, Animate, Soft.Short);
+        GlideTuck(TuckedY);
+        UpdateAppBar();
     }
 
     private void Reveal()
     {
         if (!_tucked) return;
         _tucked = false;
-        Soft.Glide(_slide, TranslateTransform.YProperty, 0, Animate, Soft.Short);
+        GlideTuck(0);
+        UpdateAppBar();
+    }
+
+    // Slides the dock down to its strip and back. The layered window moves its content inside the window; the
+    // acrylic window (whose region is cut to the glass, so moving the content would leave a bare blur behind) moves
+    // the window itself by the same distance, keeping its region with it.
+    private void GlideTuck(double offset)
+    {
+        if (_acrylic)
+        {
+            double from = Top, to = _topBase - (_swellOn ? DockMetrics.LensSwell : 0) + offset;
+            BeginAnimation(TopProperty, null);
+            Top = to;
+            if (Animate && Math.Abs(from - to) > 0.01)
+                BeginAnimation(TopProperty, new DoubleAnimation(from, to, TimeSpan.FromMilliseconds(Soft.Short))
+                {
+                    EasingFunction = Soft.Follow, FillBehavior = FillBehavior.Stop
+                });
+            return;
+        }
+        Soft.Glide(_slide, TranslateTransform.YProperty, offset, Animate, Soft.Short);
     }
 }

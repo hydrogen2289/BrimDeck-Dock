@@ -54,7 +54,11 @@ public static class DockMetrics
     // glass go below 20% solid (its OPACITY_MIN), so at full transparency it still reads as a tinted panel.
     public const double MinimumGlass = 0.2;
     // How much the icon under the pointer grows, and over how many cells the growth falls away (DockModel.Magnify).
+    // The dock's glass also swells upward by LensSwell while an icon is grown (PixelPerch lens.rs SWELL), and an app
+    // being launched flashes its highlight in the accent at FlashAlpha (bar.rs FLASH_ALPHA).
     public const double MagnifyPeak = 0.35, MagnifyReachCells = 2;
+    public const double LensSwell = 10.0;
+    public const int FlashAlpha = 0x60;
     // The strip a tucked dock leaves at the edge, and how long the pointer must push into it to reveal the dock.
     public const double TuckedStrip = 2;
     public const int RevealPushMilliseconds = 120;

@@ -147,5 +147,65 @@ internal static class DockTests
         check("A keyboard language is its three letters over its region's two, upper-cased",
             label == ("ZHO", "CN") && DockStatusModel.LanguageLabel(" eng ", null) == ("ENG", "")
             && DockStatusModel.LanguageLabel("", "US") is null && DockStatusModel.LanguageLabel(null, null) is null);
+
+        // 1.7.0: lens swell, launch flash and the AppBar strip (PixelPerch lens.rs SWELL, bar.rs FLASH_ALPHA, appbar/workarea).
+        check("The lens swells the dock by 10 DIP and a launch flashes at 0x60 alpha",
+            DockMetrics.LensSwell == 10.0 && DockMetrics.FlashAlpha == 0x60 && Math.Abs(MaxFlashValue() - 0.37647) < 0.001);
+        check("The lens keeps the highlight and badge scaling constants", DockMetrics.HighlightSize == 28 && DockMetrics.BadgeHeight == 13);
+        var monitor = new PxRect(0, 0, 3840, 2160);
+        var strip = DockWorkArea.Strip(monitor, 60, 8, 1.5);
+        check("An AppBar strip spans the monitor's bottom edge as thick as the dock plus both gaps",
+            strip == new PxRect(0, 2046, 3840, 2160) && DockWorkArea.Strip(monitor, 48, 8, 1.0) == new PxRect(0, 2096, 3840, 2160));
+        var fullWork = new PxRect(0, 0, 3840, 2160);
+        check("The work area keeps the strip out once and gives it back when the dock leaves",
+            DockWorkArea.Taken(fullWork, monitor, strip) == new PxRect(0, 0, 3840, 2046)
+            && DockWorkArea.Taken(new PxRect(0, 0, 3840, 2046), monitor, strip) is null
+            && DockWorkArea.Reclaimed(new PxRect(0, 0, 3840, 2046), monitor, strip) == fullWork
+            && DockWorkArea.Reclaimed(fullWork, monitor, strip) is null);
+        // A maximised window's frame hangs 8 px outside the work area; with the dock's strip taken it follows up.
+        var maximized = new PxRect(-8, -8, 3848, 2168);
+        check("A maximised window follows the work area up when the dock holds its strip",
+            DockWorkArea.Followed(maximized, fullWork, new PxRect(0, 0, 3840, 2046)) == new PxRect(-8, -8, 3848, 2054));
+        check("A window that was not on the old work area's edge stays put",
+            DockWorkArea.Followed(new PxRect(100, 100, 900, 700), fullWork, new PxRect(0, 0, 3840, 2046)) is null);
+
+        // Jump lists (PixelPerch jumplist.rs): Windows' AppID hash names the destination files; labels and DestList.
+        check("The AppID CRC-64 hash matches Windows' Jump List file names",
+            JumpListModel.AppIdHash("Microsoft.Windows.Explorer") == "f01b4d95cf55d32a"
+            && JumpListModel.AppIdHash("microsoft.windows.explorer") == "f01b4d95cf55d32a"
+            && JumpListModel.AppIdHash("Chrome") == "5d696d521de238c3"
+            && JumpListModel.AppIdHash("308046B0AF4A39CB") == "6824f4a902c78fbd");
+        check("Jump List labels show only the file name of a full path",
+            JumpListModel.CleanLabel(@"C:\Users\me\Documents\Report.docx") == "Report.docx"
+            && JumpListModel.CleanLabel(@"\\server\share\deck.txt") == "deck.txt" && JumpListModel.CleanLabel("  Notes  ") == "Notes");
+        check("Raw URIs and shell CLSIDs are hidden labels; ordinary names with a colon are not",
+            JumpListModel.IsRawUri("slack://open") && JumpListModel.IsRawUri("tel:123") && JumpListModel.IsRawUri("::{20D04FE0}")
+            && !JumpListModel.IsRawUri("Meeting: notes") && !JumpListModel.IsRawUri("Report.docx") && !JumpListModel.IsRawUri("C:\\x"));
+        var destBytes = new byte[32 + 128 + 2 + 10 + 4 + 128 + 2 + 6 + 4];
+        BitConverter.GetBytes(3u).CopyTo(destBytes, 0); BitConverter.GetBytes(2u).CopyTo(destBytes, 4);
+        int a0 = 32;
+        BitConverter.GetBytes(0x111UL).CopyTo(destBytes, a0 + 88);
+        BitConverter.GetBytes(BitConverter.SingleToInt32Bits(4.0f)).CopyTo(destBytes, a0 + 96);
+        BitConverter.GetBytes(500UL).CopyTo(destBytes, a0 + 100);
+        BitConverter.GetBytes(2).CopyTo(destBytes, a0 + 108);
+        BitConverter.GetBytes((ushort)5).CopyTo(destBytes, a0 + 128);
+        System.Text.Encoding.Unicode.GetBytes("Docs!").CopyTo(destBytes, a0 + 130);
+        BitConverter.GetBytes(0u).CopyTo(destBytes, a0 + 144);
+        int a1 = a0 + 144;
+        BitConverter.GetBytes(0x222UL).CopyTo(destBytes, a1 + 88);
+        BitConverter.GetBytes(BitConverter.SingleToInt32Bits(2.0f)).CopyTo(destBytes, a1 + 96);
+        BitConverter.GetBytes(900UL).CopyTo(destBytes, a1 + 100);
+        BitConverter.GetBytes(-1).CopyTo(destBytes, a1 + 108);
+        BitConverter.GetBytes((ushort)3).CopyTo(destBytes, a1 + 128);
+        System.Text.Encoding.Unicode.GetBytes("Doc").CopyTo(destBytes, a1 + 130);
+        BitConverter.GetBytes(0u).CopyTo(destBytes, a1 + 136);
+        var dest = JumpListModel.ParseDestList(destBytes);
+        var (pinnedDest, recentDest, frequentDest) = JumpListModel.SplitDestList(dest);
+        check("A DestList stream parses its entries and splits them into pinned, recent and frequent",
+            dest.Count == 2 && dest[0] == new JumpDestEntry(0x111, 4, 500, 2, "Docs!") && dest[1] == new JumpDestEntry(0x222, 2, 900, -1, "Doc")
+            && pinnedDest.Count == 1 && pinnedDest[0].EntryId == 0x111 && recentDest.Count == 1 && recentDest[0].EntryId == 0x222
+            && frequentDest.Count == 1 && frequentDest[0].EntryId == 0x222);
     }
+
+    private static double MaxFlashValue() => DockMetrics.FlashAlpha / 255.0;
 }

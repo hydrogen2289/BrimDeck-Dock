@@ -4,6 +4,8 @@ name: Checks
 # target branch builds.
 # The install, in-app update and uninstall test stays in the release workflow: it installs software and takes minutes.
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [dev, main, 'release/**']
   workflow_dispatch:
