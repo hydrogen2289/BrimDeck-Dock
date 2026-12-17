@@ -224,3 +224,8 @@ ISCC.exe -dAppVersion=1.4.3 "-dSourceDir=<pub>" "-o<out>" installer/BrimDeck.iss
 
 - 用户要求“dock 高度不变 图标放大”：移除 1.7.0 的悬停底板上涌（`SetSwell` 改为空操作，不再动画分层窗口边距或亚克力窗口 Top/Height；`GlideMargin` 一并删除）。图标放大（最高 +35%、高亮块 0.7 倍联动缩放、角标外移）保持不变；Dock 窗口高度在悬停前、中、后恒定。
 - **验证**：构建 0 警告 0 错误；测试 2446 项全过；重新发布并静默安装 1.7.2。
+
+## 1.7.3：Dock 高度不变，图标整体放大（2026-12-18）
+
+- 用户要求“现在的状态下 dock 高度不变 把 dock 上的图标变大”：`DockMetrics` 图标整体放大——`IconSize 20→28`、`SearchIconSize 19→26`、`StatusIconSize 15→18`、`TrayIconSize/BatteryIconSize 16→19`、`LogoSize 16→22`；配套 `ButtonWidth 36→46`、`HighlightSize 28→36`、`HighlightRadius 7→9`、`DividerWidth 13→15`、`TailWidth 30→34`、`LangWidth 48→52`、`BatteryWidth 62→68`、`ClockWidth 74→78`、`SpeedWidth 46→50`、`DesktopWidth 22→24`、`TwoLineHighlight 34→40`、`ClockTextSize 12→13`、`SpeedTextSize 11→12`、`LineHeight 16→18`、`BadgeTextSize 9→10`、`BadgeHeight 13→15`、`LogoGap 1.5→2`、`LogoRadius 1.5→2`。Dock 厚度与高度不变（当前 60 DIP，窗口 129px）。
+- 测试 `DockTests` 的尺寸与 PillInset 断言同步更新；构建 0 警告 0 错误，2446 项全过；发布并安装 1.7.3。

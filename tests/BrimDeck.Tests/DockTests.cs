@@ -60,15 +60,15 @@ internal static class DockTests
         // PixelPerch's dock measures: the buttons and icons keep their fixed size at any thickness (BUTTON_W 36,
         // ICON 20, SEARCH_ICON 19, TRAY_W 30, MIC_ICON 15, LANG_LEN 48, BATTERY_LEN 62, CLOCK_LEN 74, DESKTOP_W 22,
         // DIVIDER 13); only the thickness makes the row taller.
-        check("Dock buttons and icons keep PixelPerch's fixed measures",
-            DockMetrics.Cell(48) == 36 && DockMetrics.Cell(60) == 36 && DockMetrics.Icon(36) == 20
-            && DockMetrics.ButtonWidth == 36 && DockMetrics.IconSize == 20 && DockMetrics.SearchIconSize == 19
-            && DockMetrics.StatusIconSize == 15 && DockMetrics.TrayIconSize == 16 && DockMetrics.BatteryIconSize == 16
-            && DockMetrics.DividerWidth == 13 && DockMetrics.LangWidth == 48 && DockMetrics.BatteryWidth == 62
-            && DockMetrics.ClockWidth == 74 && DockMetrics.TailWidth == 30 && DockMetrics.SpeedWidth == 46 && DockMetrics.DesktopWidth == 22
-            && DockMetrics.HighlightSize == 28 && DockMetrics.HighlightRadius == 7 && DockMetrics.TwoLineHighlight == 34
-            && DockMetrics.LogoSize == 16 && DockMetrics.LogoGap == 1.5 && DockMetrics.LogoRadius == 1.5
-            && DockMetrics.ClockTextSize == 12 && DockMetrics.SpeedTextSize == 11
+        check("Dock buttons and icons keep their fixed, enlarged measures",
+            DockMetrics.Cell(48) == 46 && DockMetrics.Cell(60) == 46 && DockMetrics.Icon(36) == 28
+            && DockMetrics.ButtonWidth == 46 && DockMetrics.IconSize == 28 && DockMetrics.SearchIconSize == 26
+            && DockMetrics.StatusIconSize == 18 && DockMetrics.TrayIconSize == 19 && DockMetrics.BatteryIconSize == 19
+            && DockMetrics.DividerWidth == 15 && DockMetrics.LangWidth == 52 && DockMetrics.BatteryWidth == 68
+            && DockMetrics.ClockWidth == 78 && DockMetrics.TailWidth == 34 && DockMetrics.SpeedWidth == 50 && DockMetrics.DesktopWidth == 24
+            && DockMetrics.HighlightSize == 36 && DockMetrics.HighlightRadius == 9 && DockMetrics.TwoLineHighlight == 40
+            && DockMetrics.LogoSize == 22 && DockMetrics.LogoGap == 2 && DockMetrics.LogoRadius == 2
+            && DockMetrics.ClockTextSize == 13 && DockMetrics.SpeedTextSize == 12
             && DockMetrics.FitThickness(500) == DockMetrics.ThicknessMax
             && DockMetrics.FitThickness(double.NaN) == DockMetrics.ThicknessDefault);
         check("Dock glass is half solid by default and never below PixelPerch's 20%",
@@ -76,9 +76,9 @@ internal static class DockTests
             && Math.Abs(DockMetrics.GlassOpacity(0) - 1) < 1e-9 && Math.Abs(DockMetrics.GlassOpacity(50) - 0.5) < 1e-9
             && Math.Abs(DockMetrics.GlassOpacity(80) - 0.2) < 1e-9 && Math.Abs(DockMetrics.GlassOpacity(100) - 0.2) < 1e-9
             && Math.Abs(DockMetrics.GlassOpacity(150) - 0.2) < 1e-9 && Math.Abs(DockMetrics.GlassOpacity(-20) - 1) < 1e-9);
-        check("Dock pills sit in the bottom gap of the 28 DIP highlight",
-            Math.Abs(DockMetrics.PillInset(48, 36) - 3.5) < 1e-9 && Math.Abs(DockMetrics.PillInset(60, 36) - 6.5) < 1e-9
-            && Math.Abs(DockMetrics.PillInset(32, 36) - 0.5) < 1e-9 && Math.Abs(DockMetrics.PillInset(48, 30) - 4.0) < 1e-9);
+        check("Dock pills sit in the bottom gap of the 36 DIP highlight",
+            Math.Abs(DockMetrics.PillInset(48, 46) - 1.5) < 1e-9 && Math.Abs(DockMetrics.PillInset(60, 46) - 4.5) < 1e-9
+            && Math.Abs(DockMetrics.PillInset(32, 46) - 0.5) < 1e-9 && Math.Abs(DockMetrics.PillInset(48, 30) - 4.0) < 1e-9);
         check("The battery glyph takes PixelPerch's ten steps, its bolt while charging and E83F/EA93 when full",
             DockMetrics.BatteryGlyph(100, false) == '\uE83F' && DockMetrics.BatteryGlyph(94, false) == (char)0xE859
             && DockMetrics.BatteryGlyph(4, false) == '\uE850' && DockMetrics.BatteryGlyph(5, false) == '\uE851'
@@ -155,7 +155,7 @@ internal static class DockTests
         check("Icons-only dock is off by default and belongs to the whole app",
             !fresh.DockIconOnly && Profiles.GlobalKeys.Contains(nameof(DeckSettings.DockIconOnly))
             && DockMetrics.GlassOpacity(50) == 0.5 && DockMetrics.GlassOpacity(100) == DockMetrics.MinimumGlass);
-        check("The lens keeps the highlight and badge scaling constants", DockMetrics.HighlightSize == 28 && DockMetrics.BadgeHeight == 13);
+        check("The lens keeps the highlight and badge scaling constants", DockMetrics.HighlightSize == 36 && DockMetrics.BadgeHeight == 15);
         var monitor = new PxRect(0, 0, 3840, 2160);
         var strip = DockWorkArea.Strip(monitor, 60, 8, 1.5);
         check("An AppBar strip spans the monitor's bottom edge as thick as the dock plus both gaps",

@@ -18,9 +18,9 @@ public enum DockShape { Notch, Island }
 // the window's own bottom edge); Always tucks whenever the pointer leaves. Saved as numbers; append only.
 public enum DockAutoHide { Off, Maximized, Always }
 
-// The dock's fixed measures, in DIPs. They follow PixelPerch's own (src/taskbar/bar.rs and layout.rs): the buttons and
-// icons keep their size whatever thickness is chosen; the thickness only makes the strip taller and the air around
-// them larger, as it does in PixelPerch.
+// The dock's fixed measures, in DIPs, following PixelPerch's layout with larger icons so they fill the strip
+// better. The buttons and icons keep their size whatever thickness is chosen; the thickness only makes the strip
+// taller and the air around them larger.
 public static class DockMetrics
 {
     public const double ThicknessDefault = 48, ThicknessMin = 32, ThicknessMax = 72;
@@ -29,24 +29,24 @@ public static class DockMetrics
     public const double CornerRadius = 14, ShoulderRadius = 10;
     // Clear room at each end of the row, inside the surface.
     public const double EndPadding = 6;
-    // One button: Start, Search and each application cell are 36 DIP wide (PixelPerch's BUTTON_W), and the app icon
-    // inside is 20 DIP (ICON), the search glyph 19 DIP (SEARCH_ICON).
-    public const double ButtonWidth = 36;
-    public const double DividerWidth = 13;
-    public const double IconSize = 20, SearchIconSize = 19;
-    // The tail after the divider: the tray and the speaker/network/quick-settings buttons are 30 DIP wide with 15 DIP
-    // glyphs (TRAY_W, MIC_ICON); the language is 48 DIP, the battery 62 (16 DIP icon and its percentage), the clock
-    // 74, the network's speed readout 46 beside its button, and the show-desktop strip 22 at the very end.
-    public const double TailWidth = 30, LangWidth = 48, BatteryWidth = 62, ClockWidth = 74, SpeedWidth = 46, DesktopWidth = 22;
-    public const double StatusIconSize = 15, TrayIconSize = 16, BatteryIconSize = 16;
-    // Text: the clock's two lines, the language's two lines and the battery's percentage are 12 DIP (TEXT_SIZE, on a
-    // 16 DIP line, LINE_H); the speed readout's two lines are 11 DIP (SPEED_TEXT); the badge's count is 9 DIP.
-    public const double ClockTextSize = 12, LineHeight = 16, SpeedTextSize = 11, BadgeTextSize = 9, BadgeHeight = 13;
-    // The Start button: four 7.25 DIP panes with a 1.5 DIP gap in a 16 DIP square (LOGO, LOGO_GAP), rounded 1.5 DIP.
-    public const double LogoSize = 16, LogoGap = 1.5, LogoRadius = 1.5;
-    // The square behind an icon (HIGHLIGHT, HIGHLIGHT_RADIUS): 28 DIP with 7 DIP corners; a two-line part (the clock
-    // and the language) may use 2 * LINE_H + 2 = 34 DIP.
-    public const double HighlightSize = 28, HighlightRadius = 7, TwoLineHighlight = 34;
+    // One button: Start, Search and each application cell are 46 DIP wide, and the app icon inside is 28 DIP,
+    // the search glyph 26 DIP (enlarged from PixelPerch's 20/19 so icons read better on a tall dock).
+    public const double ButtonWidth = 46;
+    public const double DividerWidth = 15;
+    public const double IconSize = 28, SearchIconSize = 26;
+    // The tail after the divider: the tray and the speaker/network/quick-settings buttons are 34 DIP wide with 18 DIP
+    // glyphs; the language is 52 DIP, the battery 68 (19 DIP icon and its percentage), the clock 78, the network's
+    // speed readout 50 beside its button, and the show-desktop strip 24 at the very end.
+    public const double TailWidth = 34, LangWidth = 52, BatteryWidth = 68, ClockWidth = 78, SpeedWidth = 50, DesktopWidth = 24;
+    public const double StatusIconSize = 18, TrayIconSize = 19, BatteryIconSize = 19;
+    // Text: the clock's two lines, the language's two lines and the battery's percentage are 13 DIP (on an 18 DIP
+    // line); the speed readout's two lines are 12 DIP; the badge's count is 10 DIP.
+    public const double ClockTextSize = 13, LineHeight = 18, SpeedTextSize = 12, BadgeTextSize = 10, BadgeHeight = 15;
+    // The Start button: four 10 DIP panes with a 2 DIP gap in a 22 DIP square, rounded 2 DIP.
+    public const double LogoSize = 22, LogoGap = 2, LogoRadius = 2;
+    // The square behind an icon (HIGHLIGHT, HIGHLIGHT_RADIUS): 36 DIP with 9 DIP corners; a two-line part (the clock
+    // and the language) may use 2 * LINE_H + 4 = 40 DIP.
+    public const double HighlightSize = 36, HighlightRadius = 9, TwoLineHighlight = 40;
     // The running indicator under an icon: a short 6 DIP pill, longer (16 DIP) and in the accent colour for the
     // foreground app; 3 DIP thick.
     public const double IndicatorWidth = 6, IndicatorForegroundWidth = 16, IndicatorHeight = 3;
@@ -54,8 +54,8 @@ public static class DockMetrics
     // glass go below 20% solid (its OPACITY_MIN), so at full transparency it still reads as a tinted panel.
     public const double MinimumGlass = 0.2;
     // How much the icon under the pointer grows, and over how many cells the growth falls away (DockModel.Magnify).
-    // The dock's glass also swells upward by LensSwell while an icon is grown (PixelPerch lens.rs SWELL), and an app
-    // being launched flashes its highlight in the accent at FlashAlpha (bar.rs FLASH_ALPHA).
+    // The dock itself keeps its height while an icon is grown (no glass swell); an app being launched flashes its
+    // highlight in the accent at FlashAlpha (bar.rs FLASH_ALPHA). LensSwell is kept for reference and tests only.
     public const double MagnifyPeak = 0.35, MagnifyReachCells = 2;
     public const double LensSwell = 10.0;
     public const int FlashAlpha = 0x60;
