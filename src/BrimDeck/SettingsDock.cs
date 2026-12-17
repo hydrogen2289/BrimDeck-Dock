@@ -24,7 +24,7 @@ public sealed partial class SettingsWindow
         var transparency = SliderRow(Loc.T("透明度", "Transparency"), S.DockTransparency,
             0, DeckSettings.MaxDockTransparency, 1, "%",
             value => Change(s => s.DockTransparency = (int)Math.Round(value)));
-        transparency.IsEnabled = S.DockEnabled;
+        transparency.IsEnabled = S.DockEnabled && !S.DockIconOnly;
         Group(Toggle(Loc.T("显示程序坞", "Show the dock"), S.DockEnabled,
                 value => { Change(s => s.DockEnabled = value); ShowPage(DockSettingsPage); },
                 help: Loc.T("在主显示器底部居中显示固定与正在运行的应用。首次开启时，会导入任务栏上固定的应用；可另行选择隐藏 Windows 系统任务栏。",
@@ -39,6 +39,10 @@ public sealed partial class SettingsWindow
                 S.DockAutoHide, value => Change(s => s.DockAutoHide = value)),
             thickness,
             transparency,
+            Toggle(Loc.T("只留图标（无背景）", "Icons only (no background)"), S.DockIconOnly,
+                value => { Change(s => s.DockIconOnly = value); ShowPage(DockSettingsPage); }, enabled: S.DockEnabled,
+                help: Loc.T("去掉程序坞的玻璃底板、描边与阴影，只保留图标和文字浮在桌面上；空白处可点穿，悬停高亮与运行指示点保留。此模式下不使用亚克力模糊。",
+                    "Removes the dock's glass panel, rim and shadow, leaving only its icons and text over the desktop; empty space lets clicks through and hover highlights and running pills stay. Acrylic is not used in this mode.")),
             Toggle(Loc.T("悬停放大", "Magnify on hover"), S.DockMagnify,
                 value => Change(s => s.DockMagnify = value), enabled: S.DockEnabled,
                 help: Loc.T("指针下的图标放大，邻近的图标依次变小；图标原地放大，位置不会移动。",

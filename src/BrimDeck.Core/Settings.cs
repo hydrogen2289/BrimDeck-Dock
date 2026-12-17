@@ -844,6 +844,10 @@ public sealed class DeckSettings
     // DockMetrics.GlassOpacity never takes it below 20% solid, so the tinted panel never vanishes.
     public int DockTransparency { get; set; } = 50;
     public const int MaxDockTransparency = 100;
+    // Icons only: the dock draws no glass panel, rim or shadow at all - just its icons and text floating over the
+    // desktop (the window is layered and transparent, so the empty space lets clicks through). Acrylic is not used
+    // in this mode; hover highlights and running pills stay so the dock still reads as interactive.
+    public bool DockIconOnly { get; set; }
     // ---- Dock: the status buttons beside the clock, as PixelPerch's dock has them ----
     // The thin "show desktop" strip at the very end of the dock (Win+D).
     public bool DockShowDesktop { get; set; }

@@ -118,14 +118,18 @@ internal sealed class DockWindow : Window
         return brush;
     }
 
-    public DockWindow(App app)
+    private readonly bool _iconOnly;
+
+    public DockWindow(App app, bool iconOnly = false)
     {
         _app = app;
+        _iconOnly = iconOnly;
         WindowStyle = WindowStyle.None;
         // A Windows 11 system backdrop (acrylic) needs an ordinary window, not a layered one; the frame is stretched
         // over the whole client and the window cut to the glass (DockAcrylic, real blur behind the glass). Where that
-        // is not available the layered, translucent window stays.
-        bool acrylic = DockAcrylic.Supported;
+        // is not available the layered, translucent window stays. Icons-only has no glass to blur, so it always
+        // stays a layered window: its empty space is then fully transparent and clicks pass through it.
+        bool acrylic = DockAcrylic.Supported && !iconOnly;
         if (acrylic)
         {
             AllowsTransparency = false;
@@ -226,6 +230,8 @@ internal sealed class DockWindow : Window
 
     private bool _widthReady, _swellOn, _acrylic;
     private double _topBase;
+    // True when the window was created for "icons only" (set from the settings before the window exists).
+    public bool IconOnly => _iconOnly;
     private double Thickness => DockMetrics.FitThickness(_settings.DockThickness);
     private double Gap => _settings.DockShape == DockShape.Island ? DockMetrics.IslandGap : 0;
     private double TuckedY => Thickness + Gap - DockMetrics.TuckedStrip;
@@ -239,6 +245,9 @@ internal sealed class DockWindow : Window
         bool notch = _settings.DockShape == DockShape.Notch;
         // Acrylic mode: the window is exactly the glass and DWM rounds it and blurs behind it, so the surface fills
         // the window squarely and the compositor's corner does the rounding.
+        // Icons only: no glass at all - the surface (panel, rim and shadow with it) is collapsed and the layered window's
+        // transparent area passes clicks through, leaving just the row of icons and text over the desktop.
+        _surface.Visibility = _iconOnly ? Visibility.Collapsed : Visibility.Visible;
         _surface.ShoulderRadius = notch && !_acrylic ? DockMetrics.ShoulderRadius : 0;
         // Rotated half a turn, the border's bottom corners are the dock's top corners and its shoulders meet the
         // bottom edge; the island keeps all four corners and is not rotated.
@@ -969,7 +978,8 @@ internal sealed class DockWindow : Window
 
     private void PaintBack(Cell cell)
     {
-        if (cell.Item?.IsForeground == true) cell.Back.SetResourceReference(Border.BackgroundProperty, "PanelFillSelected");
+        // Icons-only: the app in front keeps only its accent pill (no resting highlight panel behind the icon).
+        if (cell.Item?.IsForeground == true && !_iconOnly) cell.Back.SetResourceReference(Border.BackgroundProperty, "PanelFillSelected");
         else if (cell.Hover) cell.Back.SetResourceReference(Border.BackgroundProperty, "PanelHover");
         else { cell.Back.ClearValue(Border.BackgroundProperty); cell.Back.Background = Brushes.Transparent; }
     }
@@ -1087,7 +1097,7 @@ internal sealed class DockWindow : Window
     // put; the row rises half as much to stay centred in the thicker glass (PixelPerch lens.rs SWELL = 10 DIP).
     private void SetSwell(bool on)
     {
-        if (on == _swellOn) return;
+        if (_iconOnly || on == _swellOn) return;
         _swellOn = on;
         double swell = on ? Math.Min(DockMetrics.LensSwell, ShadowRoom) : 0;
         if (_acrylic)

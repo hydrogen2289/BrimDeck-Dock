@@ -89,7 +89,7 @@ public static class Profiles
         // The dock belongs to the whole app, not to a profile.
         nameof(DeckSettings.DockEnabled), nameof(DeckSettings.DockShape), nameof(DeckSettings.DockAutoHide), nameof(DeckSettings.DockThickness),
         nameof(DeckSettings.DockMagnify), nameof(DeckSettings.DockShowStart), nameof(DeckSettings.DockShowSearch), nameof(DeckSettings.DockShowClock), nameof(DeckSettings.DockShowQuick), nameof(DeckSettings.DockShowTray),
-        nameof(DeckSettings.DockTransparency), nameof(DeckSettings.DockHideSystemTaskbar), nameof(DeckSettings.DockPinnedApps), nameof(DeckSettings.DockPinsSeeded),
+        nameof(DeckSettings.DockTransparency), nameof(DeckSettings.DockIconOnly), nameof(DeckSettings.DockHideSystemTaskbar), nameof(DeckSettings.DockPinnedApps), nameof(DeckSettings.DockPinsSeeded),
         nameof(DeckSettings.DockShowDesktop), nameof(DeckSettings.DockShowBattery), nameof(DeckSettings.DockShowSound), nameof(DeckSettings.DockShowLang), nameof(DeckSettings.DockShowNet), nameof(DeckSettings.DockWheelVolume)
     };
 

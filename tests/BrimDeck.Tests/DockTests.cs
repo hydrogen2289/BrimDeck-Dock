@@ -151,6 +151,10 @@ internal static class DockTests
         // 1.7.0: lens swell, launch flash and the AppBar strip (PixelPerch lens.rs SWELL, bar.rs FLASH_ALPHA, appbar/workarea).
         check("The lens swells the dock by 10 DIP and a launch flashes at 0x60 alpha",
             DockMetrics.LensSwell == 10.0 && DockMetrics.FlashAlpha == 0x60 && Math.Abs(MaxFlashValue() - 0.37647) < 0.001);
+        // 1.7.1: an icons-only dock (no glass panel, rim or shadow) is off by default and shared by every profile.
+        check("Icons-only dock is off by default and belongs to the whole app",
+            !fresh.DockIconOnly && Profiles.GlobalKeys.Contains(nameof(DeckSettings.DockIconOnly))
+            && DockMetrics.GlassOpacity(50) == 0.5 && DockMetrics.GlassOpacity(100) == DockMetrics.MinimumGlass);
         check("The lens keeps the highlight and badge scaling constants", DockMetrics.HighlightSize == 28 && DockMetrics.BadgeHeight == 13);
         var monitor = new PxRect(0, 0, 3840, 2160);
         var strip = DockWorkArea.Strip(monitor, 60, 8, 1.5);

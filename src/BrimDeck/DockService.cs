@@ -24,7 +24,10 @@ internal sealed class DockService(App app) : IDisposable
             return;
         }
         SeedOnce(settings);
-        _window ??= new DockWindow(app);
+        // The window kind (layered over the desktop or an acrylic system-backdrop window) is fixed when a window is
+        // created, so switching "icons only" starts the dock over.
+        if (_window is not null && _window.IconOnly != settings.DockIconOnly) { _window.Dispose(); _window = null; }
+        _window ??= new DockWindow(app, settings.DockIconOnly);
         _window.Apply(settings);
         _window.ShowDock();
         // Win+1…9 reach the dock's applications while it shows, and nothing else while it doesn't.

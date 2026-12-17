@@ -13,7 +13,7 @@ Dock 功能的设计与行为参考 [PixelPerch](https://github.com/Rover1218/Pi
 - 底部居中、宽度随内容自适应的 Dock；默认与 Windows 任务栏**共存**，也可在设置中开启**隐藏系统任务栏**，让 Dock 成为底部任务栏（自动隐藏释放空间、marker 文件与**看门狗进程**保证崩溃后任务栏也能恢复）
 - **AppBar 让位**：Dock 显示且不自动隐藏时注册为 Windows AppBar（`SHAppBarMessage`），把底部「厚度 + 2×间隙」整条留给 Dock，最大化和贴边窗口自动停在 Dock 上沿、随 Dock 收起/隐藏恢复（对齐 PixelPerch 的 appbar/workarea）
 - 两种形态：**刘海式**（贴屏幕底边、带肩部曲线，与顶部刘海呼应，默认）和**浮岛式**（悬浮圆角胶囊）
-- **独立透明度与真 Acrylic**：Dock 的透明度可单独调节（0–100%），与顶部面板互不影响；Windows 11 22H2+ 上使用 DWM 系统背景（`DWMSBT_TRANSIENTWINDOW`）做真实亚克力模糊，窗口即玻璃本身、由 DWM 圆角裁切，图标与文字保持清晰；旧系统自动回退半透分层窗口
+- **独立透明度与真 Acrylic**：Dock 的透明度可单独调节（0–100%），与顶部面板互不影响；Windows 11 22H2+ 上使用 DWM 系统背景（`DWMSBT_TRANSIENTWINDOW`）做真实亚克力模糊，窗口即玻璃本身、由 DWM 圆角裁切，图标与文字保持清晰；旧系统自动回退半透分层窗口；另可开启**只留图标（无背景）**，去掉底板与阴影，只让图标浮在桌面上
 - **Win+1…9** 按 Dock 顺序切换应用（Shift 新开窗口；低级键盘钩子，优先于系统任务栏）
 - **通知角标**：应用的未读通知数显示在图标右上角，应用被切到前台后清零
 - **文件拖放**：文件拖到应用上用它打开，程序或快捷方式拖到空白处即固定
@@ -57,7 +57,7 @@ dotnet run --project src/BrimDeck -c Release
 
 启动后在 设置 → Dock 中启用 Dock。设置保存在 `%LocalAppData%\BrimDeck\settings.json`。
 
-> 已在 Windows 11 + .NET 10.0.405 下编译验证：`dotnet build BrimDeck.sln -c Release` 通过（0 警告、0 错误），完整测试 2445 项全部通过（含 Dock 用例）。
+> 已在 Windows 11 + .NET 10.0.405 下编译验证：`dotnet build BrimDeck.sln -c Release` 通过（0 警告、0 错误），完整测试 2446 项全部通过（含 Dock 用例）。
 
 ## 许可证
 
@@ -80,7 +80,7 @@ The Dock's design and behaviour follow the Dock in [PixelPerch](https://github.c
 - Bottom-centred, content-fitted dock that **coexists** with the Windows taskbar by default, or can **hide the system taskbar** (auto-hide frees the strip, a marker file and a **watchdog process** restore it even after a crash) so the dock becomes the bottom bar
 - **AppBar reservation**: while shown and not auto-hiding, the dock registers as a Windows AppBar (`SHAppBarMessage`) and keeps its whole strip (thickness + 2× gap) out of the work area; maximized and snapped windows stop at its top edge and follow when it tucks or hides (PixelPerch's appbar/workarea)
 - Two shapes: **notch** (flush with the bottom edge, curved shoulders echoing the top notch; default) and **island** (floating rounded pill)
-- **Independent transparency with real acrylic**: the dock's transparency is adjustable on its own (0–100%), separate from the top panel; on Windows 11 22H2+ a DWM system backdrop (`DWMSBT_TRANSIENTWINDOW`) blurs what lies behind the glass, and the window is the glass itself with DWM-rounded corners; older systems fall back to the layered translucent window
+- **Independent transparency with real acrylic**: the dock's transparency is adjustable on its own (0–100%), separate from the top panel; on Windows 11 22H2+ a DWM system backdrop (`DWMSBT_TRANSIENTWINDOW`) blurs what lies behind the glass, and the window is the glass itself with DWM-rounded corners; older systems fall back to the layered translucent window; an **Icons only (no background)** option removes the panel, rim and shadow altogether, leaving just the icons over the desktop
 - **Win+1…9** switches applications in dock order (Shift opens a new window; a low-level hook, ahead of the taskbar's own)
 - **Notice badges**: an application's unread notice count sits on its icon and clears once it is in front
 - **File drop**: files dropped on an application open with it; a program or shortcut dropped beside the apps is pinned
