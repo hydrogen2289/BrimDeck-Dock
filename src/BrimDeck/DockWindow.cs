@@ -450,6 +450,15 @@ internal sealed class DockWindow : Window
             RenderTransformOrigin = new Point(0.5, 0.5), IsHitTestVisible = false
         };
         holder.Children.Add(content);
+        // Icons-only mode has no glass to anchor them: lift the icon, highlight and flash a little so the running
+        // indicator underneath has its own room instead of sitting across the icon's bottom edge.
+        double lift = _iconOnly ? 5 : 0;
+        if (lift > 0)
+        {
+            cell.Back.RenderTransform = Lift(cell.BackScale, lift);
+            cell.Flash.RenderTransform = new TranslateTransform(0, -lift);
+            holder.RenderTransform = Lift(cell.IconScale, lift);
+        }
         // The running pill: 3 DIP thick, 6 DIP long (16 for the app in front), sitting midway between the highlight
         // and the cell's bottom edge as PixelPerch's pill_rect puts it.
         cell.Indicator = new Border
@@ -495,6 +504,14 @@ internal sealed class DockWindow : Window
         cell.Host.MouseUp += (_, e) => { if (e.ChangedButton == MouseButton.Middle) MiddleClick(cell); };
         cell.Host.MouseRightButtonUp += (_, e) => { CellMenu(cell); e.Handled = true; };
         return cell;
+    }
+
+    private static Transform Lift(ScaleTransform scale, double lift)
+    {
+        var group = new TransformGroup();
+        group.Children.Add(scale);
+        group.Children.Add(new TranslateTransform(0, -lift));
+        return group;
     }
 
     private Cell AppCell(DockItem item, double cell)

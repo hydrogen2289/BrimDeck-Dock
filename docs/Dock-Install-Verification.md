@@ -237,3 +237,7 @@ ISCC.exe -dAppVersion=1.4.3 "-dSourceDir=<pub>" "-o<out>" installer/BrimDeck.iss
 ## 1.7.5：Dock 高度再降 1/4 → 84px（2026-12-18）
 - 用户要求高度再降 1/4：厚度 49→30 DIP（6 个 profile 均已改），150% 下 (30+8+18)×1.5=84px；图标保持 28 DIP。ThicknessMin 32→24；纯图标模式取消高亮高度受 Thickness 限制（backHeight 不再 min(Thickness-6)），保证高亮 36 DIP 仍完整框住图标。
 - 构建 0 警告 0 错误，2446 项测试全过；发布安装 1.7.5，实测窗口高度 84px。
+
+## 1.7.6：图标上移，给状态点留位（2026-12-18）
+- 用户要求图标往上放一点、把下面的状态点留出来：纯图标模式（_iconOnly）下 Frame 中图标 holder、悬停高亮 Back、点击闪光 Flash 统一上移 5 DIP（Lift 组合 ScaleTransform + TranslateTransform，缩放中心保持）；运行指示点仍在 host 底部 PillInset 位置。窗口高度不变（84px），图标仍 28 DIP。
+- 构建 0 警告 0 错误，2446 项测试全过；发布安装 1.7.6。
