@@ -219,3 +219,8 @@ ISCC.exe -dAppVersion=1.4.3 "-dSourceDir=<pub>" "-o<out>" installer/BrimDeck.iss
 - 用户反馈 1.7.0 的亚克力/底板效果不如之前，希望“只留图标 不要留背景”。
 - 新增 `DeckSettings.DockIconOnly`（默认 false，列入 `Profiles.GlobalKeys`，设置页 Dock 新增“只留图标（无背景）”开关，开启时禁用透明度滑块并重建窗口类型）。开启后 `DockWindow` 不创建亚克力窗口（`DockAcrylic.Supported && !iconOnly`），保持分层透明窗口；`Dress` 把 `_surface` 折叠（玻璃底板、描边、阴影全部消失），图标行位置、悬停高亮、放大、提示、运行指示点、角标与状态区保留，`PaintBack` 去掉前台应用的常驻高亮块（仅保留悬停高亮），`SetSwell` 不生效；AppBar 工作区让位照常。`DockService.Apply` 检测 `IconOnly` 变化时销毁并用新窗口类型重建。
 - **验证**：`dotnet build BrimDeck.sln -c Release` 0 警告 0 错误；`BrimDeck.Tests` 2446 项全过（新增默认值/全局键/GlassOpacity 断言 1 项）；本机 `settings.json` 已开启 `DockIconOnly=true`（备份 `settings.json.bak-icononly`），构建版截图 `scratch\dock-1.7.1-icononly.png`：只见图标/文字浮在桌面上，无边板/描边/阴影；悬停截图 `scratch\dock-1.7.1-hover2.png`：悬停圆角高亮、放大与“微信”提示正常；`workarea=0,0,3840,2046` 仍生效。
+
+## 1.7.2：Dock 高度不变，仅图标放大（2026-12-18）
+
+- 用户要求“dock 高度不变 图标放大”：移除 1.7.0 的悬停底板上涌（`SetSwell` 改为空操作，不再动画分层窗口边距或亚克力窗口 Top/Height；`GlideMargin` 一并删除）。图标放大（最高 +35%、高亮块 0.7 倍联动缩放、角标外移）保持不变；Dock 窗口高度在悬停前、中、后恒定。
+- **验证**：构建 0 警告 0 错误；测试 2446 项全过；重新发布并静默安装 1.7.2。

@@ -1093,47 +1093,9 @@ internal sealed class DockWindow : Window
         SetSwell(false);
     }
 
-    // The glass swells upward while an icon is grown, into the room kept for its shadow, so the window itself stays
-    // put; the row rises half as much to stay centred in the thicker glass (PixelPerch lens.rs SWELL = 10 DIP).
-    private void SetSwell(bool on)
-    {
-        if (_iconOnly || on == _swellOn) return;
-        _swellOn = on;
-        double swell = on ? Math.Min(DockMetrics.LensSwell, ShadowRoom) : 0;
-        if (_acrylic)
-        {
-            // The compositor's acrylic fills the window, so the glass swells by growing the window upward: its
-            // bottom edge (the dock's bottom gap above the screen edge) stays where it is.
-            double toHeight = Thickness + swell, toTop = _topBase - swell + (_tucked ? TuckedY : 0);
-            if (_disposed || PresentationSource.FromVisual(this) is null)
-            {
-                Height = toHeight; Top = toTop;
-                return;
-            }
-            double fromHeight = ActualHeight > 0 ? ActualHeight : Height, fromTop = Top;
-            BeginAnimation(HeightProperty, null); BeginAnimation(TopProperty, null);
-            Height = toHeight; Top = toTop;
-            if (!Animate) return;
-            var duration = TimeSpan.FromMilliseconds(Soft.Hover);
-            BeginAnimation(HeightProperty, new DoubleAnimation(fromHeight, toHeight, duration) { EasingFunction = Soft.Follow, FillBehavior = FillBehavior.Stop });
-            BeginAnimation(TopProperty, new DoubleAnimation(fromTop, toTop, duration) { EasingFunction = Soft.Follow, FillBehavior = FillBehavior.Stop });
-            return;
-        }
-        GlideMargin(_surface, new Thickness(0, ShadowRoom - swell, 0, Gap), Soft.Hover);
-        GlideMargin(_row, new Thickness(0, ShadowRoom - swell / 2, 0, Gap + swell / 2), Soft.Hover);
-    }
-
-    private void GlideMargin(FrameworkElement element, Thickness to, int milliseconds)
-    {
-        var from = element.Margin;
-        element.BeginAnimation(FrameworkElement.MarginProperty, null);
-        element.Margin = to;
-        if (!Animate || from == to) return;
-        element.BeginAnimation(FrameworkElement.MarginProperty, new ThicknessAnimation(from, to, TimeSpan.FromMilliseconds(milliseconds))
-        {
-            EasingFunction = Soft.Follow, FillBehavior = FillBehavior.Stop
-        });
-    }
+    // The dock keeps its height while an icon is hovered: only the icon (with its highlight and badge) magnifies.
+    // There is no glass swell - neither the layered surface's margins nor the acrylic window's height/top move.
+    private void SetSwell(bool on) => _ = on;
 
     // A click on an application: its highlight flashes in the accent and fades (PixelPerch's flashing task).
     private void Flash(Cell cell)

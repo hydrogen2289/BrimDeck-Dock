@@ -27,7 +27,7 @@ Dock 功能的设计与行为参考 [PixelPerch](https://github.com/Rover1218/Pi
 - 固定应用在前、运行中的应用随后，按应用分组；首次启用自动导入 Windows 任务栏的固定应用
 - 运行指示点：运行中为短点，前台应用为主题强调色的长点
 - 点击：未运行则启动；单窗口切换激活/最小化；多窗口弹出选择菜单；中键新开窗口
-- **弹簧动画手感**：格子增减时 Dock 宽度以弹簧曲线伸缩并保持居中；悬停放大时高亮块与角标跟着图标联动，玻璃底板上涌 10 DIP（PixelPerch `SWELL`）；点击启动/切换应用时高亮闪一下强调色（`0x60` 透明度淡出）
+- **弹簧动画手感**：格子增减时 Dock 宽度以弹簧曲线伸缩并保持居中；悬停时 Dock 高度保持不变，只有图标放大，高亮块与角标跟着图标联动；点击启动/切换应用时高亮闪一下强调色（`0x60` 透明度淡出）
 - 自动隐藏：关闭 / 有最大化窗口时 / 始终；收起后留 2px 边条，推住边缘 120ms 唤出
 - 拖动重排固定应用（顺序持久化）
 - 可选的开始按钮、搜索按钮与时钟（分别触发 Win / Win+S / Win+N）
@@ -94,7 +94,7 @@ The Dock's design and behaviour follow the Dock in [PixelPerch](https://github.c
 - Pinned apps first, running apps after, grouped by app; first enable imports your Windows taskbar pins
 - Running indicators: short pill when running, longer accent-coloured pill for the foreground app
 - Click to launch / activate / minimize; multi-window apps open a chooser; middle-click opens a new window
-- **Springy feel**: the dock's width springs to fit when cells come and go, staying centred; while an icon is hovered the highlight and badge follow its growth and the glass swells upward by 10 DIP (PixelPerch's `SWELL`); launching or switching to an app flashes its highlight in the accent (`0x60` alpha fading out)
+- **Springy feel**: the dock's width springs to fit when cells come and go, staying centred; while an icon is hovered only the icon magnifies (with its highlight and badge) and the dock keeps its height; launching or switching to an app flashes its highlight in the accent (`0x60` alpha fading out)
 - Auto-hide: off / when a window is maximized / always; tucked state leaves a 2px edge strip, push for 120 ms to reveal
 - Drag to reorder pinned apps (persisted)
 - Optional Start, Search and clock buttons (Win / Win+S / Win+N)
